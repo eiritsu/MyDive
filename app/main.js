@@ -156,21 +156,25 @@ function makeTrayIcon() {
 }
 
 function positionPopover() {
-  if (!popoverWin || !tray) return;
-  const trayBounds = tray.getBounds();
-  const winBounds = popoverWin.getBounds();
-  const display = screen.getDisplayNearestPoint({ x: trayBounds.x || 0, y: trayBounds.y || 0 });
-  const area = display.workArea;
+  if (!popoverWin || popoverWin.isDestroyed() || !tray) return;
+  try {
+    const trayBounds = tray.getBounds();
+    const winBounds = popoverWin.getBounds();
+    const display = screen.getDisplayNearestPoint({ x: trayBounds.x || 0, y: trayBounds.y || 0 });
+    const area = display.workArea;
 
-  let x = Math.round(trayBounds.x + trayBounds.width / 2 - winBounds.width / 2);
-  let y = IS_MAC ? Math.round(trayBounds.y + trayBounds.height + 6) : Math.round(trayBounds.y - winBounds.height - 8);
-  if (!trayBounds.width) {
-    x = area.x + area.width - winBounds.width - 16;
-    y = IS_MAC ? area.y + 12 : area.y + area.height - winBounds.height - 16;
-  }
-  x = Math.max(area.x + 8, Math.min(x, area.x + area.width - winBounds.width - 8));
-  y = Math.max(area.y + 8, Math.min(y, area.y + area.height - winBounds.height - 8));
-  popoverWin.setPosition(x, y, false);
+    let x = Math.round(trayBounds.x + trayBounds.width / 2 - winBounds.width / 2);
+    let y = IS_MAC ? Math.round(trayBounds.y + trayBounds.height + 6) : Math.round(trayBounds.y - winBounds.height - 8);
+    if (!trayBounds.width) {
+      x = area.x + area.width - winBounds.width - 16;
+      y = IS_MAC ? area.y + 12 : area.y + area.height - winBounds.height - 16;
+    }
+    x = Math.round(Math.max(area.x + 8, Math.min(x, area.x + area.width - winBounds.width - 8)));
+    y = Math.round(Math.max(area.y + 8, Math.min(y, area.y + area.height - winBounds.height - 8)));
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      popoverWin.setPosition(x, y, false);
+    }
+  } catch {}
 }
 
 function createPopover() {
@@ -295,19 +299,37 @@ function createOverlay() {
 
 function startBuddyFollow() {
   if (buddyTimer) return;
-  const pt = screen.getCursorScreenPoint();
-  buddyPos = { x: pt.x + 22, y: pt.y + 22 };
+  try {
+    const pt = screen.getCursorScreenPoint();
+    if (Number.isFinite(pt?.x) && Number.isFinite(pt?.y)) {
+      buddyPos = { x: pt.x + 22, y: pt.y + 22 };
+    }
+  } catch {}
   buddyTimer = setInterval(() => {
     if (!overlayWin || overlayWin.isDestroyed() || !overlayWin.isVisible() || !buddyFollowCursor) return;
-    const cur = screen.getCursorScreenPoint();
-    const display = screen.getDisplayNearestPoint(cur);
-    const area = display.bounds;
-    const [w, h] = overlayWin.getSize();
-    const tx = Math.min(area.x + area.width - w - 6, Math.max(area.x + 6, cur.x + 22));
-    const ty = Math.min(area.y + area.height - h - 6, Math.max(area.y + 6, cur.y + 22));
-    buddyPos.x += (tx - buddyPos.x) * 0.36;
-    buddyPos.y += (ty - buddyPos.y) * 0.36;
-    overlayWin.setPosition(Math.round(buddyPos.x), Math.round(buddyPos.y), false);
+    try {
+      const cur = screen.getCursorScreenPoint();
+      if (!Number.isFinite(cur?.x) || !Number.isFinite(cur?.y)) return;
+      const display = screen.getDisplayNearestPoint(cur);
+      const area = display?.bounds;
+      if (!area || !Number.isFinite(area.x) || !Number.isFinite(area.y) || !Number.isFinite(area.width) || !Number.isFinite(area.height)) return;
+      const [w, h] = overlayWin.getSize();
+      if (!Number.isFinite(w) || !Number.isFinite(h)) return;
+      const tx = Math.min(area.x + area.width - w - 6, Math.max(area.x + 6, cur.x + 22));
+      const ty = Math.min(area.y + area.height - h - 6, Math.max(area.y + 6, cur.y + 22));
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) return;
+      if (!Number.isFinite(buddyPos.x) || !Number.isFinite(buddyPos.y)) {
+        buddyPos = { x: tx, y: ty };
+      } else {
+        buddyPos.x += (tx - buddyPos.x) * 0.36;
+        buddyPos.y += (ty - buddyPos.y) * 0.36;
+      }
+      const nx = Math.round(buddyPos.x);
+      const ny = Math.round(buddyPos.y);
+      if (Number.isFinite(nx) && Number.isFinite(ny)) {
+        overlayWin.setPosition(nx, ny, false);
+      }
+    } catch {}
   }, 30);
 }
 
