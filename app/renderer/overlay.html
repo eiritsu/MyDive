@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="theme.css" />
+  <style>
+    body { background: transparent; overflow: hidden; padding: 4px; }
+    .buoy {
+      display: inline-flex; align-items: center; gap: 7px;
+      max-width: 230px; padding: 5px 10px 5px 6px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 0.5px solid var(--hairline-strong);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+      transition: opacity 0.16s ease;
+    }
+    .buoy.compact { padding: 4px; opacity: 0.78; }
+    .buoy.compact .meta { display: none; }
+    .ray {
+      width: 18px; height: 18px; flex-shrink: 0;
+      animation: breathe 3.4s ease-in-out infinite;
+    }
+    .buoy.listening .ray {
+      filter: drop-shadow(0 0 6px var(--cutaway));
+      animation: pulse 0.9s ease-in-out infinite;
+    }
+    .buoy.working .ray {
+      filter: drop-shadow(0 0 6px var(--accent));
+      animation: pulse 1.2s ease-in-out infinite;
+    }
+    .buoy.confirm {
+      border-color: var(--hold);
+    }
+    @keyframes breathe { 0%,100% { transform: scale(1); } 50% { transform: scale(1.05); } }
+    @keyframes pulse { 0%,100% { transform: scale(0.95); } 50% { transform: scale(1.12); } }
+    .meta { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+    .label { font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+    .note { font-size: 11px; color: var(--ink2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <div class="buoy compact" id="buoy">
+    <img class="ray" src="../assets/ray.svg" alt="" />
+    <span class="meta">
+      <span class="dot ready" id="dot"></span>
+      <span class="label" id="label">MyDive</span>
+      <span class="note" id="note"></span>
+    </span>
+  </div>
+  <script>
+    (async () => {
+      const { bridgeURL } = await window.mydive.getMeta();
+      const buoy = document.getElementById("buoy");
+      const dot = document.getElementById("dot");
+      const label = document.getElementById("label");
+      const note = document.getElementById("note");
+      let lastState = null;
+      let voiceState = null;
+      let hideTimer = null;
+
+      function refresh() {
+        clearTimeout(hideTimer);
+        const showPref = lastState?.settings?.show_overlay !== false;
+        const follow = lastState?.settings?.follow_cursor !== false;
+
+        if (!showPref) {
+          window.mydive.setOverlayVisible(false, follow);
+          return;
+        }
+        if (voiceState?.active) {
+          buoy.className = "buoy listening";
+          dot.className = "dot error";
+          label.textContent = voiceState.label || "聆听中";
+          note.textContent = voiceState.note || "";
+          window.mydive.setOverlayVisible(true, follow);
+          return;
+        }
+        const st = lastState?.status || "idle";
+        if (st === "confirm" || lastState?.pending_confirm) {
+          buoy.className = "buoy confirm";
+          dot.className = "dot hold";
+          label.textContent = "待确认";
+          note.textContent = lastState?.pending_confirm?.command || "高危操作";
+          window.mydive.setOverlayVisible(true, follow);
+          return;
+        }
+        const active = st === "thinking" || st === "working";
+        const ended = st === "done" || st === "error";
+        if (active) {
+          buoy.className = "buoy working";
+          dot.className = "dot working";
+          label.textContent = st === "thinking" ? "思考中" : "执行中";
+          note.textContent = lastState?.status_note || "";
+          window.mydive.setOverlayVisible(true, follow);
+        } else if (ended) {
+          buoy.className = "buoy";
+          dot.className = "dot " + (st === "error" ? "error" : "ready");
+          label.textContent = st === "error" ? "异常" : "完成";
+          note.textContent = lastState?.status_note || "";
+          window.mydive.setOverlayVisible(true, follow);
+          hideTimer = setTimeout(() => {
+            if (follow) {
+              buoy.className = "buoy compact";
+              window.mydive.setOverlayVisible(true, true);
+            } else {
+              window.mydive.setOverlayVisible(false, false);
+            }
+          }, 2600);
+        } else if (follow) {
+          buoy.className = "buoy compact";
+          window.mydive.setOverlayVisible(true, true);
+        } else {
+          window.mydive.setOverlayVisible(false, false);
+        }
+      }
+
+      window.mydive.onBuddyVoice((v) => { voiceState = v; refresh(); });
+      const es = new EventSource(`${bridgeURL}/api/events`);
+      es.onmessage = (e) => { try { lastState = JSON.parse(e.data); refresh(); } catch {} };
+    })();
+  </script>
+</body>
+</html>

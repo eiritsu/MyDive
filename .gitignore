@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+.venv-win/
+build/
+dist/
+
+# Node / Electron / Builds
+app/node_modules/
+app/dist/
+app/dist-*/
+*.dmg
+*.blockmap
+*.exe
+*.nsis
+
+# Local runtime / QA / temporary artifacts
+.build-runtime-*/
+.qa*/
+.rt*/
+.runtime-*/
+.win-*/
+.rollback-*/
+runs/
+*.log
+*.tar
+*.tgz
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,189 @@
+:root {
+  color-scheme: light dark;
+  /* Harmonized with MyDive manta-ray logo (#38ebcb -> #0ca6c8), AA+ contrast */
+  --accent: #0B8B9A;
+  --accent-hi: #14A8B8;
+  --accent-soft: rgba(11, 139, 154, 0.13);
+  --on-accent: #FFFFFF;
+  --sky: #2D7FF9;
+  --hold: #C98200;
+  --landed: #1B935E;
+  --cutaway: #D62F50;
+  --ink: #111418;
+  --ink2: #48505A;
+  --ink3: #646D78;
+  --hairline: rgba(0, 0, 0, 0.10);
+  --hairline-strong: rgba(0, 0, 0, 0.18);
+  --bg: #F3F4F6;
+  --sidebar: #E8EAEE;
+  --surface: #FFFFFF;
+  --surface-sunken: #EDEEF1;
+  --control: #E4E6EB;
+  --shadow: 0 14px 34px rgba(0, 0, 0, 0.15), 0 1px 3px rgba(0, 0, 0, 0.08);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: #2AD4BF;
+    --accent-hi: #56E6D4;
+    --accent-soft: rgba(42, 212, 191, 0.16);
+    --on-accent: #072226;
+    --sky: #5E9BFF;
+    --hold: #F2B01E;
+    --landed: #32C482;
+    --cutaway: #FF5C7C;
+    --ink: #ECEEF2;
+    --ink2: #A2A6AE;
+    --ink3: #7A7F88;
+    --hairline: rgba(255, 255, 255, 0.09);
+    --hairline-strong: rgba(255, 255, 255, 0.16);
+    --bg: #1E1E1E;
+    --sidebar: #252526;
+    --surface: #29292B;
+    --surface-sunken: #212123;
+    --control: #38383B;
+    --shadow: 0 18px 42px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+  }
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+*::-webkit-scrollbar { display: none; width: 0; height: 0; }
+
+[hidden] { display: none !important; }
+html, body {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+button, input, select, textarea { font: inherit; color: inherit; accent-color: var(--accent); }
+button { cursor: pointer; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button, input, select, a { -webkit-app-region: no-drag; }
+svg { flex-shrink: 0; }
+
+.mono { font-family: var(--font-mono); font-size: 11.5px; }
+.muted { color: var(--ink2); }
+.subtle { color: var(--ink3); font-size: 11px; }
+.error { color: var(--cutaway); }
+.spacer { flex: 1; }
+
+.dot {
+  width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0;
+}
+.dot.ready { background: var(--landed); }
+.dot.working { background: var(--accent); }
+.dot.hold { background: var(--hold); }
+.dot.error { background: var(--cutaway); }
+.dot.off { background: var(--ink3); }
+
+.keycap {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink);
+  background: var(--surface-sunken);
+  border: 0.5px solid var(--hairline-strong);
+  border-radius: 5px;
+  padding: 2px 7px;
+  display: inline-flex;
+  align-items: center;
+  line-height: 1.4;
+}
+
+.btn {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 0.5px solid var(--hairline-strong);
+  background: var(--control);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition: opacity 0.12s ease;
+}
+.btn:hover:not(:disabled) { opacity: 0.85; }
+.btn-primary {
+  border: none;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.btn-danger {
+  border-color: rgba(227, 54, 90, 0.4);
+  color: var(--cutaway);
+  background: transparent;
+}
+.btn-sm { height: 24px; padding: 0 9px; font-size: 11.5px; }
+
+input[type="text"], input[type="password"], select {
+  height: 27px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 0.5px solid var(--hairline-strong);
+  background: var(--surface-sunken);
+  color: var(--ink);
+  min-width: 0;
+  font-size: 12.5px;
+  outline: none;
+}
+input[type="text"]:focus, input[type="password"]:focus, select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+input[type="range"] { accent-color: var(--accent); cursor: pointer; }
+
+.switch {
+  position: relative; width: 34px; height: 19px; display: inline-block; flex-shrink: 0;
+}
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch span {
+  position: absolute; inset: 0; border-radius: 999px;
+  background: var(--control); border: 0.5px solid var(--hairline-strong);
+  transition: background 0.16s ease; cursor: pointer;
+}
+.switch span::after {
+  content: ""; position: absolute; width: 15px; height: 15px; left: 1.5px; top: 1.5px;
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: transform 0.16s ease;
+}
+.switch input:checked + span { background: var(--accent); border-color: var(--accent); }
+.switch input:checked + span::after { transform: translateX(15px); }
+
+.segmented {
+  display: inline-flex; gap: 2px; padding: 2px;
+  border-radius: 7px; background: var(--surface-sunken);
+  border: 0.5px solid var(--hairline);
+}
+.segmented button {
+  height: 22px; padding: 0 10px; border: none; border-radius: 5px;
+  background: transparent; color: var(--ink2); font-size: 12px; font-weight: 500;
+}
+.segmented button.active {
+  background: var(--surface); color: var(--ink); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+.permissions { font-size: 12px; line-height: 1.5; }
+.perm-list { background: var(--surface); border: 0.5px solid var(--hairline-strong); border-radius: 10px; overflow: hidden; }
+.permission { display: flex; align-items: center; gap: 10px; padding: 10px 14px; }
+.permission + .permission { border-top: 0.5px solid var(--hairline); }
+.permission b { font-size: 13px; font-weight: 500; }
+.permission small { font-size: 11px; color: var(--ink2); margin-left: 8px; }
+.permission small.granted { color: var(--landed); }
+.permission .btn { min-width: 62px; }
+.tile { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 8px; color: var(--accent); background: var(--accent-soft); flex-shrink: 0; }
+.perm-note { margin-top: 8px; font-size: 11.5px; color: var(--ink2); }
+.perm-refresh { background: transparent; border: 0; color: var(--accent); margin-left: 6px; font-size: 11.5px; }

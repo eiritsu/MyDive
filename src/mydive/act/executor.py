@@ -1,0 +1,347 @@
+"""Executor: runs validated commands as OS input (live) or prints them (dry-run)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import sys
+from copy import deepcopy
+from dataclasses import dataclass, field
+from typing import Callable
+
+from ..clock import SessionClock
+from ..commands import ELEMENT_VERBS, Command
+from ..safety.killswitch import KillSwitch
+from ..types import Frame
+from .events import HeldState, OSEvent, plan_events, release_all
+from .mapping import Mapping
+
+INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
+
+
+def _norm_app_key(name: str) -> str:
+    return "".join(ch for ch in name.lower() if ch.isalnum())
+
+
+def list_installed_macos_apps() -> list[tuple[str, str]]:
+    """Return [(app_display_name, full_path)] from standard macOS app directories."""
+    if sys.platform != "darwin":
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for base in ("/Applications", "/System/Applications", os.path.expanduser("~/Applications")):
+        try:
+            entries = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.endswith(".app"):
+                continue
+            stem = entry[:-4]
+            key = _norm_app_key(stem)
+            if key and key not in seen:
+                seen.add(key)
+                out.append((stem, os.path.join(base, entry)))
+    return out
+
+
+def _find_macos_app(name: str) -> str | None:
+    key = _norm_app_key(name)
+    if not key:
+        return None
+    apps = list_installed_macos_apps()
+    for stem, full in apps:
+        if _norm_app_key(stem) == key:
+            return full
+    for stem, full in apps:
+        sk = _norm_app_key(stem)
+        if len(key) >= 4 and (key in sk or sk in key):
+            return full
+    return None
+
+
+def match_installed_apps_for_text(text: str) -> list[str]:
+    """Return installed app names whose normalized name appears in `text`."""
+    if sys.platform == "win32":
+        from .win_apps import match_installed_apps_for_text as _win_match
+
+        return _win_match(text)
+    norm_text = _norm_app_key(text)
+    if not norm_text:
+        return []
+    hits: list[str] = []
+    for stem, _ in list_installed_macos_apps():
+        sk = _norm_app_key(stem)
+        if len(sk) >= 3 and sk in norm_text:
+            hits.append(stem)
+    return hits[:6]
+
+
+BROWSER_IDS = {
+    "Firefox": "org.mozilla.firefox", "Google Chrome": "com.google.Chrome",
+    "Microsoft Edge": "com.microsoft.edgemac", "Safari": "com.apple.Safari",
+}
+
+
+def open_browser_url(browser: str, url: str) -> None:
+    """One OS request, no keystrokes and no fallback to a different browser."""
+    from ..open_links import link_error
+
+    if browser not in BROWSER_IDS or not url.startswith("https://") or link_error(url):
+        raise ValueError("浏览器或网址无效。")
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/open", "-b", BROWSER_IDS[browser], url],
+                       check=True, timeout=5, capture_output=True)
+    elif sys.platform == "win32" and browser != "Safari":
+        from .win_apps import resolve_app
+
+        subprocess.Popen([resolve_app(browser), url])
+    else:
+        raise ValueError("当前系统不支持所选浏览器。")
+
+
+@dataclass
+class ExecResult:
+    command: Command
+    events: list[OSEvent] = field(default_factory=list)
+    posted_t: float | None = None  # session time the last OS event was posted
+    # A remote client's own clock when it posted the input (its ack's `at`),
+    # comparable with frames' `captured`; None for local input.
+    posted_client_t: float | None = None
+    injected: bool = False
+    error: str | None = None
+    opened_app: str | None = None
+
+
+class Executor:
+    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False):
+        self.backend = backend
+        self.clock = clock
+        self.killswitch = killswitch or KillSwitch()
+        self.live = live
+        self.user_event_count: Callable[[], int] | None = None
+        self.held = HeldState()
+        # Where the last posted pointer event went, and where the held mouse
+        # button went down: release_all lets go there.
+        self.pointer: tuple[float, float] | None = None
+        self.pressed_at: tuple[float, float] | None = None
+
+    async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
+        res = ExecResult(cmd)
+        if cmd.verb in ELEMENT_VERBS:
+            el = cmd.args.get("element")
+            if not isinstance(el, dict) or frame is None:
+                res.error = "element target unavailable"
+                return res
+            cx = int(el["x"] + el["w"] // 2)
+            cy = int(el["y"] + el["h"] // 2)
+            mapping = Mapping.for_frame(frame)
+            evs = plan_events(Command("click", {"x": cx, "y": cy, "button": "left", "count": 1}, cmd.raw), mapping, deepcopy(self.held))
+            if cmd.verb == "el_type":
+                evs.append(OSEvent("sleep", ms=60))
+                evs.extend(plan_events(Command("type", {"text": cmd.args.get("text", "")}, cmd.raw), mapping, deepcopy(self.held)))
+            res.events = evs
+            try:
+                await self._post_events(res)
+            except BaseException:
+                self.release_all()
+                raise
+            if res.error:
+                self.release_all()
+            res.posted_t = self.clock.now()
+            res.injected = self.live and res.error is None
+            return res
+        if cmd.verb == "open" and self.live:
+            target = str(cmd.args.get("text") or cmd.args.get("name") or cmd.args.get("target") or "").strip()
+            if not target:
+                res.error = "open requires an app name or URL"
+                return res
+            aliases = {
+                "微信": "WeChat",
+                "访达": "Finder",
+                "浏览器": "Safari",
+                "终端": "Terminal",
+                "备忘录": "Notes",
+                "日历": "Calendar",
+                "邮件": "Mail",
+                "钉钉": "DingTalk",
+                "飞书": "Lark",
+                "系统设置": "System Settings",
+            }
+            app_name = aliases.get(target, target)
+            try:
+                if browser := cmd.args.get("browser"):
+                    try:
+                        open_browser_url(browser, target)
+                    except (OSError, subprocess.SubprocessError, ValueError):
+                        res.error = "browser launch failed"
+                        return res
+                    app_name = browser
+                elif sys.platform == "darwin":
+                    if target.startswith(("http://", "https://", "mailto:")) or os.path.exists(os.path.expanduser(target)):
+                        subprocess.Popen(["/usr/bin/open", os.path.expanduser(target)])
+                    else:
+                        app_path = _find_macos_app(app_name) or _find_macos_app(target)
+                        open_cmd = ["/usr/bin/open", app_path] if app_path else ["/usr/bin/open", "-a", app_name]
+                        r = subprocess.run(open_cmd, capture_output=True, text=True, timeout=5)
+                        if r.returncode != 0 and ("-600" in (r.stderr or "") or "procNotFound" in (r.stderr or "")):
+                            await asyncio.sleep(0.35)
+                            r = subprocess.run(open_cmd, capture_output=True, text=True, timeout=5)
+                        if r.returncode != 0 and app_path:
+                            r = subprocess.run(["/usr/bin/open", "-a", app_name], capture_output=True, text=True, timeout=5)
+                        if r.returncode != 0 and app_name != target:
+                            r = subprocess.run(["/usr/bin/open", "-a", target], capture_output=True, text=True, timeout=5)
+                        if r.returncode != 0:
+                            res.error = (r.stderr or f"could not open {target}").strip()[:160]
+                            return res
+                elif sys.platform == "win32":
+                    from .win_apps import resolve_app
+
+                    app_name = resolve_app(target)
+                    os.startfile(app_name)  # type: ignore[attr-defined]
+                res.opened_app = app_name
+                res.posted_t = self.clock.now()
+                res.injected = True
+            except Exception as exc:
+                res.error = str(exc)
+            return res
+        if cmd.verb == "copy" and self.live:
+            res.error = "copy needs the MyDive app client"
+            return res
+        if cmd.verb == "type" and self.live and sys.platform == "darwin":
+            text = str(cmd.args.get("text") or "")
+            if text and any(ord(ch) > 127 or ch == "\n" for ch in text):
+                return await self._paste_macos_text(cmd, text, res)
+        if cmd.verb not in INPUT_VERBS:
+            res.posted_t = self.clock.now()
+            return res
+        try:
+            mapping = Mapping.for_frame(frame) if frame is not None else None
+            res.events = plan_events(cmd, mapping, deepcopy(self.held))
+        except Exception as exc:
+            res.error = str(exc)
+            return res
+        try:
+            await self._post_events(res)
+        except BaseException:
+            self.release_all()
+            raise
+        if res.error:
+            self.release_all()
+        res.posted_t = self.clock.now()
+        res.injected = self.live and res.error is None
+        return res
+
+    async def _post_events(self, res: ExecResult) -> None:
+        prev: OSEvent | None = None
+        count = self.user_event_count if self.live and res.command.verb == "type" else None
+        before = count() if count is not None else 0
+        posted = 0
+        for index, ev in enumerate(res.events, 1):
+            if self.killswitch.stopped:
+                res.error = "stopped by kill switch"
+                break
+            if ev.kind == "sleep":
+                await asyncio.sleep(ev.ms / 1000.0)
+                continue
+            if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
+                await asyncio.sleep(0.015)  # let the target see hover before the press
+            if self.killswitch.stopped:
+                res.error = "stopped by kill switch"
+                break
+            self.backend.post(ev)
+            posted = index
+            if self.live and ev.kind == "unicode":
+                # Backends pace each chunk synchronously. Let queued stops run
+                # before the next chunk or a following command such as Enter.
+                await asyncio.sleep(0)
+                if self.killswitch.stopped:
+                    res.error = "stopped by kill switch"
+                    break
+                if count is not None and count() != before:
+                    res.error = "typing interrupted by user input"
+                    break
+            if ev.kind == "key_down" and ev.key not in self.held.keys:
+                self.held.keys.append(ev.key)
+            elif ev.kind == "key_up" and ev.key in self.held.keys:
+                self.held.keys.remove(ev.key)
+            elif ev.kind == "mouse_down":
+                self.held.button = ev.button
+                # `hold mouse` goes down where the last move left the pointer.
+                self.pressed_at = (ev.x, ev.y) if ev.x is not None and ev.y is not None else self.pointer
+            elif ev.kind == "mouse_up":
+                self.held.button = None
+                self.pressed_at = None
+            if ev.x is not None and ev.y is not None:
+                self.pointer = (ev.x, ev.y)
+            prev = ev
+        if self.live and res.error:
+            # The CLI reports these events as posted. Omit the unsent tail.
+            del res.events[posted:]
+
+    async def _paste_macos_text(self, cmd: Command, text: str, res: ExecResult) -> ExecResult:
+        """Paste non-ASCII / multiline text on macOS via clipboard + Cmd+V so
+        Qt/Electron/WeChat apps reliably receive Chinese & emoji characters."""
+        from ..commands import parse_line
+
+        env = {**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
+        prev_clip: bytes | None = None
+        try:
+            r_get = subprocess.run(["/usr/bin/pbpaste"], capture_output=True, env=env, timeout=1.0)
+            if r_get.returncode == 0:
+                prev_clip = r_get.stdout
+            r_set = subprocess.run(
+                ["/usr/bin/pbcopy"], input=text.encode("utf-8"), capture_output=True, env=env, timeout=1.0
+            )
+            if r_set.returncode != 0:
+                raise RuntimeError("pbcopy failed")
+        except Exception:
+            res.events = plan_events(cmd, None, deepcopy(self.held))
+            await self._post_events(res)
+            res.posted_t = self.clock.now()
+            res.injected = self.live and res.error is None
+            return res
+
+        paste_cmd = parse_line("press cmd+v")
+        res.events = plan_events(paste_cmd, None, deepcopy(self.held))  # type: ignore[arg-type]
+        try:
+            await self._post_events(res)
+            await asyncio.sleep(0.08)
+        except BaseException:
+            self.release_all()
+            raise
+        finally:
+            if prev_clip is not None:
+                try:
+                    subprocess.run(["/usr/bin/pbcopy"], input=prev_clip, capture_output=True, env=env, timeout=1.0)
+                except Exception:
+                    pass
+        if res.error:
+            self.release_all()
+        res.posted_t = self.clock.now()
+        res.injected = self.live and res.error is None
+        return res
+
+    def release_all(self) -> list[OSEvent]:
+        """Let go of every held key and button: Esc twice, a stop, a failed
+        line, a lost screen or the end of a run. A held mouse button is
+        dragged back to where it went down and let go there, since a button
+        fires where it is released. Posts even after the kill switch: it only
+        lets go. A `release all` line from the planner is planned like any
+        line and lets go where the pointer is."""
+        back = self.pressed_at if self.held.button else None
+        self.pressed_at = None
+        evs = release_all(self.held)
+        if back is not None:
+            x, y = back
+            evs = [OSEvent("mouse_drag", x, y, button=evs[0].button)] + [
+                OSEvent("mouse_up", x, y, button=e.button) if e.kind == "mouse_up" else e for e in evs
+            ]
+            self.pointer = back
+        for ev in evs:
+            try:
+                self.backend.post(ev)
+            except Exception:
+                pass
+        return evs

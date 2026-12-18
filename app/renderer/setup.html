@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src http://127.0.0.1:*" />
+  <title>欢迎使用 MyDive</title>
+  <link rel="stylesheet" href="theme.css" />
+  <link rel="stylesheet" href="setup.css" />
+</head>
+<body>
+  <aside>
+    <div class="brand"><img src="../assets/ray.svg" alt="" />MyDive</div>
+    <img class="manta" src="../assets/ray.svg" alt="" />
+    <div class="depth" id="progress"></div>
+  </aside>
+  <main>
+    <header><span id="sectionTitle"></span><button class="btn-ghost" id="skip">跳过引导</button></header>
+    <section id="page" aria-live="polite"></section>
+    <div id="message" role="alert" class="error"></div>
+    <footer><button class="btn-ghost" id="back">上一步</button><div class="spacer"></div><button class="btn btn-primary" id="next"></button></footer>
+  </main>
+  <script src="shared.js"></script>
+  <script src="setup.js"></script>
+</body>
+</html>

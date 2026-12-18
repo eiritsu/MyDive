@@ -1,0 +1,367 @@
+"""MyDive MCP tools. The app is the only live input backend."""
+
+import asyncio
+import hmac
+import json
+import os
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+
+try:
+    from mcp.server.mcpserver import MCPServer as _BaseMCP
+    _MCP_V2 = True
+    Settings = None
+except ModuleNotFoundError:
+    from mcp.server.fastmcp import FastMCP as _BaseMCP
+    from mcp.server.fastmcp.server import Settings
+    _MCP_V2 = False
+from mcp.types import ImageContent, TextContent
+from starlette.responses import Response
+from pydantic import BaseModel, Field
+
+from ..config import load_config
+from ..server import Session, socket_path
+
+Mode = Literal["dry-run", "background", "drive", "guide"]
+
+
+def _live_mcp_auth() -> tuple[str, bool]:
+    """Read latest token & loopback no-auth switch from desktop.json, falling back to env."""
+    env_tok = os.environ.get("MYDIVE_MCP_TOKEN", "").strip()
+    try:
+        p = Path.home() / ".config" / "mydive" / "desktop.json"
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                tok = str(raw.get("mcp_token") or env_tok).strip()
+                no_auth = bool(raw.get("mcp_no_auth", False))
+                return tok, no_auth
+    except Exception:
+        pass
+    return env_tok, False
+
+
+class LocalHTTP(_BaseMCP):
+    def streamable_http_app(self, *args, **kwargs):
+        app = super().streamable_http_app(*args, **kwargs)
+
+        def authenticate(next_app):
+            async def handle(scope, receive, send):
+                if scope["type"] == "http" and scope.get("method") != "OPTIONS":
+                    tok, no_auth = _live_mcp_auth()
+                    if not no_auth:
+                        if len(tok) < 32 or not tok.isascii() or not tok.isprintable() or " " in tok:
+                            return await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(
+                                scope, receive, send
+                            )
+                        values = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+                        ok = False
+                        if len(values) == 1:
+                            hdr = values[0].decode("latin1").strip()
+                            # Tolerate "Bearer <tok>", duplicate "Bearer Bearer <tok>", or raw "<tok>"
+                            while hdr.lower().startswith("bearer "):
+                                hdr = hdr[7:].strip()
+                            ok = hmac.compare_digest(hdr, tok)
+                        if not ok:
+                            return await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(
+                                scope, receive, send
+                            )
+                await next_app(scope, receive, send)
+
+            return handle
+
+        app.add_middleware(authenticate)
+        return app
+
+
+class Decision(BaseModel):
+    name: str
+    kind: Literal["predicate", "choice", "score"]
+    instructions: str
+    options: list[str] | None = None
+    levels: int | None = Field(None, ge=2, le=10)
+
+
+class Bridge:
+    def __init__(self):
+        self.local = None
+
+    async def close(self):
+        if self.local:
+            await self.local.close()
+            self.local = None
+
+    @staticmethod
+    async def _open_windows(path):
+        """(reader, writer, token) for the brain's loopback control port, or
+        None when no brain is running (missing, stale or malformed endpoint)."""
+        try:
+            endpoint = json.loads(Path(path).read_text(encoding="utf-8"))
+            port, token = int(endpoint["port"]), endpoint["token"]
+            if not isinstance(token, str):
+                return None
+            async with asyncio.timeout(5):
+                reader, writer = await asyncio.open_connection("127.0.0.1", port, limit=16 << 20)
+        except (OSError, ValueError, KeyError, TypeError, TimeoutError):
+            return None
+        return reader, writer, token
+
+    async def _call_desktop_bridge(self, op: str, args: dict):
+        import httpx
+
+        port = int(os.getenv("MYDIVE_BRIDGE_PORT", "8766"))
+        url = f"http://127.0.0.1:{port}/api/mcp/rpc"
+        req_timeout = float(args.get("timeout_s") or 120) + 15.0 if op == "execute_task" else 30.0
+        try:
+            async with httpx.AsyncClient(timeout=req_timeout) as client:
+                resp = await client.post(
+                    url,
+                    json={"op": op, "args": args},
+                    headers={"User-Agent": "MyDive-MCP/1.0"},
+                )
+        except Exception:
+            return None
+        if resp.status_code == 404:
+            return None
+        data = resp.json()
+        if resp.status_code >= 400 or "error" in data:
+            raise ValueError(data.get("error") or f"desktop-bridge HTTP {resp.status_code}")
+        return data.get("value")
+
+    async def call(self, op, **args):
+        bridged = await self._call_desktop_bridge(op, args)
+        if bridged is not None:
+            return bridged
+        path = socket_path(int(os.getenv("MYDIVE_PORT", "8765")))
+        conn = None
+        if sys.platform == "win32":
+            conn = await self._open_windows(path)
+        else:
+            try:
+                reader, writer = await asyncio.open_unix_connection(path, limit=16 << 20)
+                conn = reader, writer, None
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+        if conn is not None:
+            reader, writer, token = conn
+            request = dict(op=op, **args)
+            if token is not None:
+                request["token"] = token
+            try:
+                writer.write(json.dumps(request).encode() + b"\n")
+                await writer.drain()
+                response = json.loads(await reader.readline())
+            finally:
+                writer.close()
+            if token is not None and response.get("error") == "unauthorized":
+                response = {}  # endpoint file from an older run: use the local session
+            if "error" in response:
+                raise ValueError(response["error"])
+            if "value" in response:
+                await self.close()
+                return response["value"]
+        if not self.local:
+            self.local = Session(load_config())
+        return await self.local.call(op, **args)
+
+
+def _resolve_mcp_mode(explicit: str | None = None) -> str:
+    m = (explicit or os.environ.get("MYDIVE_MCP_MODE") or "").strip().lower()
+    if m in ("tools", "agent"):
+        return m
+    try:
+        p = Path.home() / ".config" / "mydive" / "desktop.json"
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and str(raw.get("mcp_mode") or "").strip().lower() in ("tools", "agent"):
+                return str(raw["mcp_mode"]).strip().lower()
+    except Exception:
+        pass
+    return "tools"
+
+
+def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | None = None):
+    bridge = bridge or Bridge()
+    mcp_mode = _resolve_mcp_mode(mode)
+
+    @asynccontextmanager
+    async def lifespan(server):
+        try:
+            yield {}
+        finally:
+            await bridge.close()
+
+    server = LocalHTTP if http else _BaseMCP
+    if _MCP_V2:
+        m = server(
+            "mydive",
+            lifespan=None if http else lifespan,
+        )
+    else:
+        Settings.model_rebuild()
+        m = server(
+            "mydive",
+            host=host,
+            port=port,
+            stateless_http=http,
+            lifespan=None if http else lifespan,
+        )
+
+    if mcp_mode == "agent":
+        @m.tool()
+        async def mydive_execute(
+            task: str,
+            mode: Literal["guide", "background", "drive"] | None = None,
+            timeout_s: int = 45,
+            include_screenshot: bool = False,
+            replace: bool = False,
+            display: int = 1,
+        ):
+            """Delegate a multi-step desktop task to MyDive to execute autonomously and return the result.
+            Default timeout_s=45 stays safely below 60s MCP client timeouts. display=1 targets the main display (matching mydive_observe).
+            For a single known click/key/type step, prefer mydive_act (~20ms); for read-only screen checks, prefer mydive_observe (~250ms)."""
+            try:
+                res = await bridge.call(
+                    "execute_task",
+                    text=task,
+                    mode=mode,
+                    timeout_s=timeout_s,
+                    include_screenshot=include_screenshot,
+                    replace=replace,
+                    display=display,
+                )
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.shield(bridge.call("stop"))
+                except Exception:
+                    pass
+                raise
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+            jpeg = res.pop("jpeg", None) if isinstance(res, dict) else None
+            if jpeg:
+                return [
+                    TextContent(type="text", text=json.dumps(res, ensure_ascii=False)),
+                    ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+                ]
+            return res
+
+        @m.tool()
+        async def mydive_observe(display: int = 1):
+            """Fast (~250ms, no LLM) screenshot + active mode + AX elements + recent task status on display (1=main, 2=secondary)."""
+            try:
+                data = await bridge.call("observe", display=display)
+            except Exception as exc:
+                return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))]
+            jpeg = data.pop("jpeg")
+            return [
+                TextContent(type="text", text=json.dumps(data, ensure_ascii=False)),
+                ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+            ]
+
+        @m.tool()
+        async def mydive_act(lines: list[str], display: int = 1):
+            """Direct fast (~20ms, no LLM) execution of command lines (open "WeChat", click X Y, press cmd+f, type "text", wait MS).
+            Coordinates match mydive_observe pixel space on the same display (1=main, 2=secondary)."""
+            try:
+                return await bridge.call("act", lines=lines, display=display)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        @m.tool()
+        async def mydive_stop() -> dict:
+            """Emergency stop the currently running MyDive task."""
+            try:
+                return await bridge.call("stop")
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        @m.tool()
+        async def mydive_reset_session() -> dict:
+            """Clear MyDive's multi-turn session context to start a fresh conversation."""
+            try:
+                return await bridge.call("reset_session")
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        return m
+
+    @m.tool()
+    async def mydive_observe(display: int = 1):
+        """Return the latest JPEG screenshot, mode, AX elements and task states on display (1=main, 2=secondary)."""
+        try:
+            data = await bridge.call("observe", display=display)
+        except Exception as exc:
+            return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))]
+        jpeg = data.pop("jpeg")
+        return [
+            TextContent(type="text", text=json.dumps(data, ensure_ascii=False)),
+            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+        ]
+
+    @m.tool()
+    async def mydive_act(lines: list[str], display: int = 1):
+        """Run validated command lines in order (click, type, press, open, etc.). Coordinates match mydive_observe pixels on display."""
+        try:
+            return await bridge.call("act", lines=lines, display=display)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @m.tool()
+    async def mydive_point(instruction: str):
+        """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane."""
+        try:
+            quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
+            return await bridge.call("act", lines=[f'point "{quoted}"'])
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @m.tool()
+    async def mydive_decide(questions: list[Decision]):
+        """Ask predicate, choice (options) or score (levels) questions using the configured decider (e.g. local Laya)."""
+        try:
+            return await bridge.call("decide", questions=[q.model_dump() for q in questions])
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @m.tool()
+    async def mydive_stop() -> dict:
+        """Cancel the current task and pending commands."""
+        try:
+            return await bridge.call("stop")
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @m.tool()
+    async def mydive_set_mode(mode: Mode) -> dict:
+        """Select a supported input mode while idle (guide, background, or drive)."""
+        try:
+            return await bridge.call("set_mode", mode=mode)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    return m
+
+
+def run(http, *, mode: str | None = None):
+    if not http:
+        return build(mode=mode).run()
+    host, port = http.rsplit(":", 1)
+    if host != "127.0.0.1":
+        raise ValueError("MCP HTTP requires 127.0.0.1")
+
+    async def serve_http():
+        # A shared local brain must survive individual stateless HTTP requests.
+        bridge = Bridge()
+        try:
+            srv = build(bridge, host, int(port), http=True, mode=mode)
+            if _MCP_V2:
+                await srv.run_streamable_http_async(host=host, port=int(port), stateless_http=True)
+            else:
+                await srv.run_streamable_http_async()
+        finally:
+            await bridge.close()
+
+    asyncio.run(serve_http())

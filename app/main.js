@@ -1,0 +1,551 @@
+const { app, BrowserWindow, Tray, Menu, clipboard, globalShortcut, ipcMain, nativeImage, screen, session, shell, systemPreferences } = require("electron");
+const { spawn } = require("child_process");
+const fs = require("fs");
+const http = require("http");
+const path = require("path");
+
+const BRIDGE_PORT = Number(process.env.MYDIVE_BRIDGE_PORT || 8766);
+const BRIDGE_URL = `http://127.0.0.1:${BRIDGE_PORT}`;
+const IS_MAC = process.platform === "darwin";
+const IS_WIN = process.platform === "win32";
+
+let tray = null;
+let popoverWin = null;
+let settingsWin = null;
+let overlayWin = null;
+let setupWin = null;
+let shortcutOpen = "CommandOrControl+Shift+Space";
+let shortcutVoice = "Alt+Space";
+let shortcutStop = "CommandOrControl+Shift+Escape";
+let recordingVoice = false;
+let popoverMovedByUser = false;
+let buddyFollowCursor = true;
+let buddyTimer = null;
+let buddyPos = { x: 0, y: 0 };
+const setupFile = path.join(app.getPath("userData"), "setup-v1.json");
+let bridgeProc = null;
+let isQuitting = false;
+
+function readRuntimeConfig() {
+  try {
+    const p = path.join(app.getPath("home"), ".config", "mydive", "runtime.json");
+    if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, "utf-8"));
+  } catch {}
+  return {};
+}
+
+function findPythonAndSrc() {
+  if (app.isPackaged) {
+    const root = path.join(process.resourcesPath, "runtime");
+    const exe = path.join(root, IS_WIN ? "python.exe" : "bin/python3.12");
+    return { exe, bundled: true };
+  }
+  const runtimeCfg = readRuntimeConfig();
+  const repoRoot = path.resolve(__dirname, "..");
+  const packagedSrc = path.join(process.resourcesPath || "", "python");
+  const devSrc = path.join(repoRoot, "src");
+  const pythonPath = fs.existsSync(devSrc)
+    ? devSrc
+    : fs.existsSync(packagedSrc)
+      ? packagedSrc
+      : runtimeCfg.src || "";
+
+  const candidates = IS_WIN
+    ? [
+        runtimeCfg.python,
+        path.join(repoRoot, ".venv", "Scripts", "python.exe"),
+        process.env.MYDIVE_PYTHON,
+        "python",
+        "py",
+      ]
+    : [
+        runtimeCfg.python,
+        path.join(repoRoot, ".venv", "bin", "python"),
+        process.env.MYDIVE_PYTHON,
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "python3",
+      ];
+
+  const exe = candidates.find((p) => p && (!path.isAbsolute(p) || fs.existsSync(p))) || (IS_WIN ? "python" : "python3");
+  return { exe, pythonPath };
+}
+
+function checkBridgeAlive() {
+  return new Promise((resolve) => {
+    const req = http.get(`${BRIDGE_URL}/api/health`, { timeout: 800 }, (res) => {
+      let body = "";
+      res.on("error", () => resolve(false));
+      res.on("data", (buf) => {
+        body += buf;
+        if (body.length > 2048) req.destroy();
+      });
+      res.on("end", () => {
+        try {
+          const data = JSON.parse(body);
+          resolve(res.statusCode === 200 && data.ok === true && data.platform === process.platform);
+        } catch { resolve(false); }
+      });
+    });
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+let pendingBridge = null;
+function ensureBridge() {
+  if (!pendingBridge) {
+    pendingBridge = startBridge().catch(() => ({ ok: false, reason: "launch" }))
+      .finally(() => { pendingBridge = null; });
+  }
+  return pendingBridge;
+}
+
+async function startBridge() {
+  if (await checkBridgeAlive()) return { ok: true };
+  if (isQuitting) return { ok: false, reason: "exit" };
+  const { exe, pythonPath, bundled } = findPythonAndSrc();
+  if (bundled && !fs.existsSync(exe)) return { ok: false, reason: "missing" };
+  let reason = "exit";
+  if (!bridgeProc) {
+    const env = { ...process.env };
+    if (bundled) {
+      for (const key of Object.keys(env)) {
+        if (/^(PYTHON.*|VIRTUAL_ENV|__PYVENV_LAUNCHER__)$/i.test(key)) delete env[key];
+      }
+      env.MYDIVE_BUNDLED = "1";
+    } else {
+      env.PYTHONPATH = [pythonPath, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
+    }
+    const args = bundled ? ["-I", "-B", "-X", "utf8"] : [];
+    args.push("-u", "-m", "mydive.cli", "desktop-bridge", "--port", String(BRIDGE_PORT));
+    const child = spawn(exe, args, {
+      cwd: bundled ? path.dirname(exe) : app.getPath("home"), env,
+      stdio: ["ignore", "ignore", "pipe"], windowsHide: true,
+    });
+    bridgeProc = child;
+    child.stderr.on("data", (chunk) => {
+      if (/ModuleNotFoundError|ImportError|Failed to import|DLL load failed/.test(chunk)) reason = "missing";
+      if (/Address already in use|WinError 10048/.test(chunk)) reason = "port";
+      if (!bundled) process.stderr.write(chunk);
+    });
+    child.on("error", () => { reason = "launch"; });
+    child.once("close", () => { if (bridgeProc === child) bridgeProc = null; });
+  }
+  const deadline = Date.now() + 30000;
+  while (bridgeProc && !isQuitting && Date.now() < deadline) {
+    if (await checkBridgeAlive()) return { ok: true };
+    await new Promise((resolve) => setTimeout(resolve, 160));
+  }
+  if (bridgeProc && !isQuitting) {
+    bridgeProc.kill();
+    bridgeProc = null;
+    reason = "timeout";
+  }
+  return { ok: false, reason };
+}
+
+function makeTrayIcon() {
+  const asset = IS_MAC ? "trayTemplate.png" : "icon.png";
+  const image = nativeImage.createFromPath(path.join(__dirname, "assets", asset));
+  if (IS_MAC) image.setTemplateImage(true);
+  return IS_MAC ? image : image.resize({ width: 18, height: 18 });
+}
+
+function positionPopover() {
+  if (!popoverWin || !tray) return;
+  const trayBounds = tray.getBounds();
+  const winBounds = popoverWin.getBounds();
+  const display = screen.getDisplayNearestPoint({ x: trayBounds.x || 0, y: trayBounds.y || 0 });
+  const area = display.workArea;
+
+  let x = Math.round(trayBounds.x + trayBounds.width / 2 - winBounds.width / 2);
+  let y = IS_MAC ? Math.round(trayBounds.y + trayBounds.height + 6) : Math.round(trayBounds.y - winBounds.height - 8);
+  if (!trayBounds.width) {
+    x = area.x + area.width - winBounds.width - 16;
+    y = IS_MAC ? area.y + 12 : area.y + area.height - winBounds.height - 16;
+  }
+  x = Math.max(area.x + 8, Math.min(x, area.x + area.width - winBounds.width - 8));
+  y = Math.max(area.y + 8, Math.min(y, area.y + area.height - winBounds.height - 8));
+  popoverWin.setPosition(x, y, false);
+}
+
+function createPopover() {
+  popoverWin = new BrowserWindow({
+    width: 392,
+    height: 440,
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: true,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: true,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  popoverWin.loadFile(path.join(__dirname, "renderer", "popover.html"));
+  popoverWin.on("moved", () => {
+    popoverMovedByUser = true;
+  });
+  popoverWin.on("close", (event) => {
+    if (isQuitting) return;
+    event.preventDefault();
+    popoverWin.hide();
+  });
+  popoverWin.on("blur", () => {
+    if (popoverWin && popoverWin.isVisible() && !recordingVoice) popoverWin.hide();
+  });
+}
+
+function togglePopover() {
+  if (setupWin) return openSetup();
+  if (!popoverWin) createPopover();
+  if (popoverWin.isVisible()) {
+    popoverWin.hide();
+  } else {
+    if (!popoverMovedByUser) positionPopover();
+    popoverWin.show();
+    popoverWin.focus();
+    popoverWin.webContents.send("popover-shown");
+  }
+}
+
+function openSettings(tab = "models") {
+  if (setupWin) return openSetup();
+  if (settingsWin && !settingsWin.isDestroyed()) {
+    settingsWin.show();
+    settingsWin.focus();
+    settingsWin.webContents.send("settings-tab", tab);
+    return;
+  }
+  settingsWin = new BrowserWindow({
+    width: 760,
+    height: 580,
+    minWidth: 700,
+    minHeight: 480,
+    title: "MyDive Settings",
+    titleBarStyle: IS_MAC ? "hiddenInset" : "default",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  settingsWin.loadFile(path.join(__dirname, "renderer", "settings.html"), { query: { tab } });
+  settingsWin.on("closed", () => {
+    settingsWin = null;
+  });
+}
+
+function openSetup() {
+  if (setupWin) {
+    setupWin.show();
+    setupWin.focus();
+    return;
+  }
+  popoverWin?.hide();
+  settingsWin?.close();
+  setupWin = new BrowserWindow({
+    width: 800, height: 548, useContentSize: true, resizable: false,
+    show: false, title: "欢迎使用 MyDive",
+    titleBarStyle: IS_MAC ? "hiddenInset" : "default",
+    webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false },
+  });
+  setupWin.once("ready-to-show", () => setupWin?.show());
+  setupWin.on("closed", () => {
+    setupWin = null;
+    if (!isQuitting) togglePopover();
+  });
+  setupWin.loadFile(path.join(__dirname, "renderer", "setup.html"));
+}
+
+function createOverlay() {
+  const area = screen.getPrimaryDisplay().workArea;
+  overlayWin = new BrowserWindow({
+    width: 240,
+    height: 46,
+    x: area.x + area.width - 260,
+    y: area.y + area.height - 68,
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    focusable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  overlayWin.setIgnoreMouseEvents(true);
+  overlayWin.setAlwaysOnTop(true, "screen-saver");
+  overlayWin.loadFile(path.join(__dirname, "renderer", "overlay.html"));
+}
+
+function startBuddyFollow() {
+  if (buddyTimer) return;
+  const pt = screen.getCursorScreenPoint();
+  buddyPos = { x: pt.x + 22, y: pt.y + 22 };
+  buddyTimer = setInterval(() => {
+    if (!overlayWin || overlayWin.isDestroyed() || !overlayWin.isVisible() || !buddyFollowCursor) return;
+    const cur = screen.getCursorScreenPoint();
+    const display = screen.getDisplayNearestPoint(cur);
+    const area = display.bounds;
+    const [w, h] = overlayWin.getSize();
+    const tx = Math.min(area.x + area.width - w - 6, Math.max(area.x + 6, cur.x + 22));
+    const ty = Math.min(area.y + area.height - h - 6, Math.max(area.y + 6, cur.y + 22));
+    buddyPos.x += (tx - buddyPos.x) * 0.36;
+    buddyPos.y += (ty - buddyPos.y) * 0.36;
+    overlayWin.setPosition(Math.round(buddyPos.x), Math.round(buddyPos.y), false);
+  }, 30);
+}
+
+function stopBuddyFollow() {
+  if (buddyTimer) {
+    clearInterval(buddyTimer);
+    buddyTimer = null;
+  }
+}
+
+function createTray() {
+  tray = new Tray(makeTrayIcon());
+  tray.setToolTip("MyDive");
+  tray.on("click", () => togglePopover());
+  tray.on("right-click", () => {
+    const menu = Menu.buildFromTemplate([
+      { label: "打开 MyDive", click: () => togglePopover() },
+      { label: "模型与渠道设置…", click: () => openSettings("models") },
+      { label: "系统权限…", click: () => openSettings("permissions") },
+      { label: "重新查看引导…", click: openSetup },
+      { type: "separator" },
+      { label: "退出 MyDive", click: () => app.quit() },
+    ]);
+    tray.popUpContextMenu(menu);
+  });
+}
+
+function stopRunningTask() {
+  const req = http.request(`${BRIDGE_URL}/api/task/stop`, { method: "POST", headers: { "Content-Type": "application/json" } });
+  req.on("error", () => {});
+  req.end("{}");
+}
+
+function triggerVoiceFromShortcut() {
+  if (setupWin) return openSetup();
+  const created = !popoverWin;
+  if (!popoverWin) createPopover();
+  if (!popoverWin.isVisible()) {
+    if (!popoverMovedByUser) positionPopover();
+    popoverWin.show();
+    popoverWin.focus();
+  }
+  const send = () => popoverWin && !popoverWin.isDestroyed() && popoverWin.webContents.send("toggle-voice");
+  if (created) popoverWin.webContents.once("did-finish-load", send);
+  else send();
+}
+
+function registerShortcuts({ open, voice, stop } = {}) {
+  globalShortcut.unregisterAll();
+  if (open !== undefined) shortcutOpen = open || "";
+  if (voice !== undefined) shortcutVoice = voice || "";
+  if (stop !== undefined) shortcutStop = stop || "";
+  let openOk = false, voiceOk = false, stopOk = false;
+  if (shortcutOpen) {
+    try { openOk = globalShortcut.register(shortcutOpen, togglePopover); } catch {}
+  }
+  if (shortcutVoice) {
+    try { voiceOk = globalShortcut.register(shortcutVoice, triggerVoiceFromShortcut); } catch {}
+  }
+  if (shortcutStop) {
+    try { stopOk = globalShortcut.register(shortcutStop, stopRunningTask); } catch {}
+  }
+  return { open: shortcutOpen, voice: shortcutVoice, stop: shortcutStop, openOk, voiceOk, stopOk };
+}
+
+function loadSavedShortcuts() {
+  try {
+    const p = path.join(app.getPath("home"), ".config", "mydive", "desktop.json");
+    if (fs.existsSync(p)) {
+      const d = JSON.parse(fs.readFileSync(p, "utf-8"));
+      return {
+        open: d.shortcut_open ?? shortcutOpen,
+        voice: d.shortcut_voice ?? shortcutVoice,
+        stop: d.shortcut_stop ?? shortcutStop,
+      };
+    }
+  } catch {}
+  return { open: shortcutOpen, voice: shortcutVoice, stop: shortcutStop };
+}
+
+function formatAccel(acc) {
+  if (!acc) return "";
+  if (!IS_MAC) return acc.replace(/CommandOrControl/g, "Ctrl");
+  return acc
+    .replace(/CommandOrControl/g, "⌘")
+    .replace(/Command/g, "⌘")
+    .replace(/Control/g, "⌃")
+    .replace(/Alt|Option/g, "⌥")
+    .replace(/Shift/g, "⇧")
+    .replace(/Escape/g, "Esc")
+    .replace(/\+/g, "");
+}
+
+ipcMain.handle("get-meta", () => ({
+  bridgeURL: BRIDGE_URL,
+  version: app.getVersion(),
+  platform: process.platform,
+  packaged: app.isPackaged,
+  shortcut: formatAccel(shortcutOpen),
+  voiceShortcut: formatAccel(shortcutVoice),
+  stopShortcut: formatAccel(shortcutStop),
+  loginItem: app.getLoginItemSettings().openAtLogin,
+}));
+ipcMain.handle("set-shortcuts", (_e, cfg) => registerShortcuts(cfg));
+ipcMain.handle("set-login-item", (_e, openAtLogin) => {
+  try {
+    app.setLoginItemSettings({ openAtLogin: Boolean(openAtLogin) });
+    return app.getLoginItemSettings().openAtLogin;
+  } catch {
+    return false;
+  }
+});
+ipcMain.handle("copy-text", (_e, text) => {
+  clipboard.writeText(String(text ?? ""));
+  return true;
+});
+ipcMain.on("open-setup", openSetup);
+ipcMain.handle("ensure-bridge", (event) => {
+  if (event.sender !== setupWin?.webContents) return { ok: false };
+  return ensureBridge();
+});
+ipcMain.handle("finish-setup", (event, skipped, nextTab) => {
+  if (setupWin?.webContents !== event.sender) return;
+  fs.writeFileSync(setupFile, JSON.stringify({ skipped: Boolean(skipped) }));
+  const win = setupWin;
+  setupWin = null;
+  win.removeAllListeners("closed");
+  win.close();
+  if (nextTab) openSettings(nextTab);
+  else if (!isQuitting) togglePopover();
+});
+
+const privacyPages = {
+  screen: "Privacy_ScreenCapture", accessibility: "Privacy_Accessibility", microphone: "Privacy_Microphone",
+};
+ipcMain.handle("mac-permissions", (event) => {
+  if (!IS_MAC || ![setupWin?.webContents, settingsWin?.webContents].includes(event.sender)) return {};
+  const state = { screen: "unknown", accessibility: "unknown" };
+  try { state.screen = systemPreferences.getMediaAccessStatus("screen"); } catch {}
+  try {
+    const trusted = systemPreferences.isTrustedAccessibilityClient(false);
+    if (typeof trusted === "boolean") state.accessibility = trusted ? "granted" : "denied";
+  } catch {}
+  return state;
+});
+ipcMain.handle("mic-status", () => (IS_MAC || IS_WIN) ? systemPreferences.getMediaAccessStatus("microphone") : "unsupported");
+ipcMain.handle("ensure-mic", async () => {
+  if (!IS_MAC) return true;
+  const status = systemPreferences.getMediaAccessStatus("microphone");
+  if (status === "granted") return true;
+  if (status === "not-determined") return systemPreferences.askForMediaAccess("microphone");
+  return false;
+});
+ipcMain.on("set-recording", (_e, active) => { recordingVoice = Boolean(active); });
+ipcMain.handle("permission-action", async (event, kind) => {
+  if (![setupWin?.webContents, settingsWin?.webContents].includes(event.sender)) return;
+  if (IS_WIN && kind === "microphone") return shell.openExternal("ms-settings:privacy-microphone");
+  if (!IS_MAC || !Object.hasOwn(privacyPages, kind)) return;
+  if (kind === "microphone" && systemPreferences.getMediaAccessStatus(kind) === "not-determined") {
+    await systemPreferences.askForMediaAccess(kind);
+    return;
+  }
+  await shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?${privacyPages[kind]}`);
+});
+ipcMain.on("open-settings", (_e, tab) => openSettings(tab || "models"));
+ipcMain.on("show-popover", () => {
+  if (!popoverWin) createPopover();
+  if (!popoverMovedByUser) positionPopover();
+  if (!popoverWin.isVisible()) popoverWin.showInactive();
+});
+ipcMain.on("hide-popover", () => {
+  if (popoverWin) popoverWin.hide();
+  if (IS_MAC && !settingsWin?.isFocused() && !setupWin?.isFocused()) {
+    app.hide();
+  }
+});
+ipcMain.on("quit-app", () => app.quit());
+ipcMain.on("resize-popover", (_e, height) => {
+  if (!popoverWin) return;
+  const h = Math.max(150, Math.min(640, Math.round(Number(height) || 440)));
+  const [w] = popoverWin.getSize();
+  popoverWin.setSize(w, h, false);
+  if (popoverWin.isVisible() && !popoverMovedByUser) positionPopover();
+});
+ipcMain.on("overlay-visible", (_e, visible, follow) => {
+  if (!overlayWin || overlayWin.isDestroyed()) return;
+  if (typeof follow === "boolean") buddyFollowCursor = follow;
+  if (visible) {
+    if (!overlayWin.isVisible()) overlayWin.showInactive();
+    if (buddyFollowCursor) startBuddyFollow();
+    else stopBuddyFollow();
+  } else {
+    stopBuddyFollow();
+    if (overlayWin.isVisible()) overlayWin.hide();
+  }
+});
+ipcMain.on("buddy-voice", (_e, payload) => {
+  if (overlayWin && !overlayWin.isDestroyed()) {
+    overlayWin.webContents.send("buddy-voice", payload);
+  }
+});
+
+app.whenReady().then(async () => {
+  if (IS_MAC && app.dock) {
+    const dockIcon = nativeImage.createFromPath(path.join(__dirname, "assets", "icon.png"));
+    if (!dockIcon.isEmpty()) app.dock.setIcon(dockIcon);
+  }
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => {
+    cb(permission === "media" || permission === "audioCapture");
+  });
+  const firstRun = !fs.existsSync(setupFile);
+  const starting = ensureBridge();
+  if (firstRun) openSetup();
+  const status = await starting;
+  if (isQuitting) return;
+  createTray();
+  registerShortcuts(loadSavedShortcuts());
+  if (!popoverWin) createPopover();
+  createOverlay();
+  if (!firstRun && !status.ok) openSetup();
+  else if (!setupWin && !settingsWin && !popoverWin?.isVisible()) togglePopover();
+});
+
+app.on("activate", () => {
+  if (setupWin) return openSetup();
+  togglePopover();
+});
+
+app.on("window-all-closed", (e) => {
+  if (!isQuitting) e.preventDefault();
+});
+
+app.on("before-quit", () => {
+  isQuitting = true;
+  stopBuddyFollow();
+  globalShortcut.unregisterAll();
+  if (bridgeProc) {
+    bridgeProc.kill();
+    bridgeProc = null;
+  }
+});

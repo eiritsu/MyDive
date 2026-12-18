@@ -1,0 +1,57 @@
+{
+  "name": "mydive-desktop",
+  "productName": "MyDive",
+  "version": "0.1.0",
+  "description": "MyDive cross-platform voice-and-screen computer-use agent (macOS & Windows)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist:mac": "node build-native.cjs",
+    "dist:win": "node build-native.cjs"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "ai.mydive.app",
+    "productName": "MyDive",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**/*",
+      "assets/**/*"
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "assets/icon.icns",
+      "identity": null,
+      "extendInfo": {
+        "NSScreenCaptureUsageDescription": "运行任务时，MyDive 会将屏幕截图和指令发送给你选择的模型。",
+        "NSMicrophoneUsageDescription": "MyDive 需要麦克风权限以支持语音指令输入。",
+        "NSAccessibilityUsageDescription": "允许 MyDive 在后台和接管模式中移动指针、点击和输入。"
+      },
+      "target": [
+        {
+          "target": "dmg"
+        }
+      ]
+    },
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}

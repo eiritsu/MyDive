@@ -1,0 +1,27 @@
+const { contextBridge, ipcRenderer } = require("electron");
+
+contextBridge.exposeInMainWorld("mydive", {
+  getMeta: () => ipcRenderer.invoke("get-meta"),
+  ensureBridge: () => ipcRenderer.invoke("ensure-bridge"),
+  openSetup: () => ipcRenderer.send("open-setup"),
+  finishSetup: (skipped, nextTab) => ipcRenderer.invoke("finish-setup", skipped, nextTab),
+  macPermissions: () => ipcRenderer.invoke("mac-permissions"),
+  micStatus: () => ipcRenderer.invoke("mic-status"),
+  ensureMic: () => ipcRenderer.invoke("ensure-mic"),
+  setRecording: (active) => ipcRenderer.send("set-recording", Boolean(active)),
+  permissionAction: (kind) => ipcRenderer.invoke("permission-action", kind),
+  openSettings: (tab) => ipcRenderer.send("open-settings", tab),
+  showPopover: () => ipcRenderer.send("show-popover"),
+  hidePopover: () => ipcRenderer.send("hide-popover"),
+  quit: () => ipcRenderer.send("quit-app"),
+  resizePopover: (h) => ipcRenderer.send("resize-popover", h),
+  setOverlayVisible: (v, follow) => ipcRenderer.send("overlay-visible", Boolean(v), follow),
+  sendBuddyVoice: (payload) => ipcRenderer.send("buddy-voice", payload),
+  onBuddyVoice: (fn) => ipcRenderer.on("buddy-voice", (_e, payload) => fn(payload)),
+  onPopoverShown: (fn) => ipcRenderer.on("popover-shown", () => fn()),
+  onToggleVoice: (fn) => ipcRenderer.on("toggle-voice", () => fn()),
+  onSettingsTab: (fn) => ipcRenderer.on("settings-tab", (_e, tab) => fn(tab)),
+  setShortcuts: (cfg) => ipcRenderer.invoke("set-shortcuts", cfg),
+  setLoginItem: (on) => ipcRenderer.invoke("set-login-item", Boolean(on)),
+  copyText: (text) => ipcRenderer.invoke("copy-text", String(text ?? "")),
+});

@@ -1,0 +1,1974 @@
+let state, meta, releasePermissions, voicePollTimer, layaPollTimer, keyCaptureStop;
+let cliStatus = {};
+let micDevices = [];
+let ttsVoices = [];
+let layaState = null;
+let mcpState = null;
+let mcpSnippetTab = "stdio";
+let mcpTokenVisible = false;
+
+function mapPane(tab) {
+  const t = String(tab || "models").toLowerCase();
+  if (t === "general" || t === "safety" || t === "control") return "control";
+  if (t === "shortcuts" || t === "privacy" || t === "permissions" || t === "system") return "system";
+  if (t === "voice" || t === "models" || t === "mcp" || t === "cli" || t === "about") return t === "cli" ? "mcp" : t;
+  return "models";
+}
+
+let currentPane = mapPane(new URLSearchParams(location.search).get("tab"));
+
+const PROTOCOL_LABELS = {
+  "openai-chat": "OpenAI Chat (/chat/completions)",
+  "openai-responses": "OpenAI Responses (/responses)",
+  google: "Google Gemini (:streamGenerateContent)",
+  anthropic: "Anthropic Messages (/messages)",
+};
+
+const EFFORT_OPTIONS = [
+  { id: "none", label: "关闭", note: "关闭深度思考，首字响应最快（推荐桌面操控）" },
+  { id: "low", label: "低", note: "轻量思考，兼顾响应速度与复杂界面判断" },
+  { id: "medium", label: "中", note: "均衡思考，适合多步骤跨应用操作" },
+  { id: "high", label: "高", note: "深度思考，适合复杂推理任务（耗时更长）" },
+  { id: "", label: "默认", note: "不传思考参数，完全交由上游模型默认策略决定" },
+];
+
+const SPEED_PROFILES = [
+  { val: 0, title: "谨慎", badge: "1280px · 1.6s", desc: "每步操作后等待界面充分稳定，适合慢速应用。" },
+  { val: 0.5, title: "均衡", badge: "1280px · 1.0s", desc: "兼顾识别清晰度与操作节奏，日常推荐。" },
+  { val: 1, title: "极速", badge: "1024px · 0.6s", desc: "压缩截图边长并缩短等待，明显提升每轮速度。" },
+];
+
+let voiceFilter = "all";
+let sttSearch = "";
+let ttsSearch = "";
+
+const PANE_META = {
+  models: { title: "模型与渠道", sub: "配置当前规划模型、思考强度，以及订阅账户与自定义渠道商" },
+  control: { title: "操控与决策", sub: "调整执行节奏、高危确认拦截、决策引擎（含 Laya 本地部署）与指针浮标" },
+  voice: { title: "语音交互", sub: "管理麦克风、本机离线语音转写模型与系统原生朗读" },
+  mcp: { title: "MCP & CLI", sub: "将 MyDive 作为桌面操控工具接入外部 Agent 宿主，或在终端直接调用 CLI" },
+  system: { title: "快捷键与权限", sub: "自定义全局快捷键，检查系统隐私权限并管理本地任务记忆" },
+  about: { title: "关于 MyDive", sub: "运行环境诊断、配置路径与首次使用引导" },
+};
+
+async function saveSettings(patch) {
+  try {
+    state = await post("/api/settings", patch);
+    for (const id of ["openai", "gemini"]) {
+      const field = $(`rtKey-${id}`);
+      if (field && patch.api_keys?.[state.realtime_engines[id].key]) field.value = "";
+    }
+    render();
+    return true;
+  } catch (error) {
+    render();
+    $("saveError").textContent = `设置未保存：${error.message}`;
+    return false;
+  }
+}
+
+function savedModelsFor(providerID) {
+  if (providerID.startsWith("channel:")) {
+    const ch = (state.channels || []).find((c) => `channel:${c.id}` === providerID);
+    return ch ? (ch.selected_models?.length ? ch.selected_models : ch.fetched_models || []) : [];
+  }
+  if (providerID.startsWith("sub:")) {
+    const acc = (state.accounts || []).find((a) => `sub:${a.id}` === providerID);
+    const list = acc ? (acc.selected_models?.length ? acc.selected_models : acc.fetched_models || []) : [];
+    return list.filter((m) => m && m.toLowerCase() !== "default");
+  }
+  return [];
+}
+
+function defaultModelFor(providerID) {
+  const saved = savedModelsFor(providerID);
+  if (saved.length) return saved[0];
+  const b = (state.builtin_providers || []).find((p) => p.id === providerID);
+  return b ? b.default_model : "";
+}
+
+function formatAccel(acc) {
+  if (!acc) return "未设置";
+  if (meta?.platform !== "darwin") return acc.replace(/CommandOrControl/g, "Ctrl");
+  return acc
+    .replace(/CommandOrControl/g, "⌘")
+    .replace(/Command/g, "⌘")
+    .replace(/Control/g, "⌃")
+    .replace(/Alt|Option/g, "⌥")
+    .replace(/Shift/g, "⇧")
+    .replace(/Escape/g, "Esc")
+    .replace(/\+/g, "");
+}
+
+function clearTimers() {
+  if (voicePollTimer) { clearInterval(voicePollTimer); voicePollTimer = null; }
+  if (layaPollTimer) { clearInterval(layaPollTimer); layaPollTimer = null; }
+}
+
+function render() {
+  releasePermissions?.();
+  releasePermissions = null;
+  keyCaptureStop?.();
+  keyCaptureStop = null;
+  clearTimers();
+  $("saveError").textContent = "";
+
+  document.querySelectorAll(".nav-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.pane === currentPane);
+  });
+  const pm = PANE_META[currentPane] || PANE_META.models;
+  $("paneTitle").textContent = pm.title;
+  $("paneSub").textContent = pm.sub;
+
+  $("railDot").className = `dot ${state ? "ready" : "error"}`;
+  $("railStatus").textContent = state ? "本地服务正常" : "未连接服务";
+
+  if (!state && currentPane !== "system") {
+    $("paneBody").innerHTML = `<div class="card"><div class="row"><span>未连接本地 Brain 服务，请检查 Python 运行环境。</span><button class="btn btn-primary" id="retry">重试</button></div></div>`;
+    $("retry").onclick = load;
+    return;
+  }
+
+  if (currentPane === "models") renderModels();
+  else if (currentPane === "control") renderControl();
+  else if (currentPane === "voice") renderVoice();
+  else if (currentPane === "mcp") renderMcpCli();
+  else if (currentPane === "system") renderSystem();
+  else renderAbout();
+}
+
+// MARK: - 1. Models & Channels Workspace
+
+function realtimePanel(s) {
+  const engines = state.realtime_engines;
+  if (!engines) return `<div class="card row-note">请彻底退出旧版 MyDive 后重新启动，以加载实时引擎设置。</div>`;
+  const selected = s.realtime_engine;
+  const enabled = s.realtime_enabled;
+  const options = engines[selected]?.models || [];
+  const hasKey = (id) => (state.saved_key_envs || []).includes(engines[id].key);
+  const ids = ["openai", "gemini"];
+  return `
+    <section class="card rt-card" id="rtCard" aria-label="实时执行引擎">
+      <div class="row">
+        <div class="row-info">
+          <span class="row-title">实时执行引擎</span>
+          <span class="row-sub">${enabled ? `下一次任务使用 ${esc(engines[selected].title)}，连接失败时停止。` : "当前使用主规划引擎。开启后，任务中的变化画面会发给所选厂商。"}</span>
+        </div>
+        <div class="row-actions"><span class="subtle">${enabled ? "已开启" : "已关闭"}</span>
+          <label class="switch"><input id="rtEnabled" aria-label="实时执行引擎" type="checkbox" ${enabled ? "checked" : ""}/><span></span></label>
+        </div>
+      </div>
+      <div class="row stack" role="radiogroup" aria-label="引擎选择">
+        <span class="sec-title">引擎选择</span>
+        ${ids.map(id => `
+          <div class="rt-line">
+            <label class="rt-vendor"><input type="radio" name="rtEngine" value="${id}" ${selected === id ? "checked" : ""}>${esc(engines[id].title)}</label>
+            <span class="rt-state"><i class="dot ${hasKey(id) ? "ready" : "off"}"></i>${hasKey(id) ? "已配置" : "未配置"}</span>
+            <button class="btn btn-sm" id="rtTest-${id}" aria-label="测试 ${esc(engines[id].title)} 连接">测试连接</button>
+          </div>`).join("")}
+        <div id="rtNotice" class="row-sub" role="status" aria-live="polite">测试仅验证会话连接，不发送屏幕或语音。</div>
+      </div>
+      <div class="row">
+        <label class="row-title" for="rtModel">实时模型</label>
+        <select id="rtModel">
+          <option value="auto">自动选择可用模型</option>
+          ${options.map(m => `<option value="${esc(m)}" ${m === s[`realtime_${selected}_model`] ? "selected" : ""}>${esc(m)}</option>`).join("")}
+        </select>
+      </div>
+    </section>
+    <section class="rt-keys" aria-label="内置提供商 API Key">
+      <div class="sec-head"><span class="sec-title">内置提供商 API Key</span><span class="subtle">只需配置所选厂商</span></div>
+      <div class="card">
+        ${ids.map(id => `
+          <div class="row">
+            <label class="row-title" for="rtKey-${id}">${id === "openai" ? "OpenAI" : "Gemini"}</label>
+            <input type="password" class="mono" autocomplete="off" spellcheck="false" id="rtKey-${id}" placeholder="${hasKey(id) ? "••••••••••••　已配置，输入新密钥可替换" : "粘贴 API Key"}">
+            <button class="btn btn-sm" id="rtSave-${id}">保存</button>
+          </div>`).join("")}
+      </div>
+    </section>`;
+}
+
+function bindRealtime(s) {
+  if (!$("rtCard")) return;
+  const engines = state.realtime_engines;
+  const notice = $("rtNotice");
+  const inform = (msg) => { notice.textContent = msg; };
+  const ready = (id) => {
+    const field = $(`rtKey-${id}`);
+    if (!field.value.trim() && state.saved_key_envs.includes(engines[id].key)) return true;
+    inform(`请先保存 ${engines[id].title} 的 API Key。`);
+    field.focus();
+    return false;
+  };
+  $("rtEnabled").onchange = (e) => {
+    if (e.target.checked && !ready(s.realtime_engine)) { e.target.checked = false; return; }
+    saveSettings({ realtime_enabled: e.target.checked });
+  };
+  document.querySelectorAll('input[name="rtEngine"]').forEach(radio => {
+    radio.onchange = () => {
+      if (s.realtime_enabled && !ready(radio.value)) {
+        document.querySelector(`input[name="rtEngine"][value="${s.realtime_engine}"]`).checked = true;
+        return;
+      }
+      saveSettings({ realtime_engine: radio.value });
+    };
+  });
+  $("rtModel").onchange = (e) => saveSettings({ [`realtime_${s.realtime_engine}_model`]: e.target.value });
+  for (const id of ["openai", "gemini"]) {
+    const field = $(`rtKey-${id}`);
+    const save = $(`rtSave-${id}`);
+    const test = $(`rtTest-${id}`);
+    field.onkeydown = e => { if (e.key === "Enter") save.click(); };
+    save.onclick = async () => {
+      const value = field.value.trim();
+      if (!value) { field.focus(); inform("请先输入 API Key。"); return; }
+      save.disabled = true;
+      const patch = { api_keys: { [engines[id].key]: value } };
+      if (!s.realtime_enabled && !state.saved_key_envs.includes(engines[s.realtime_engine].key)) patch.realtime_engine = id;
+      if (await saveSettings(patch)) {
+        const status = $("rtNotice");
+        if (status) status.textContent = `${engines[id].title} 密钥已保存，可以测试连接。`;
+      }
+    };
+    test.onclick = async () => {
+      if (!ready(id)) return;
+      const name = engines[id].title;
+      const buttons = document.querySelectorAll('[id^="rtTest-"]');
+      buttons.forEach(b => b.disabled = true);
+      test.textContent = "测试中…";
+      inform(`正在验证 ${name} 会话…`);
+      try {
+        const result = await post("/api/realtime/test", { engine: id });
+        inform(`${name} 连接成功 · ${result.model} · ${result.elapsed_ms} ms`);
+      } catch (error) {
+        inform(`${name} 连接失败：${error.message}`);
+      } finally {
+        test.textContent = "测试连接";
+        buttons.forEach(b => b.disabled = false);
+      }
+    };
+  }
+}
+
+function renderModels() {
+  const drafts = ["openai", "gemini"].map(id => [$(`rtKey-${id}`)?.value, id]);
+  const s = state.settings;
+  const curProvider = s.provider;
+  const plannerBadge = s.realtime_enabled ? "实时优先（已旁路）" : "使用中";
+  const curModel = s.model || "";
+  const curEffort = s.reasoning_effort ?? "none";
+  const effortObj = EFFORT_OPTIONS.find((o) => o.id === curEffort) || EFFORT_OPTIONS[0];
+  const quickModels = savedModelsFor(curProvider);
+
+  const subOpts = (state.accounts || [])
+    .map((a) => `<option value="sub:${esc(a.id)}" ${curProvider === `sub:${a.id}` ? "selected" : ""}>${esc(a.name)}</option>`)
+    .join("");
+  const chOpts = (state.channels || [])
+    .map((c) => `<option value="channel:${esc(c.id)}" ${curProvider === `channel:${c.id}` ? "selected" : ""}>${esc(c.name)}</option>`)
+    .join("");
+  const builtinOpts = (state.builtin_providers || [])
+    .map((p) => `<option value="${esc(p.id)}" ${curProvider === p.id ? "selected" : ""}>${p.id === "Local" ? "Local (Ollama)" : esc(p.id)}</option>`)
+    .join("");
+
+  const channelCards = (state.channels || []).length
+    ? (state.channels || [])
+        .map((c) => {
+          const active = curProvider === `channel:${c.id}`;
+          const cnt = (c.selected_models || []).length;
+          return `
+            <div class="tile-card ${active ? "active" : ""}">
+              <div class="tile-head">
+                <span class="tile-name">${esc(c.name)}</span>
+                <span class="pill ${active ? "accent" : ""}">${active ? plannerBadge : esc(c.protocol)}</span>
+              </div>
+              <div class="row-sub mono">${esc(c.base_url)}</div>
+              <div class="tile-foot">
+                <span class="subtle">已保存 ${cnt} 个模型</span>
+                <div class="row-actions">
+                  ${active ? "" : `<button class="btn btn-sm" data-use-provider="channel:${esc(c.id)}">选用</button>`}
+                  <button class="btn btn-sm" data-edit-channel="${esc(c.id)}">管理</button>
+                </div>
+              </div>
+            </div>`;
+        })
+        .join("")
+    : `<div class="tile-card" style="grid-column:1/-1"><div class="row-sub">还没有自定义渠道商。支持接入 OpenAI Chat / Responses / Google / Anthropic 协议，并自动拉取上游模型列表。</div></div>`;
+
+  const accountCards = (state.accounts || [])
+    .map((a) => {
+      const active = curProvider === `sub:${a.id}`;
+      let ok = Boolean(a.access_token);
+      let label = ok ? "已授权" : "未登录";
+      if (a.auth_mode === "cli") {
+        const cs = cliStatus.codex;
+        ok = cs === "signed-in";
+        label = cs === "signed-in" ? "CLI 已登录" : cs === "missing" ? "未安装 CLI" : "CLI 未登录";
+      }
+      const cnt = (a.selected_models || []).filter((m) => m.toLowerCase() !== "default").length;
+      return `
+        <div class="tile-card ${active ? "active" : ""}">
+          <div class="tile-head">
+            <div style="display:flex;align-items:center;gap:7px;min-width:0">
+              <span class="dot ${ok ? "ready" : "off"}"></span>
+              <span class="tile-name">${esc(a.name)}</span>
+            </div>
+              <span class="pill ${active ? "accent" : ""}">${active ? plannerBadge : esc(a.auth_mode.toUpperCase())}</span>
+          </div>
+          <div class="row-sub">${esc(label)} · 已选 ${cnt} 个模型</div>
+          <div class="tile-foot">
+            <span class="subtle mono">${esc(a.protocol)}</span>
+            <div class="row-actions">
+              ${active ? "" : `<button class="btn btn-sm" data-use-provider="sub:${esc(a.id)}">选用</button>`}
+              <button class="btn btn-sm" data-edit-account="${esc(a.id)}">配置</button>
+            </div>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  const managed = new Set(Object.values(state.realtime_engines || {}).map(item => item.key));
+  const keyEnvs = (state.builtin_providers || []).filter(p => p.key_env && !managed.has(p.key_env));
+
+  $("paneBody").innerHTML = `
+    <div class="hero-card">
+      <div class="hero-top">
+        <div class="hero-meta">
+          <span class="pill accent">主规划引擎</span>
+          <span class="subtle">${s.realtime_enabled ? "关闭实时执行后使用" : "下一次任务生效"}</span>
+        </div>
+        <div class="row-actions">
+          <select id="selProvider" style="width:165px">
+            ${chOpts ? `<optgroup label="自定义渠道商">${chOpts}</optgroup>` : ""}
+            <optgroup label="订阅账户">${subOpts}</optgroup>
+            <optgroup label="内置提供商">${builtinOpts}</optgroup>
+          </select>
+          ${
+            quickModels.length
+              ? `<select id="selQuickModel" style="width:205px">${quickModels
+                  .map((m) => `<option value="${esc(m)}" ${m === curModel ? "selected" : ""}>${esc(m)}</option>`)
+                  .join("")}</select>`
+              : `<input type="text" id="inpModel" class="mono" style="width:205px" value="${esc(curModel)}" placeholder="输入模型名" />`
+          }
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:10px;border-top:0.5px solid var(--hairline)">
+        <div class="row-info">
+          <span class="row-title">模型思考强度</span>
+          <span class="row-sub">${esc(effortObj.note)}</span>
+        </div>
+        <div class="segmented" id="effortSeg">
+          ${EFFORT_OPTIONS.map((o) => `<button data-effort="${esc(o.id)}" class="${curEffort === o.id ? "active" : ""}">${o.label}</button>`).join("")}
+        </div>
+      </div>
+    </div>
+
+    ${realtimePanel(s)}
+
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">自定义渠道商</span>
+        <button class="btn btn-sm btn-primary" id="btnAddChannel">+ 添加渠道商</button>
+      </div>
+      <div class="bento-grid">${channelCards}</div>
+    </div>
+
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">订阅账户</span>
+        <button class="btn btn-sm" id="btnAddAccount">+ 添加账户</button>
+      </div>
+      <div class="bento-grid">${accountCards}</div>
+    </div>
+
+    <details class="drawer">
+      <summary>
+        <span>其他内置提供商 API Key（已配置 ${keyEnvs.filter(p => state.saved_key_envs.includes(p.key_env)).length} 项）</span>
+        <span class="subtle">展开配置</span>
+      </summary>
+      <div class="row">
+        <select id="selKeyEnv" style="width:210px">
+          ${keyEnvs
+            .map((p) => {
+              const has = (state.saved_key_envs || []).includes(p.key_env);
+              return `<option value="${esc(p.key_env)}" ${p.id === curProvider ? "selected" : ""}>${esc(p.key_env)}${has ? " ✓" : ""}</option>`;
+            })
+            .join("")}
+        </select>
+        <input type="password" id="inpApiKey" class="mono" style="flex:1" placeholder="粘贴 API Key 后点击保存…" />
+        <button class="btn btn-primary" id="btnSaveKey">保存</button>
+      </div>
+    </details>
+  `;
+
+  for (const [value, id] of drafts) {
+    if (value && $(`rtKey-${id}`)) $(`rtKey-${id}`).value = value;
+  }
+  bindRealtime(s);
+  $("selProvider").onchange = (e) => {
+    const provider = e.target.value;
+    saveSettings({ provider, model: defaultModelFor(provider) });
+  };
+  if ($("inpModel")) $("inpModel").onchange = (e) => saveSettings({ model: e.target.value.trim() });
+  if ($("selQuickModel")) $("selQuickModel").onchange = (e) => saveSettings({ model: e.target.value });
+  $("effortSeg").onclick = (e) => {
+    const btn = e.target.closest("button");
+    if (btn && btn.dataset.effort !== undefined) saveSettings({ reasoning_effort: btn.dataset.effort });
+  };
+
+  document.querySelectorAll("[data-use-provider]").forEach((btn) => {
+    btn.onclick = () => {
+      const pid = btn.dataset.useProvider;
+      saveSettings({ provider: pid, model: defaultModelFor(pid) });
+    };
+  });
+  document.querySelectorAll("[data-edit-account]").forEach((btn) => {
+    btn.onclick = () => {
+      const acc = state.accounts.find((a) => a.id === btn.dataset.editAccount);
+      if (acc) openAccountModal({ ...acc }, false);
+    };
+  });
+  document.querySelectorAll("[data-edit-channel]").forEach((btn) => {
+    btn.onclick = () => {
+      const ch = state.channels.find((c) => c.id === btn.dataset.editChannel);
+      if (ch) openChannelModal({ ...ch }, false);
+    };
+  });
+
+  $("btnAddAccount").onclick = () => {
+    const kind = "codex";
+    const preset = state.subscription_presets[kind];
+    const count = (state.accounts || []).filter((a) => a.kind === kind).length;
+    const models = (preset.default_models || []).filter((m) => m.toLowerCase() !== "default");
+    openAccountModal(
+      {
+        id: `${kind}-${Math.floor(Date.now() % 10000)}`,
+        kind,
+        name: count ? `${preset.name} #${count + 1}` : preset.name,
+        auth_mode: preset.auth_mode,
+        protocol: preset.protocol,
+        base_url: preset.base_url,
+        access_token: "",
+        refresh_token: "",
+        expires_at: 0,
+        client_id: "",
+        client_secret: "",
+        authorize_url: preset.authorize_url,
+        token_url: preset.token_url,
+        scope: preset.scope,
+        fetched_models: [],
+        selected_models: [],
+        enabled: true,
+      },
+      true
+    );
+  };
+
+  $("btnAddChannel").onclick = () => {
+    openChannelModal(
+      {
+        id: "",
+        name: "",
+        protocol: "openai-chat",
+        base_url: "https://api.openai.com/v1",
+        api_key: "",
+        fetched_models: [],
+        selected_models: [],
+        enabled: true,
+      },
+      true
+    );
+  };
+
+  $("btnSaveKey").onclick = async () => {
+    const env = $("selKeyEnv").value;
+    const val = $("inpApiKey").value.trim();
+    if (!val) return;
+    await saveSettings({ api_keys: { [env]: val } });
+  };
+}
+
+// MARK: - 2. Control, Safety & Decision Engine Workspace (with Laya Local Deployment)
+
+function renderControl() {
+  const s = state.settings;
+  const spd = Number(s.speed ?? 0.5);
+  const dMode = s.decider_mode || "local";
+  const dProvider = s.decider_provider || "Local";
+
+  const subOpts = (state.accounts || [])
+    .map((a) => `<option value="sub:${esc(a.id)}" ${dProvider === `sub:${a.id}` ? "selected" : ""}>${esc(a.name)}</option>`)
+    .join("");
+  const chOpts = (state.channels || [])
+    .map((c) => `<option value="channel:${esc(c.id)}" ${dProvider === `channel:${c.id}` ? "selected" : ""}>${esc(c.name)}</option>`)
+    .join("");
+  const builtinOpts = (state.builtin_providers || [])
+    .map((p) => `<option value="${esc(p.id)}" ${dProvider === p.id ? "selected" : ""}>${p.id === "Local" ? "Local (Ollama)" : esc(p.id)}</option>`)
+    .join("");
+
+  let layaBlock = "";
+  if (dMode === "laya") {
+    const ls = layaState;
+    const inst = ls?.install || {};
+    const installing = inst.status === "installing";
+    const starting = Boolean(ls?.managed && !ls?.running);
+    const statusText = !ls
+      ? "检测中…"
+      : ls.running
+        ? "本地 laya-serve 运行中"
+        : starting
+          ? "服务启动中（加载权重）…"
+          : ls.installed
+            ? "已安装 laya，服务未启动"
+            : "本机尚未安装 laya[serve]";
+    const pillCls = ls?.running ? "ok" : (ls?.installed || starting) ? "warn" : "";
+    layaBlock = `
+      <div class="row stack">
+        <div class="row-head">
+          <span class="row-title">Laya 本地部署状态</span>
+          <span class="pill ${pillCls}">${esc(statusText)}</span>
+        </div>
+        <div class="row-sub" id="layaMsg">${esc(
+          installing
+            ? inst.note
+            : starting
+              ? "laya-serve 进程已拉起，首次启动会从镜像下载/加载模型权重，请稍候…"
+              : inst.error || "非自回归 System-1 决策模型，单次评估约 30ms；服务地址填 local 可走进程内直连。"
+        )}</div>
+        <div class="row-actions">
+          ${!ls?.installed ? `<button class="btn btn-sm btn-primary" id="btnLayaInstall" ${installing ? "disabled" : ""}>${installing ? "安装中…" : "一键安装 Laya"}</button>` : ""}
+          ${ls?.installed && !ls?.running && !starting ? `<button class="btn btn-sm btn-primary" id="btnLayaStart">启动本地服务</button>` : ""}
+          ${ls?.managed ? `<button class="btn btn-sm btn-danger" id="btnLayaStop">停止服务</button>` : ""}
+          <button class="btn btn-sm" id="btnLayaRefresh">刷新状态</button>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info"><span class="row-title">Laya 服务地址</span><span class="row-sub">默认本机 laya-serve 地址，填写 local 可免服务进程内推理</span></div>
+        <input type="text" id="inpLayaUrl" class="mono" style="width:285px" value="${esc(s.laya_url || "http://127.0.0.1:8000/v1")}" />
+      </div>
+      <div class="row">
+        <div class="row-info"><span class="row-title">Laya 模型名</span><span class="row-sub">中文推荐 multilingual，纯英文可用 english，留空自动路由</span></div>
+        <input type="text" id="inpLayaModel" class="mono" style="width:285px" value="${esc(s.laya_model || "multilingual")}" />
+      </div>`;
+  }
+
+  $("paneBody").innerHTML = `
+    <div>
+      <div class="sec-head"><span class="sec-title">执行节奏与模式</span></div>
+      <div class="card" style="margin-bottom:10px">
+        <div class="row">
+          <div class="row-info"><span class="row-title">默认运行模式</span><span class="row-sub">接管与后台模式需先在下方开启键鼠授权。</span></div>
+          <div class="segmented" id="genModeSeg">
+            ${Object.entries(modes)
+              .map(([k, label]) => `<button data-mode="${k}" class="${s.mode === k ? "active" : ""}" ${controlsInput(k) && !s.drive_consent ? "disabled" : ""}>${label}</button>`)
+              .join("")}
+          </div>
+        </div>
+      </div>
+      <div class="bento-3" id="speedCards">
+        ${SPEED_PROFILES.map((p) => `
+          <button class="tile-card clickable ${Math.abs(spd - p.val) < 0.2 ? "active" : ""}" data-speed="${p.val}">
+            <div class="tile-head">
+              <span class="tile-name">${p.title}</span>
+              <span class="pill ${Math.abs(spd - p.val) < 0.2 ? "accent" : ""}">${p.badge}</span>
+            </div>
+            <div class="row-sub">${p.desc}</div>
+          </button>`).join("")}
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-head"><span class="sec-title">安全确认与接管授权</span></div>
+      <div class="card">
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">发送、删除、付款或输入密码前弹窗确认</span>
+            <span class="row-sub">在微信回车发送或点击高风险按钮前自动弹出核对卡片，防止发错人。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkConfirmRisky" ${s.confirm_risky !== false ? "checked" : ""}/><span></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">确认等待超时</span>
+            <span class="row-sub">超时未点击「确认执行」将自动拦截该操作。</span>
+          </div>
+          <div class="row-actions">
+            <button class="btn btn-sm" id="btnCdMinus">−</button>
+            <span class="mono" style="min-width:34px;text-align:center">${Number(s.countdown ?? 8)} s</span>
+            <button class="btn btn-sm" id="btnCdPlus">+</button>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">单任务最大步数上限</span>
+            <span class="row-sub">默认 50 批；填 0 表示不限制步数（随时可用急停快捷键中止）。</span>
+          </div>
+          <input type="number" id="inpMaxBatches" min="0" max="500" value="${Number(s.max_batches ?? 50)}" style="width:90px" />
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">允许真实键鼠操作（接管 / 后台模式）</span>
+            <span class="row-sub">随时按急停快捷键或晃动鼠标立即中止任务。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkDrive" ${s.drive_consent ? "checked" : ""}/><span></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info"><span class="row-title">鼠标接管打断灵敏度</span></div>
+          <div class="segmented" id="tolSeg">
+            ${[["sensitive", "灵敏"], ["standard", "标准"], ["assistive", "宽松"]]
+              .map(([k, l]) => `<button data-v="${k}" class="${(s.pointer_tolerance || "standard") === k ? "active" : ""}">${l}</button>`)
+              .join("")}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-head"><span class="sec-title">决策模型 (Decider)</span></div>
+      <div class="card">
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">风险与进度决策引擎</span>
+            <span class="row-sub">推荐「本地规则」或本地部署的「Laya 决策模型」，避免远程模型超时拖慢每一步操作。</span>
+          </div>
+          <select id="selDeciderMode" style="width:230px">
+            <option value="local" ${dMode === "local" ? "selected" : ""}>本地规则 (local · 零延迟)</option>
+            <option value="laya" ${dMode === "laya" ? "selected" : ""}>Laya 本地决策模型 (~30ms)</option>
+            <option value="custom" ${dMode === "custom" ? "selected" : ""}>自定义 URL + API / Ollama</option>
+            <option value="provider" ${dMode === "provider" ? "selected" : ""}>已配置提供商 / 渠道</option>
+            <option value="same" ${dMode === "same" ? "selected" : ""}>跟随当前主规划模型（较慢）</option>
+          </select>
+        </div>
+        ${layaBlock}
+        ${
+          dMode === "provider"
+            ? `<div class="row"><div class="row-info"><span class="row-title">决策提供商</span></div>
+                 <select id="selDeciderProvider" style="width:230px">
+                   ${chOpts ? `<optgroup label="自定义渠道商">${chOpts}</optgroup>` : ""}
+                   <optgroup label="订阅账户">${subOpts}</optgroup>
+                   <optgroup label="内置提供商">${builtinOpts}</optgroup>
+                 </select></div>
+               <div class="row"><div class="row-info"><span class="row-title">决策模型</span></div>
+                 <input type="text" id="inpDeciderModel" class="mono" style="width:230px" value="${esc(s.decider_model || "")}" /></div>`
+            : ""
+        }
+        ${
+          dMode === "custom"
+            ? `<div class="row"><div class="row-info"><span class="row-title">接口协议</span></div>
+                 <select id="selDeciderProto" style="width:245px">
+                   ${Object.entries(PROTOCOL_LABELS).map(([k, v]) => `<option value="${k}" ${(s.decider_protocol || "openai-chat") === k ? "selected" : ""}>${v}</option>`).join("")}
+                 </select></div>
+               <div class="row"><div class="row-info"><span class="row-title">Base URL</span></div>
+                 <input type="text" id="inpDeciderUrl" class="mono" style="width:245px" value="${esc(s.decider_url || "")}" placeholder="http://127.0.0.1:11434/v1" /></div>
+               <div class="row"><div class="row-info"><span class="row-title">模型 ID</span></div>
+                 <input type="text" id="inpDeciderModel" class="mono" style="width:245px" value="${esc(s.decider_model || "")}" placeholder="qwen2.5:3b" /></div>
+               <div class="row"><div class="row-info"><span class="row-title">API Key</span></div>
+                 <input type="password" id="inpDeciderKey" class="mono" style="width:245px" value="${esc(s.decider_api_key || "")}" placeholder="本地服务可留空" /></div>`
+            : ""
+        }
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-head"><span class="sec-title">指针浮标与屏幕标注</span></div>
+      <div class="card">
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">显示指针浮标</span>
+            <span class="row-sub">在鼠标右下方显示轻量化状态浮标，完全点击穿透，不遮挡操作。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkOverlay" ${s.show_overlay !== false ? "checked" : ""}/><span></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">空闲时保持浮标跟随</span>
+            <span class="row-sub">关闭后仅在语音聆听、任务执行或待确认时浮现。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkFollowCursor" ${s.follow_cursor !== false ? "checked" : ""}/><span></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">允许在屏幕上绘制指引标注</span>
+            <span class="row-sub">引导模式下绘制框选、箭头与编号提示。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkDraw" ${s.drawing_on !== false ? "checked" : ""}/><span></span></label>
+        </div>
+      </div>
+    </div>
+  `;
+
+  $("genModeSeg").onclick = (e) => {
+    const m = e.target.closest("button")?.dataset.mode;
+    if (m && !e.target.closest("button").disabled) saveSettings({ mode: m });
+  };
+  $("speedCards").onclick = (e) => {
+    const b = e.target.closest("[data-speed]");
+    if (b) saveSettings({ speed: Number(b.dataset.speed) });
+  };
+  $("chkConfirmRisky").onchange = (e) => saveSettings({ confirm_risky: e.target.checked });
+  $("btnCdMinus").onclick = () => saveSettings({ countdown: Math.max(5, Number(s.countdown ?? 8) - 1) });
+  $("btnCdPlus").onclick = () => saveSettings({ countdown: Math.min(30, Number(s.countdown ?? 8) + 1) });
+  $("chkDrive").onchange = (e) => saveSettings({ drive_consent: e.target.checked });
+  if ($("inpMaxBatches")) {
+    $("inpMaxBatches").onchange = (e) => saveSettings({ max_batches: Math.max(0, Math.min(500, Number(e.target.value) || 0)) });
+  }
+  $("tolSeg").onclick = (e) => {
+    const v = e.target.closest("button")?.dataset.v;
+    if (v) saveSettings({ pointer_tolerance: v });
+  };
+  $("chkOverlay").onchange = (e) => saveSettings({ show_overlay: e.target.checked });
+  $("chkFollowCursor").onchange = (e) => saveSettings({ follow_cursor: e.target.checked });
+  $("chkDraw").onchange = (e) => saveSettings({ drawing_on: e.target.checked });
+
+  $("selDeciderMode").onchange = (e) => saveSettings({ decider_mode: e.target.value });
+  if ($("selDeciderProvider")) {
+    $("selDeciderProvider").onchange = (e) => saveSettings({ decider_provider: e.target.value, decider_model: defaultModelFor(e.target.value) });
+  }
+  if ($("selDeciderProto")) $("selDeciderProto").onchange = (e) => saveSettings({ decider_protocol: e.target.value });
+  if ($("inpDeciderUrl")) $("inpDeciderUrl").onchange = (e) => saveSettings({ decider_url: e.target.value.trim() });
+  if ($("inpDeciderModel")) $("inpDeciderModel").onchange = (e) => saveSettings({ decider_model: e.target.value.trim() });
+  if ($("inpDeciderKey")) $("inpDeciderKey").onchange = (e) => saveSettings({ decider_api_key: e.target.value.trim() });
+
+  if (dMode === "laya") {
+    const refreshLaya = async () => {
+      layaState = await api("/api/decider/laya/status").catch(() => null);
+      if (currentPane === "control") renderControl();
+    };
+    if (!layaState) refreshLaya();
+    if (layaState?.install?.status === "installing" || (layaState?.managed && !layaState?.running)) {
+      layaPollTimer = setInterval(refreshLaya, 2000);
+    }
+    if ($("inpLayaUrl")) $("inpLayaUrl").onchange = (e) => { layaState = null; saveSettings({ laya_url: e.target.value.trim() }); };
+    if ($("inpLayaModel")) $("inpLayaModel").onchange = (e) => saveSettings({ laya_model: e.target.value.trim() });
+    if ($("btnLayaRefresh")) $("btnLayaRefresh").onclick = refreshLaya;
+    if ($("btnLayaInstall")) {
+      $("btnLayaInstall").onclick = async () => {
+        await post("/api/decider/laya/install", {});
+        await refreshLaya();
+      };
+    }
+    if ($("btnLayaStart")) {
+      $("btnLayaStart").onclick = async () => {
+        try {
+          layaState = await post("/api/decider/laya/start", {});
+          setTimeout(refreshLaya, 1800);
+          renderControl();
+        } catch (err) {
+          $("saveError").textContent = err.message;
+        }
+      };
+    }
+    if ($("btnLayaStop")) {
+      $("btnLayaStop").onclick = async () => {
+        layaState = await post("/api/decider/laya/stop", {});
+        renderControl();
+      };
+    }
+  }
+}
+
+// MARK: - 3. Voice Workspace
+
+function formatBytes(n) {
+  if (!n || n <= 0) return "";
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  return `${Math.max(1, Math.round(n / (1024 * 1024)))} MB`;
+}
+
+function renderVoice() {
+  const s = state.settings;
+  const stt = s.stt || "sensevoice:small";
+  const isCustom = stt === "custom";
+  const isLocalServer = stt === "whisper-local";
+  const engineMode = isCustom ? "custom" : isLocalServer ? "whisper-local" : "builtin";
+  const ttsEngine = s.tts_engine || "system";
+  const voices = ttsVoices;
+
+  $("paneBody").innerHTML = `
+    <div class="hero-card">
+      <div class="hero-top">
+        <div class="hero-meta">
+          <span class="pill accent">语音输入 (STT)</span>
+          <span class="mono subtle">16 kHz mono PCM</span>
+        </div>
+        <div class="row-actions">
+          <select id="selMic" style="width:185px">
+            <option value="">系统默认麦克风</option>
+            ${micDevices
+              .map((d, i) => `<option value="${esc(d.deviceId)}" ${s.mic_device_id === d.deviceId ? "selected" : ""}>${esc(d.label || `麦克风 ${i + 1}`)}</option>`)
+              .join("")}
+          </select>
+          <button class="btn btn-sm" id="btnRefreshMics">刷新</button>
+          <select id="selLang" style="width:120px">
+            <option value="zh" ${s.voice_language === "zh" ? "selected" : ""}>中文 (zh)</option>
+            <option value="en" ${s.voice_language === "en" ? "selected" : ""}>English (en)</option>
+            <option value="ja" ${s.voice_language === "ja" ? "selected" : ""}>日本語 (ja)</option>
+            <option value="" ${!s.voice_language ? "selected" : ""}>自动检测</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:10px;border-top:0.5px solid var(--hairline)">
+        <div class="row-info">
+          <span class="row-title">转写引擎与国内镜像</span>
+          <span class="row-sub">支持本机多款离线 ONNX 模型（SenseVoice / Paraformer / Whisper / Parakeet / Canary），或自定义接口。</span>
+        </div>
+        <div class="row-actions">
+          <select id="selSttEngine" style="width:175px">
+            <option value="builtin" ${engineMode === "builtin" ? "selected" : ""}>本机内置离线模型</option>
+            <option value="whisper-local" ${engineMode === "whisper-local" ? "selected" : ""}>本机 Whisper 服务</option>
+            <option value="custom" ${engineMode === "custom" ? "selected" : ""}>自定义 URL + API</option>
+          </select>
+          <input type="text" id="inpHf" class="mono" style="width:170px" value="${esc(s.hf_endpoint || "https://hf-mirror.com")}" title="HuggingFace 镜像地址" />
+        </div>
+      </div>
+    </div>
+
+    ${
+      isLocalServer || isCustom
+        ? `<div class="card">
+            <div class="row"><div class="row-info"><span class="row-title">STT Base URL</span></div>
+              <input type="text" id="inpSttUrl" class="mono" style="width:260px" value="${esc(s.stt_url || "http://127.0.0.1:8178/v1")}" /></div>
+            ${
+              isCustom
+                ? `<div class="row"><div class="row-info"><span class="row-title">模型名</span></div>
+                     <input type="text" id="inpSttModel" class="mono" style="width:260px" value="${esc(s.stt_model || "whisper-1")}" /></div>
+                   <div class="row"><div class="row-info"><span class="row-title">API Key</span></div>
+                     <input type="password" id="inpSttKey" class="mono" style="width:260px" value="${esc(s.stt_api_key || "")}" placeholder="本地服务可留空" /></div>`
+                : ""
+            }
+          </div>`
+        : ""
+    }
+
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">离线语音识别模型库 (STT)</span>
+        <span class="subtle" id="voiceDownloadHint">支持按需下载、切换与删除释放空间</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px" id="sttFilterBar">
+        ${[
+          ["all", "全部"],
+          ["zh", "中文推荐"],
+          ["multi", "多语种"],
+          ["western", "欧美极速"],
+          ["installed", "已下载"],
+        ]
+          .map(([k, label]) => `<button class="btn btn-sm ${voiceFilter === k ? "btn-primary" : ""}" data-vfilter="${k}">${label}</button>`)
+          .join("")}
+        <input type="text" id="inpSttSearch" placeholder="搜索 STT 模型（如 SenseVoice / Whisper / 中文）…" value="${esc(sttSearch)}" style="flex:1;min-width:170px;height:28px;font-size:12px" />
+      </div>
+      <div class="card" id="localVoiceList">
+        <div class="row"><span class="subtle">正在读取本机语音模型目录…</span></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">语音播报与离线 TTS 模型</span>
+        <span class="subtle" id="ttsDownloadHint">支持系统原生、离线神经语音下载与自定义接口</span>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">朗读任务结果</span>
+            <span class="row-sub">任务结束后自动语音播报摘要。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkSpeak" ${s.speak_replies ? "checked" : ""}/><span></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info"><span class="row-title">播报引擎</span></div>
+          <div class="row-actions">
+            <select id="selTtsEngine" style="width:185px">
+              <option value="system" ${ttsEngine === "system" ? "selected" : ""}>系统原生语音（免下载）</option>
+              <option value="local" ${ttsEngine === "local" ? "selected" : ""}>本机离线神经 TTS</option>
+              <option value="custom" ${ttsEngine === "custom" ? "selected" : ""}>自定义 TTS 接口</option>
+            </select>
+            <input type="range" id="rngTtsRate" min="0.7" max="1.6" step="0.1" value="${Number(s.tts_rate ?? 1.0)}" style="width:86px" />
+            <span class="mono subtle">${Number(s.tts_rate ?? 1.0).toFixed(1)}x</span>
+            <button class="btn btn-sm" id="btnTestVoice">试听</button>
+          </div>
+        </div>
+        ${
+          ttsEngine === "system"
+            ? `<div class="row">
+                <div class="row-info"><span class="row-title">系统音色</span></div>
+                <select id="selTtsVoice" style="width:220px">
+                  <option value="">系统默认</option>
+                  ${voices.map((v) => `<option value="${esc(v.name)}" ${s.tts_voice === v.name ? "selected" : ""}>${esc(v.name)} (${esc(v.lang)})</option>`).join("")}
+                </select>
+              </div>`
+            : ttsEngine === "local" && (s.tts_model || "") === "tts:vits-fanchen"
+              ? `<div class="row">
+                  <div class="row-info"><span class="row-title">说话人编号 (0–186)</span><span class="row-sub">VITS 凡尘内置 187 种中文音色</span></div>
+                  <input type="number" id="inpTtsSpeaker" min="0" max="186" value="${Number(s.tts_speaker || 0)}" style="width:90px" />
+                </div>`
+              : ttsEngine === "custom"
+                ? `<div class="row"><div class="row-info"><span class="row-title">TTS Base URL</span></div>
+                     <input type="text" id="inpTtsUrl" class="mono" style="width:260px" value="${esc(s.tts_url || "")}" placeholder="https://api.openai.com/v1" /></div>
+                   <div class="row"><div class="row-info"><span class="row-title">模型与音色</span></div>
+                     <div class="row-actions">
+                       <input type="text" id="inpTtsCustomModel" class="mono" style="width:125px" value="${esc(s.tts_custom_model || "tts-1")}" />
+                       <input type="text" id="inpTtsCustomVoice" class="mono" style="width:125px" value="${esc(s.tts_custom_voice || "alloy")}" />
+                     </div></div>
+                   <div class="row"><div class="row-info"><span class="row-title">API Key</span></div>
+                     <input type="password" id="inpTtsKey" class="mono" style="width:260px" value="${esc(s.tts_api_key || "")}" placeholder="本地服务可留空" /></div>`
+                : ""
+        }
+      </div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;margin-bottom:6px">
+        <span class="subtle" style="font-size:12px">离线神经 TTS 模型库</span>
+        <input type="text" id="inpTtsSearch" placeholder="搜索 TTS 模型（如 Melo / VITS / 音色）…" value="${esc(ttsSearch)}" style="width:220px;height:28px;font-size:12px" />
+      </div>
+      <div class="card" id="localTtsList">
+        <div class="row"><span class="subtle">正在读取离线 TTS 模型目录…</span></div>
+      </div>
+    </div>
+  `;
+
+  $("selMic").onchange = (e) => saveSettings({ mic_device_id: e.target.value });
+  $("btnRefreshMics").onclick = async () => {
+    try {
+      await window.mydive.ensureMic();
+      const sTmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+      sTmp.getTracks().forEach((t) => t.stop());
+      micDevices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
+      renderVoice();
+    } catch (err) {
+      $("saveError").textContent = `无法获取麦克风列表：${err.message}`;
+    }
+  };
+  $("selLang").onchange = (e) => saveSettings({ voice_language: e.target.value });
+  $("selSttEngine").onchange = (e) => {
+    const v = e.target.value;
+    saveSettings({ stt: v === "builtin" ? "sensevoice:small" : v });
+  };
+  $("inpHf").onchange = (e) => saveSettings({ hf_endpoint: e.target.value.trim() || "https://hf-mirror.com" });
+  if ($("inpSttUrl")) $("inpSttUrl").onchange = (e) => saveSettings({ stt_url: e.target.value.trim() });
+  if ($("inpSttModel")) $("inpSttModel").onchange = (e) => saveSettings({ stt_model: e.target.value.trim() });
+  if ($("inpSttKey")) $("inpSttKey").onchange = (e) => saveSettings({ stt_api_key: e.target.value.trim() });
+  $("chkSpeak").onchange = (e) => saveSettings({ speak_replies: e.target.checked });
+  $("selTtsEngine").onchange = (e) => saveSettings({ tts_engine: e.target.value });
+  if ($("selTtsVoice")) $("selTtsVoice").onchange = (e) => saveSettings({ tts_voice: e.target.value });
+  if ($("inpTtsSpeaker")) $("inpTtsSpeaker").onchange = (e) => saveSettings({ tts_speaker: Math.max(0, Math.min(186, Number(e.target.value) || 0)) });
+  if ($("inpTtsUrl")) $("inpTtsUrl").onchange = (e) => saveSettings({ tts_url: e.target.value.trim() });
+  if ($("inpTtsCustomModel")) $("inpTtsCustomModel").onchange = (e) => saveSettings({ tts_custom_model: e.target.value.trim() });
+  if ($("inpTtsCustomVoice")) $("inpTtsCustomVoice").onchange = (e) => saveSettings({ tts_custom_voice: e.target.value.trim() });
+  if ($("inpTtsKey")) $("inpTtsKey").onchange = (e) => saveSettings({ tts_api_key: e.target.value.trim() });
+  $("rngTtsRate").onchange = (e) => saveSettings({ tts_rate: Number(e.target.value) });
+  $("sttFilterBar").querySelectorAll("[data-vfilter]").forEach((btn) => {
+    btn.onclick = () => {
+      voiceFilter = btn.dataset.vfilter;
+      renderVoice();
+    };
+  });
+  let lastVoiceInfo = null;
+  if ($("inpSttSearch")) {
+    $("inpSttSearch").oninput = (e) => {
+      sttSearch = e.target.value;
+      if (lastVoiceInfo) paintVoiceCatalogs(lastVoiceInfo);
+    };
+  }
+  if ($("inpTtsSearch")) {
+    $("inpTtsSearch").oninput = (e) => {
+      ttsSearch = e.target.value;
+      if (lastVoiceInfo) paintVoiceCatalogs(lastVoiceInfo);
+    };
+  }
+  $("btnTestVoice").onclick = async () => {
+    const btn = $("btnTestVoice");
+    if (btn.dataset.playing === "1") {
+      await post("/api/voice/stop-speak", {}).catch(() => {});
+      btn.dataset.playing = "0";
+      btn.textContent = "试听";
+      return;
+    }
+    btn.dataset.playing = "1";
+    btn.textContent = "停止";
+    $("saveError").textContent = "";
+    try {
+      await post("/api/voice/speak", {
+        text: "你好，我是 MyDive，语音播报已就绪。",
+        voice: $("selTtsVoice")?.value || state.settings.tts_voice || "",
+        rate: Number($("rngTtsRate").value),
+        engine: state.settings.tts_engine || "system",
+        model: state.settings.tts_model || "tts:melo-zh-en",
+        speaker: Number(state.settings.tts_speaker || 0),
+      });
+    } catch (err) {
+      $("saveError").textContent = `语音播报失败：${err.message}`;
+      btn.dataset.playing = "0";
+      btn.textContent = "试听";
+      return;
+    }
+    setTimeout(() => {
+      if (btn.isConnected && btn.dataset.playing === "1") {
+        btn.dataset.playing = "0";
+        btn.textContent = "试听";
+      }
+    }, 4500);
+  };
+
+  function paintVoiceCatalogs(info) {
+      const dl = info.download || {};
+      const ttsDl = info.tts_download || {};
+      const hint = $("voiceDownloadHint");
+      if (hint) {
+        if (dl.status === "downloading") hint.textContent = `正在下载 ${dl.model}（${Math.round((dl.progress || 0) * 100)}%）…`;
+        else if (dl.status === "error") hint.textContent = `下载失败：${dl.error}`;
+        else hint.textContent = "支持按需下载、切换与删除释放空间";
+      }
+      const ttsHint = $("ttsDownloadHint");
+      if (ttsHint) {
+        if (ttsDl.status === "downloading") ttsHint.textContent = `正在下载 ${ttsDl.model}（${Math.round((ttsDl.progress || 0) * 100)}%）…`;
+        else if (ttsDl.status === "error") ttsHint.textContent = `下载失败：${ttsDl.error}`;
+        else ttsHint.textContent = "支持系统原生、离线神经语音下载与自定义接口";
+      }
+
+      const sttBox = $("localVoiceList");
+      if (sttBox) {
+        const q = sttSearch.trim().toLowerCase();
+        const list = (info.stt_catalog || []).filter((m) => {
+          if (voiceFilter === "installed" && !m.installed) return false;
+          if (voiceFilter !== "all" && voiceFilter !== "installed" && m.category !== voiceFilter) return false;
+          if (!q) return true;
+          return `${m.id} ${m.title} ${m.tag || ""} ${m.desc || ""} ${m.engine || ""}`.toLowerCase().includes(q);
+        });
+        const curStt = state.settings.stt || "sensevoice:small";
+        sttBox.innerHTML = list.length
+          ? list
+              .map((m) => {
+                const isCur = curStt === m.id;
+                const isDl = dl.status === "downloading" && dl.model === m.id;
+                const pct = Math.max(4, Math.round((dl.progress || 0) * 100));
+                const sz = m.installed && m.disk_bytes ? formatBytes(m.disk_bytes) : m.size;
+                return `
+                  <div class="row" style="align-items:flex-start;gap:12px">
+                    <div class="row-info" style="flex:1;min-width:0">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                        <span class="row-title">${esc(m.title)}</span>
+                        ${m.tag ? `<span class="pill ${isCur ? "accent" : ""}">${esc(m.tag)}</span>` : ""}
+                        <span class="pill mono">${esc(sz)}</span>
+                        <span class="subtle mono" style="font-size:10.5px">${esc(m.engine)}</span>
+                      </div>
+                      <span class="row-sub">${esc(m.desc)}</span>
+                      ${isDl ? `<div class="progress-bar" style="margin-top:6px"><div class="progress-fill" style="width:${pct}%"></div></div>` : ""}
+                    </div>
+                    <div class="row-actions" style="flex-shrink:0">
+                      ${
+                        isDl
+                          ? `<button class="btn btn-sm" disabled>下载中 ${pct}%</button>`
+                          : !m.runtime_ok
+                            ? `<button class="btn btn-sm" disabled>运行时未就绪</button>`
+                            : m.installed
+                              ? `${isCur ? `<button class="btn btn-sm btn-primary" disabled>使用中</button>` : `<button class="btn btn-sm" data-stt-use="${esc(m.id)}">启用</button>`}
+                                 <button class="btn btn-sm btn-danger" data-stt-del="${esc(m.id)}">删除</button>`
+                              : `<button class="btn btn-sm btn-primary" data-stt-dl="${esc(m.id)}" ${dl.status === "downloading" ? "disabled" : ""}>下载</button>`
+                      }
+                    </div>
+                  </div>`;
+              })
+              .join("")
+          : `<div class="row"><span class="subtle">当前筛选下暂无模型。</span></div>`;
+
+        sttBox.querySelectorAll("[data-stt-use]").forEach((b) => {
+          b.onclick = () => saveSettings({ stt: b.dataset.sttUse });
+        });
+        sttBox.querySelectorAll("[data-stt-dl]").forEach((b) => {
+          b.onclick = async () => {
+            await post("/api/voice/install", { model: b.dataset.sttDl });
+            refreshVoiceModels();
+          };
+        });
+        sttBox.querySelectorAll("[data-stt-del]").forEach((b) => {
+          b.onclick = async () => {
+            b.disabled = true;
+            try {
+              const res = await post("/api/voice/remove", { model: b.dataset.sttDel });
+              if (res?.state) state = res.state;
+              refreshVoiceModels();
+            } catch (err) {
+              $("saveError").textContent = `删除失败：${err.message}`;
+              b.disabled = false;
+            }
+          };
+        });
+      }
+
+      const ttsBox = $("localTtsList");
+      if (ttsBox) {
+        const tq = ttsSearch.trim().toLowerCase();
+        const list = (info.tts_catalog || []).filter((m) => {
+          if (!tq) return true;
+          return `${m.id} ${m.title} ${m.tag || ""} ${m.desc || ""}`.toLowerCase().includes(tq);
+        });
+        const curTtsEng = state.settings.tts_engine || "system";
+        const curTts = state.settings.tts_model || "tts:melo-zh-en";
+        ttsBox.innerHTML = list.length
+          ? list
+              .map((m) => {
+                const isCur = curTtsEng === "local" && curTts === m.id;
+                const isDl = ttsDl.status === "downloading" && ttsDl.model === m.id;
+                const pct = Math.max(4, Math.round((ttsDl.progress || 0) * 100));
+                const sz = m.installed && m.disk_bytes ? formatBytes(m.disk_bytes) : m.size;
+                return `
+                  <div class="row" style="align-items:flex-start;gap:12px">
+                    <div class="row-info" style="flex:1;min-width:0">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                        <span class="row-title">${esc(m.title)}</span>
+                        ${m.tag ? `<span class="pill ${isCur ? "accent" : ""}">${esc(m.tag)}</span>` : ""}
+                        <span class="pill mono">${esc(sz)}</span>
+                      </div>
+                      <span class="row-sub">${esc(m.desc)}</span>
+                      ${isDl ? `<div class="progress-bar" style="margin-top:6px"><div class="progress-fill" style="width:${pct}%"></div></div>` : ""}
+                    </div>
+                    <div class="row-actions" style="flex-shrink:0">
+                      ${
+                        isDl
+                          ? `<button class="btn btn-sm" disabled>下载中 ${pct}%</button>`
+                          : !m.runtime_ok
+                            ? `<button class="btn btn-sm" disabled>运行时未就绪</button>`
+                            : m.installed
+                              ? `${isCur ? `<button class="btn btn-sm btn-primary" disabled>使用中</button>` : `<button class="btn btn-sm" data-tts-use="${esc(m.id)}">启用</button>`}
+                                 <button class="btn btn-sm btn-danger" data-tts-del="${esc(m.id)}">删除</button>`
+                              : `<button class="btn btn-sm btn-primary" data-tts-dl="${esc(m.id)}" ${ttsDl.status === "downloading" ? "disabled" : ""}>下载</button>`
+                      }
+                    </div>
+                  </div>`;
+              })
+              .join("")
+          : `<div class="row"><span class="subtle">暂无离线 TTS 模型。</span></div>`;
+
+        ttsBox.querySelectorAll("[data-tts-use]").forEach((b) => {
+          b.onclick = () => saveSettings({ tts_engine: "local", tts_model: b.dataset.ttsUse });
+        });
+        ttsBox.querySelectorAll("[data-tts-dl]").forEach((b) => {
+          b.onclick = async () => {
+            await post("/api/voice/tts/install", { model: b.dataset.ttsDl });
+            refreshVoiceModels();
+          };
+        });
+        ttsBox.querySelectorAll("[data-tts-del]").forEach((b) => {
+          b.onclick = async () => {
+            b.disabled = true;
+            try {
+              const res = await post("/api/voice/tts/remove", { model: b.dataset.ttsDel });
+              if (res?.state) state = res.state;
+              refreshVoiceModels();
+            } catch (err) {
+              $("saveError").textContent = `删除失败：${err.message}`;
+              b.disabled = false;
+            }
+          };
+        });
+      }
+  }
+
+  async function refreshVoiceModels() {
+    try {
+      const info = await api("/api/voice/status");
+      lastVoiceInfo = info;
+      const dl = info.download || {};
+      const ttsDl = info.tts_download || {};
+      const anyBusy = dl.status === "downloading" || ttsDl.status === "downloading";
+      if (anyBusy && !voicePollTimer) {
+        voicePollTimer = setInterval(refreshVoiceModels, 900);
+      } else if (!anyBusy && voicePollTimer) {
+        clearInterval(voicePollTimer);
+        voicePollTimer = null;
+      }
+      paintVoiceCatalogs(info);
+    } catch {}
+  }
+  refreshVoiceModels();
+}
+
+// MARK: - 4. MCP Server & CLI Workspace
+
+async function copyText(text, btn) {
+  try {
+    if (window.mydive?.copyText) await window.mydive.copyText(text);
+    else await navigator.clipboard.writeText(text);
+    if (btn) {
+      const prev = btn.textContent;
+      btn.textContent = "已复制";
+      setTimeout(() => { if (btn.isConnected) btn.textContent = prev; }, 1400);
+    }
+  } catch {}
+}
+
+function renderMcpCli() {
+  const s = state.settings;
+  const info = mcpState;
+  const port = Number(s.mcp_http_port || info?.port || 8767);
+  const mcpMode = (s.mcp_mode || info?.mode || "tools") === "agent" ? "agent" : "tools";
+  const noAuth = Boolean(s.mcp_no_auth ?? info?.no_auth);
+  const py = info?.python || "python3";
+  const pyPath = info?.pythonpath || "";
+  const cli = info?.cli_path || "mydive";
+  const httpUrl = info?.http_url || `http://127.0.0.1:${port}/mcp`;
+  const tok = info?.token || "";
+
+  const stdioJson = JSON.stringify(
+    {
+      mcpServers: {
+        mydive: {
+          command: py,
+          args: ["-m", "mydive.cli", "mcp", "--mode", mcpMode],
+          env: pyPath ? { PYTHONPATH: pyPath } : {},
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const httpEntry = noAuth
+    ? { url: httpUrl }
+    : { url: httpUrl, headers: { Authorization: `Bearer ${tok}` } };
+  const httpJson = JSON.stringify({ mcpServers: { mydive: httpEntry } }, null, 2);
+
+  const cliCommands = [
+    { label: "接管执行单次任务", cmd: `${cli} run --live "打开微信搜索鸽子三兄弟"` },
+    { label: "启动 Stdio MCP Server", cmd: `${cli} mcp` },
+    { label: "查看自定义渠道 / 订阅账户", cmd: `${cli} channel list && ${cli} account list` },
+    { label: "终端查看应用专属笔记", cmd: `${cli} notes list` },
+  ];
+
+  const tools = info?.tools || [];
+  const pillText = !info ? "检测中…" : info.running ? "HTTP MCP 运行中" : info.mcp_installed ? "Stdio 已就绪 · HTTP 未启动" : "未安装 mcp 依赖";
+  const pillCls = info?.running ? "ok" : info?.mcp_installed ? "accent" : "warn";
+
+  $("paneBody").innerHTML = `
+    <div class="hero-card">
+      <div class="hero-top">
+        <div class="hero-meta">
+          <span class="pill ${pillCls}">${esc(pillText)}</span>
+          <span class="subtle">把 MyDive 作为桌面手脚挂入 Antigravity / Cursor / Claude / DSH</span>
+        </div>
+        <div class="row-actions">
+          ${info?.running ? `<button class="btn btn-sm btn-danger" id="btnMcpStop">停止 HTTP 服务</button>` : `<button class="btn btn-sm btn-primary" id="btnMcpStart" ${info?.mcp_installed === false ? "disabled" : ""}>启动 HTTP MCP</button>`}
+          <button class="btn btn-sm" id="btnMcpRefresh">刷新</button>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:9px;padding-top:10px;border-top:0.5px solid var(--hairline)">
+        <div class="row-head">
+          <div class="row-info">
+            <span class="row-title">MCP 暴露模式</span>
+            <span class="row-sub">${
+              mcpMode === "agent"
+                ? "任务代理模式：暴露 mydive_execute（45s 内自动返回）、mydive_observe（250ms 轻量看屏）、mydive_stop 与重置会话，避免宿主超时与反复重跑。"
+                : "工具模式：暴露截屏与键鼠等底层工具，由 DSH / Cursor 等宿主自己的大脑逐步控屏。"
+            }</span>
+          </div>
+          <div class="segmented" id="mcpModeSeg">
+            <button data-mm="tools" class="${mcpMode === "tools" ? "active" : ""}">工具模式</button>
+            <button data-mm="agent" class="${mcpMode === "agent" ? "active" : ""}">任务代理</button>
+          </div>
+        </div>
+        <div class="row-head">
+          <div class="row-info">
+            <span class="row-title">HTTP MCP 监听地址与鉴权</span>
+            <span class="row-sub mono">${esc(httpUrl)}</span>
+          </div>
+          <div class="row-actions">
+            <span class="subtle">端口</span>
+            <input type="text" id="inpMcpPort" class="mono" style="width:74px" value="${port}" title="HTTP 端口" />
+          </div>
+        </div>
+        <div class="row-head">
+          <div class="row-info">
+            <span class="row-title">本机免 Token 鉴权（仅限 127.0.0.1）</span>
+            <span class="row-sub">开启后 DSH / Cursor 等本机客户端无需配置 Authorization 头，直接填 URL 即可连。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkMcpNoAuth" ${noAuth ? "checked" : ""}/><span></span></label>
+        </div>
+        ${
+          !noAuth
+            ? `<div class="row-actions" style="width:100%">
+                 <input type="${mcpTokenVisible ? "text" : "password"}" id="inpMcpTok" class="mono" style="flex:1" value="${esc(tok)}" readonly />
+                 <button class="btn btn-sm" id="btnToggleTok">${mcpTokenVisible ? "隐藏" : "显示"}</button>
+                 <button class="btn btn-sm btn-primary" id="btnCopyTok">复制 Token</button>
+                 <button class="btn btn-sm" id="btnRegenTok">重置</button>
+               </div>`
+            : ""
+        }
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">客户端 MCP 接入配置（可直接粘贴）</span>
+        <div class="row-actions">
+          <div class="segmented" id="mcpTabSeg">
+            <button data-t="stdio" class="${mcpSnippetTab === "stdio" ? "active" : ""}">Stdio（推荐）</button>
+            <button data-t="http" class="${mcpSnippetTab === "http" ? "active" : ""}">Streamable HTTP</button>
+          </div>
+          <button class="btn btn-sm btn-primary" id="btnCopyMcpJson">复制 JSON</button>
+        </div>
+      </div>
+      <div class="code-box" id="mcpJsonBox">${esc(mcpSnippetTab === "stdio" ? stdioJson : httpJson)}</div>
+    </div>
+
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">CLI 常用命令</span>
+        <span class="mono subtle">${esc(cli)}</span>
+      </div>
+      <div class="card">
+        ${cliCommands
+          .map(
+            (c, i) => `
+          <div class="row">
+            <div class="row-info">
+              <span class="row-title">${esc(c.label)}</span>
+              <span class="row-sub mono">${esc(c.cmd)}</span>
+            </div>
+            <button class="btn btn-sm" data-copy-cli="${i}">复制</button>
+          </div>`
+          )
+          .join("")}
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">已暴露的 MCP 工具（共 ${tools.length} 个）</span>
+      </div>
+      <div class="bento-grid">
+        ${tools
+          .map(
+            (t) => `
+          <div class="tile-card">
+            <span class="tile-name mono">${esc(t.name)}</span>
+            <span class="row-sub">${esc(t.desc)}</span>
+          </div>`
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
+
+  const refreshMcp = async () => {
+    mcpState = await api("/api/mcp/status").catch(() => null);
+    if (currentPane === "mcp") renderMcpCli();
+  };
+  if (!mcpState) refreshMcp();
+
+  $("mcpModeSeg").onclick = async (e) => {
+    const mm = e.target.closest("button")?.dataset.mm;
+    if (!mm || mm === mcpMode) return;
+    mcpState = null;
+    await saveSettings({ mcp_mode: mm });
+  };
+  $("mcpTabSeg").onclick = (e) => {
+    const t = e.target.closest("button")?.dataset.t;
+    if (t) { mcpSnippetTab = t; renderMcpCli(); }
+  };
+  $("btnCopyMcpJson").onclick = () => copyText(mcpSnippetTab === "stdio" ? stdioJson : httpJson, $("btnCopyMcpJson"));
+  $("chkMcpNoAuth").onchange = async (e) => {
+    mcpState = null;
+    await saveSettings({ mcp_no_auth: e.target.checked });
+  };
+  if ($("btnToggleTok")) $("btnToggleTok").onclick = () => { mcpTokenVisible = !mcpTokenVisible; renderMcpCli(); };
+  if ($("btnCopyTok")) $("btnCopyTok").onclick = () => copyText(tok, $("btnCopyTok"));
+  if ($("btnRegenTok")) {
+    $("btnRegenTok").onclick = async () => {
+      mcpState = await post("/api/mcp/regen-token", {});
+      renderMcpCli();
+    };
+  }
+  $("inpMcpPort").onchange = async (e) => {
+    const p = Math.max(1024, Math.min(65535, Number(e.target.value) || 8767));
+    mcpState = null;
+    await saveSettings({ mcp_http_port: p });
+  };
+  $("btnMcpRefresh").onclick = refreshMcp;
+  if ($("btnMcpStart")) {
+    $("btnMcpStart").onclick = async () => {
+      try {
+        mcpState = await post("/api/mcp/start", {});
+        renderMcpCli();
+      } catch (err) {
+        $("saveError").textContent = `启动 MCP 失败：${err.message}`;
+      }
+    };
+  }
+  if ($("btnMcpStop")) {
+    $("btnMcpStop").onclick = async () => {
+      mcpState = await post("/api/mcp/stop", {});
+      renderMcpCli();
+    };
+  }
+  document.querySelectorAll("[data-copy-cli]").forEach((btn) => {
+    btn.onclick = () => copyText(cliCommands[Number(btn.dataset.copyCli)].cmd, btn);
+  });
+}
+
+// MARK: - 5. Shortcuts, Permissions & Privacy Workspace
+
+function keyEventToAccel(e) {
+  const mods = [];
+  if (e.metaKey || e.ctrlKey) mods.push("CommandOrControl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (!mods.length) return null;
+  if (new Set(["Meta", "Control", "Alt", "Shift"]).has(e.key)) return null;
+  const key = e.key === " " ? "Space" : e.key === "Escape" ? "Escape" : e.key.length === 1 ? e.key.toUpperCase() : e.key;
+  return [...mods, key].join("+");
+}
+
+function renderSystem() {
+  const s = state?.settings || {};
+  const shortcutRows = [
+    ["shortcut_voice", "全局语音输入（一键开始 / 结束）", s.shortcut_voice || "Alt+Space"],
+    ["shortcut_open", "唤起任务面板", s.shortcut_open || "CommandOrControl+Shift+Space"],
+    ["shortcut_stop", "全局紧急停止", s.shortcut_stop || "CommandOrControl+Shift+Escape"],
+  ];
+
+  $("paneBody").innerHTML = `
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">全局快捷键</span>
+        <button class="btn btn-sm" id="btnResetShortcuts">恢复默认</button>
+      </div>
+      <div class="card">
+        ${shortcutRows
+          .map(
+            ([field, title, val]) => `
+          <div class="row">
+            <div class="row-info"><span class="row-title">${title}</span></div>
+            <div class="row-actions">
+              <span class="keycap" id="kc_${field}">${esc(formatAccel(val))}</span>
+              <button class="btn btn-sm" data-record="${field}">修改</button>
+            </div>
+          </div>`
+          )
+          .join("")}
+        <div class="row-note">点击「修改」后直接按下新组合键（需含 ⌘ / Ctrl / ⌥ 修饰键），按 Esc 取消录制。</div>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-head"><span class="sec-title">系统权限检查</span></div>
+      <div id="permissions"></div>
+    </div>
+
+    <div>
+      <div class="sec-head"><span class="sec-title">隐私、记忆与启动</span></div>
+      <div class="card">
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">允许模型看到 MyDive 自身窗口</span>
+            <span class="row-sub">推荐保持关闭，防止截图拍到浮窗或浮标干扰点击定位。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkSeeSelf" ${s.let_model_see ? "checked" : ""}/><span></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">本机任务历史</span>
+            <span class="row-sub">当前保存 ${(state?.recent || []).length} 条最近任务（仅存于本机）</span>
+          </div>
+          <div class="row-actions">
+            <label class="switch"><input type="checkbox" id="chkMemory" ${s.memory_enabled !== false ? "checked" : ""}/><span></span></label>
+            <button class="btn btn-sm" id="btnClearHistory" ${(state?.recent || []).length ? "" : "disabled"}>清空</button>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-info"><span class="row-title">登录系统时自动启动 MyDive</span></div>
+          <label class="switch"><input type="checkbox" id="chkLoginItem" ${meta?.loginItem ? "checked" : ""}/><span></span></label>
+        </div>
+      </div>
+    </div>
+  `;
+
+  releasePermissions = mountPermissions($("permissions"), meta);
+
+  if (state) {
+    document.querySelectorAll("[data-record]").forEach((btn) => {
+      btn.onclick = () => {
+        keyCaptureStop?.();
+        const field = btn.dataset.record;
+        const kc = $(`kc_${field}`);
+        btn.textContent = "请按键…";
+        kc.textContent = "等待组合键";
+        const onKey = async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+            stop();
+            return render();
+          }
+          const acc = keyEventToAccel(e);
+          if (!acc) return;
+          stop();
+          await window.mydive.setShortcuts({
+            open: field === "shortcut_open" ? acc : s.shortcut_open,
+            voice: field === "shortcut_voice" ? acc : s.shortcut_voice,
+            stop: field === "shortcut_stop" ? acc : s.shortcut_stop,
+          });
+          await saveSettings({ [field]: acc });
+        };
+        const stop = () => {
+          window.removeEventListener("keydown", onKey, true);
+          keyCaptureStop = null;
+        };
+        keyCaptureStop = stop;
+        window.addEventListener("keydown", onKey, true);
+      };
+    });
+
+    $("btnResetShortcuts").onclick = async () => {
+      const def = {
+        shortcut_open: "CommandOrControl+Shift+Space",
+        shortcut_voice: "Alt+Space",
+        shortcut_stop: "CommandOrControl+Shift+Escape",
+      };
+      await window.mydive.setShortcuts({ open: def.shortcut_open, voice: def.shortcut_voice, stop: def.shortcut_stop });
+      await saveSettings(def);
+    };
+    $("chkSeeSelf").onchange = (e) => saveSettings({ let_model_see: e.target.checked });
+    $("chkMemory").onchange = (e) => saveSettings({ memory_enabled: e.target.checked });
+    $("btnClearHistory").onclick = async () => {
+      const res = await post("/api/history/clear", {});
+      state = res.state;
+      render();
+    };
+  }
+  $("chkLoginItem").onchange = async (e) => {
+    meta.loginItem = await window.mydive.setLoginItem(e.target.checked);
+  };
+}
+
+// MARK: - 5. About Workspace
+
+function renderAbout() {
+  $("paneBody").innerHTML = `
+    <div class="hero-card">
+      <div class="hero-top">
+        <div style="display:flex;align-items:center;gap:12px">
+          <img src="../assets/ray.svg" width="38" height="38" alt="" />
+          <div>
+            <div style="font-size:16px;font-weight:700">MyDive Desktop</div>
+            <div class="row-sub">跨平台 AI 桌面操控助手 · Electron + Python Brain</div>
+          </div>
+        </div>
+        <button class="btn" id="btnReplaySetup">重新查看引导</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row"><span class="row-title">版本号</span><span class="mono muted">${esc(state?.version || "0.1.0")} (macOS &amp; Windows)</span></div>
+      <div class="row"><span class="row-title">当前平台</span><span class="mono muted">${esc(state.platform)}</span></div>
+      <div class="row"><span class="row-title">本地 Brain 接口</span><span class="mono muted">${esc(meta.bridgeURL)}</span></div>
+      <div class="row"><span class="row-title">配置目录</span><span class="mono muted">~/.config/mydive/</span></div>
+      <div class="row"><span class="row-title">任务日志目录</span><span class="mono muted">~/.mydive/runs/</span></div>
+    </div>
+  `;
+  $("btnReplaySetup").onclick = () => window.mydive.openSetup();
+}
+
+// MARK: - Custom Channel Modal
+
+function openChannelModal(ch, isNew) {
+  let fetched = [...(ch.fetched_models || [])];
+  let selected = new Set(ch.selected_models || []);
+  let filter = "";
+
+  function draw() {
+    $("modalSheet").innerHTML = `
+      <h3>${isNew ? "新增自定义渠道商" : `编辑渠道商：${esc(ch.name)}`}</h3>
+      <div class="form-grid">
+        <label>渠道名称</label>
+        <input type="text" id="chName" value="${esc(ch.name)}" placeholder="如：硅基流动 / 自建中转" />
+        <label>上游协议</label>
+        <select id="chProto">
+          ${Object.entries(PROTOCOL_LABELS)
+            .map(([k, v]) => `<option value="${k}" ${ch.protocol === k ? "selected" : ""}>${v}</option>`)
+            .join("")}
+        </select>
+        <label>Base URL</label>
+        <input type="text" id="chUrl" class="mono" value="${esc(ch.base_url)}" placeholder="https://api.example.com/v1" />
+        <label>API Key</label>
+        <input type="password" id="chKey" class="mono" value="${esc(ch.api_key)}" placeholder="本地无鉴权可留空" />
+      </div>
+
+      <div class="model-box">
+        <div class="model-bar">
+          <span id="chModelCount" style="font-weight:600;font-size:12px">上游模型</span>
+          <span style="flex:1"></span>
+          <button class="btn btn-sm btn-primary" id="btnFetchCh">拉取上游模型</button>
+          <button class="btn btn-sm" id="btnSelectAllCh">全选</button>
+          <button class="btn btn-sm" id="btnClearCh">清空</button>
+        </div>
+        <div class="model-bar">
+          <input type="text" id="chSearch" style="flex:1" value="${esc(filter)}" placeholder="搜索模型名…" />
+          <input type="text" id="chManualModel" class="mono" style="width:170px" placeholder="手动添加模型 ID…" />
+          <button class="btn btn-sm" id="btnAddChModel">+ 添加</button>
+        </div>
+        <div class="model-list" id="chModelList"></div>
+      </div>
+
+      <div class="toast" id="chToast"></div>
+      <div class="sheet-footer">
+        ${!isNew ? `<button class="btn btn-danger" id="btnDelCh">删除</button>` : ""}
+        <span style="flex:1"></span>
+        <button class="btn" id="btnCancelCh">取消</button>
+        <button class="btn btn-primary" id="btnSaveCh">保存</button>
+      </div>
+    `;
+
+    const syncInputs = () => {
+      ch.name = $("chName").value.trim();
+      ch.protocol = $("chProto").value;
+      ch.base_url = $("chUrl").value.trim();
+      ch.api_key = $("chKey").value.trim();
+    };
+
+    function renderList() {
+      const visible = fetched.filter((m) => !filter || m.toLowerCase().includes(filter.toLowerCase()));
+      $("chModelCount").textContent = `上游模型（已选 ${selected.size} / 共 ${fetched.length}）`;
+      $("btnSelectAllCh").disabled = !fetched.length;
+      $("btnClearCh").disabled = !selected.size;
+      $("chModelList").innerHTML = visible.length
+        ? visible.map((m) => `<label class="model-item"><input type="checkbox" data-model="${esc(m)}" ${selected.has(m) ? "checked" : ""}/><span>${esc(m)}</span></label>`).join("")
+        : `<span class="subtle" style="grid-column:1/-1;padding:6px">${fetched.length ? "没有匹配的模型" : "点击「拉取上游模型」自动获取模型列表"}</span>`;
+      $("chModelList").querySelectorAll("input[type=checkbox]").forEach((cb) => {
+        cb.onchange = () => {
+          if (cb.checked) selected.add(cb.dataset.model);
+          else selected.delete(cb.dataset.model);
+          $("chModelCount").textContent = `上游模型（已选 ${selected.size} / 共 ${fetched.length}）`;
+          $("btnClearCh").disabled = !selected.size;
+        };
+      });
+    }
+
+    $("chSearch").oninput = (e) => { filter = e.target.value; renderList(); };
+    $("btnAddChModel").onclick = () => {
+      const m = $("chManualModel").value.trim();
+      if (!m) return;
+      if (!fetched.includes(m)) fetched.push(m);
+      selected.add(m);
+      $("chManualModel").value = "";
+      renderList();
+    };
+    $("btnSelectAllCh").onclick = () => { selected = new Set(fetched); renderList(); };
+    $("btnClearCh").onclick = () => { selected = new Set(); renderList(); };
+    renderList();
+
+    $("btnFetchCh").onclick = async () => {
+      syncInputs();
+      if (!ch.base_url) return ($("chToast").textContent = "请先填写 Base URL");
+      $("chToast").textContent = "正在拉取上游模型…";
+      try {
+        const res = await post("/api/channels/fetch", { protocol: ch.protocol, base_url: ch.base_url, api_key: ch.api_key });
+        fetched = res.models || [];
+        if (selected.size === 0) selected = new Set(fetched);
+        renderList();
+        $("chToast").textContent = `拉取成功，共发现 ${fetched.length} 个模型`;
+      } catch (err) {
+        $("chToast").textContent = `拉取失败：${err.message}`;
+      }
+    };
+    $("btnSaveCh").onclick = async () => {
+      syncInputs();
+      if (!ch.base_url) return ($("chToast").textContent = "请填写 Base URL");
+      ch.name = ch.name || ch.id || "自定义渠道";
+      ch.fetched_models = fetched;
+      ch.selected_models = [...selected];
+      const res = await post("/api/channels", ch);
+      state = res.state;
+      closeModal();
+      render();
+    };
+    if ($("btnDelCh")) {
+      $("btnDelCh").onclick = async () => {
+        const res = await api(`/api/channels/${encodeURIComponent(ch.id)}`, { method: "DELETE" });
+        state = res.state;
+        closeModal();
+        render();
+      };
+    }
+    $("btnCancelCh").onclick = closeModal;
+  }
+
+  $("modalBackdrop").classList.add("open");
+  draw();
+}
+
+// MARK: - Subscription Account Modal
+
+function openAccountModal(acc, isNew) {
+  let fetched = (acc.fetched_models || []).filter((m) => m && m.toLowerCase() !== "default");
+  let selected = new Set((acc.selected_models || []).filter((m) => m && m.toLowerCase() !== "default"));
+  let filter = "";
+
+  const applyPreset = (kind) => {
+    const preset = state.subscription_presets[kind];
+    if (!preset) return;
+    const count = (state.accounts || []).filter((a) => a.kind === kind).length;
+    acc.kind = kind;
+    acc.name = count ? `${preset.name} #${count + 1}` : preset.name;
+    acc.auth_mode = preset.auth_mode;
+    acc.protocol = preset.protocol;
+    acc.base_url = preset.base_url;
+    acc.authorize_url = preset.authorize_url;
+    acc.token_url = preset.token_url;
+    acc.scope = preset.scope;
+    fetched = [];
+    selected = new Set();
+  };
+
+  function draw() {
+    const isCli = acc.auth_mode === "cli";
+    const isOAuth = acc.auth_mode === "oauth";
+    const codexState = cliStatus.codex;
+    const cliReady = codexState === "signed-in";
+    const tokenReady = Boolean(acc.access_token);
+
+    let banner = "";
+    if (isCli) {
+      const msg = cliReady
+        ? "已检测到本机 Codex CLI 登录态，可直接使用。"
+        : codexState === "missing"
+          ? "未检测到 codex CLI，请安装并执行 codex login，或切换下方认证模式。"
+          : "Codex CLI 未登录，请在终端执行 codex login 后检测。";
+      banner = `
+        <div class="sub-banner">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0">
+            <span class="dot ${cliReady ? "ready" : "off"}"></span>
+            <span class="row-sub" style="color:var(--ink)">${esc(msg)}</span>
+          </div>
+          <button class="btn btn-sm" id="btnProbeCli">重新检测</button>
+        </div>`;
+    } else if (isOAuth) {
+      banner = `
+        <div class="sub-banner">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0">
+            <span class="dot ${tokenReady ? "ready" : "off"}"></span>
+            <span class="row-sub" style="color:var(--ink)">${tokenReady ? "已获取 OAuth 凭证" : "点击右侧通过浏览器完成 OAuth 授权"}</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            ${tokenReady ? `<button class="btn btn-sm" id="btnClearToken">清除</button>` : ""}
+            <button class="btn btn-sm btn-primary" id="btnOAuthLogin">${tokenReady ? "重新登录" : "浏览器登录"}</button>
+          </div>
+        </div>`;
+    }
+
+    $("modalSheet").innerHTML = `
+      <h3>${isNew ? "新增订阅账户" : `配置：${esc(acc.name)}`}</h3>
+      ${banner}
+      <div class="form-grid">
+        ${
+          isNew
+            ? `<label>订阅类型</label>
+               <select id="accKind">
+                 ${Object.entries(state.subscription_presets).map(([k, v]) => `<option value="${k}" ${acc.kind === k ? "selected" : ""}>${esc(v.name)}</option>`).join("")}
+               </select>`
+            : ""
+        }
+        <label>账户名称</label>
+        <input type="text" id="accName" value="${esc(acc.name)}" />
+        <label>认证模式</label>
+        <select id="accMode">
+          ${acc.kind === "codex" ? `<option value="cli" ${isCli ? "selected" : ""}>本地 CLI (codex login)</option>` : ""}
+          <option value="oauth" ${isOAuth ? "selected" : ""}>OAuth 2.0 浏览器登录</option>
+          <option value="token" ${acc.auth_mode === "token" ? "selected" : ""}>直接填写 Token</option>
+        </select>
+        ${!isCli ? `<label>Access Token</label><input type="password" id="accToken" class="mono" value="${esc(acc.access_token)}" placeholder="${isOAuth ? "登录后自动填充，也可手动粘贴" : "粘贴订阅 Token"}" />` : ""}
+      </div>
+
+      ${
+        !isCli
+          ? `<details class="adv">
+               <summary>高级端点与协议参数</summary>
+               <div class="form-grid">
+                 <label>接口协议</label>
+                 <select id="accProto">${Object.entries(PROTOCOL_LABELS).map(([k, v]) => `<option value="${k}" ${acc.protocol === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+                 <label>Base URL</label>
+                 <input type="text" id="accUrl" class="mono" value="${esc(acc.base_url)}" />
+                 ${isOAuth ? `<label>Client ID</label><input type="text" id="accCid" class="mono" value="${esc(acc.client_id)}" placeholder="可选" /><label>Authorize URL</label><input type="text" id="accAuthUrl" class="mono" value="${esc(acc.authorize_url)}" /><label>Token URL</label><input type="text" id="accTokUrl" class="mono" value="${esc(acc.token_url)}" />` : ""}
+               </div>
+             </details>`
+          : ""
+      }
+
+      <div class="model-box">
+        <div class="model-bar">
+          <span id="accModelCount" style="font-weight:600;font-size:12px">可用模型</span>
+          <span style="flex:1"></span>
+          ${!isCli ? `<button class="btn btn-sm btn-primary" id="btnFetchAcc">拉取上游模型</button>` : ""}
+          <button class="btn btn-sm" id="btnSelectAllAcc">全选</button>
+          <button class="btn btn-sm" id="btnClearAcc">清空</button>
+        </div>
+        <div class="model-bar">
+          <input type="text" id="accSearch" style="flex:1" value="${esc(filter)}" placeholder="筛选模型…" />
+          <input type="text" id="accManualModel" class="mono" style="width:170px" placeholder="手动添加模型 ID…" />
+          <button class="btn btn-sm" id="btnAddAccModel">+ 添加</button>
+        </div>
+        <div class="model-list" id="accModelList"></div>
+      </div>
+
+      <div class="toast" id="accToast"></div>
+      <div class="sheet-footer">
+        ${!isNew ? `<button class="btn btn-danger" id="btnDelAcc">删除</button>` : ""}
+        <span style="flex:1"></span>
+        <button class="btn" id="btnCancelAcc">取消</button>
+        <button class="btn btn-primary" id="btnSaveAcc">保存</button>
+      </div>
+    `;
+
+    const sync = () => {
+      acc.name = $("accName").value.trim() || acc.id;
+      acc.auth_mode = $("accMode").value;
+      if ($("accProto")) acc.protocol = $("accProto").value;
+      if ($("accUrl")) acc.base_url = $("accUrl").value.trim();
+      if ($("accCid")) acc.client_id = $("accCid").value.trim();
+      if ($("accAuthUrl")) acc.authorize_url = $("accAuthUrl").value.trim();
+      if ($("accTokUrl")) acc.token_url = $("accTokUrl").value.trim();
+      if ($("accToken")) acc.access_token = $("accToken").value.trim();
+    };
+
+    function renderList() {
+      const visible = fetched.filter((m) => !filter || m.toLowerCase().includes(filter.toLowerCase()));
+      $("accModelCount").textContent = `可用模型（已选 ${selected.size} / 共 ${fetched.length}）`;
+      $("btnSelectAllAcc").disabled = !fetched.length;
+      $("btnClearAcc").disabled = !selected.size;
+      $("accModelList").innerHTML = visible.length
+        ? visible.map((m) => `<label class="model-item"><input type="checkbox" data-model="${esc(m)}" ${selected.has(m) ? "checked" : ""}/><span>${esc(m)}</span></label>`).join("")
+        : `<span class="subtle" style="grid-column:1/-1;padding:6px">${fetched.length ? "没有匹配的模型" : isCli ? "暂无模型，请在上方手动添加模型 ID" : "暂无模型，登录后点击「拉取上游模型」或手动添加"}</span>`;
+      $("accModelList").querySelectorAll("input[type=checkbox]").forEach((cb) => {
+        cb.onchange = () => {
+          if (cb.checked) selected.add(cb.dataset.model);
+          else selected.delete(cb.dataset.model);
+          $("accModelCount").textContent = `可用模型（已选 ${selected.size} / 共 ${fetched.length}）`;
+          $("btnClearAcc").disabled = !selected.size;
+        };
+      });
+    }
+
+    if ($("accKind")) $("accKind").onchange = (e) => { applyPreset(e.target.value); draw(); };
+    $("accMode").onchange = () => { sync(); draw(); };
+    $("accSearch").oninput = (e) => { filter = e.target.value; renderList(); };
+    $("btnAddAccModel").onclick = () => {
+      const m = $("accManualModel").value.trim();
+      if (!m) return;
+      if (!fetched.includes(m)) fetched.push(m);
+      selected.add(m);
+      $("accManualModel").value = "";
+      renderList();
+    };
+    $("btnSelectAllAcc").onclick = () => { selected = new Set(fetched); renderList(); };
+    $("btnClearAcc").onclick = () => { selected = new Set(); renderList(); };
+    renderList();
+
+    if ($("btnProbeCli")) {
+      $("btnProbeCli").onclick = async () => {
+        $("accToast").textContent = "正在检测 Codex CLI…";
+        cliStatus = await api("/api/accounts/cli-status").catch(() => ({}));
+        draw();
+      };
+    }
+    if ($("btnClearToken")) {
+      $("btnClearToken").onclick = () => { sync(); acc.access_token = ""; acc.refresh_token = ""; acc.expires_at = 0; draw(); };
+    }
+    if ($("btnOAuthLogin")) {
+      $("btnOAuthLogin").onclick = async () => {
+        sync();
+        acc.fetched_models = fetched;
+        acc.selected_models = [...selected];
+        $("accToast").textContent = "已打开浏览器，请完成授权…";
+        try {
+          await post("/api/accounts", acc);
+          const res = await post(`/api/accounts/${encodeURIComponent(acc.id)}/login`, {});
+          acc = res.account;
+          state = res.state;
+          fetched = (acc.fetched_models || []).filter((m) => m && m.toLowerCase() !== "default");
+          selected = new Set((acc.selected_models || []).filter((m) => m && m.toLowerCase() !== "default"));
+          draw();
+          $("accToast").textContent = fetched.length ? `登录成功，已拉取 ${fetched.length} 个上游模型！` : "登录成功！";
+        } catch (err) {
+          $("accToast").textContent = `登录失败：${err.message}`;
+        }
+      };
+    }
+    if ($("btnFetchAcc")) {
+      $("btnFetchAcc").onclick = async () => {
+        sync();
+        $("accToast").textContent = "正在拉取上游模型…";
+        try {
+          const res = await post("/api/accounts/fetch", {
+            protocol: acc.protocol, base_url: acc.base_url, access_token: acc.access_token, auth_mode: acc.auth_mode,
+          });
+          fetched = (res.models || []).filter((m) => m && m.toLowerCase() !== "default");
+          if (selected.size === 0) selected = new Set(fetched);
+          renderList();
+          $("accToast").textContent = `拉取成功，共 ${fetched.length} 个模型`;
+        } catch (err) {
+          $("accToast").textContent = `拉取失败：${err.message}`;
+        }
+      };
+    }
+    $("btnSaveAcc").onclick = async () => {
+      sync();
+      acc.fetched_models = fetched;
+      acc.selected_models = [...selected];
+      const res = await post("/api/accounts", acc);
+      state = res.state;
+      closeModal();
+      render();
+    };
+    if ($("btnDelAcc")) {
+      $("btnDelAcc").onclick = async () => {
+        const res = await api(`/api/accounts/${encodeURIComponent(acc.id)}`, { method: "DELETE" });
+        state = res.state;
+        closeModal();
+        render();
+      };
+    }
+    $("btnCancelAcc").onclick = closeModal;
+  }
+
+  $("modalBackdrop").classList.add("open");
+  draw();
+}
+
+function closeModal() {
+  $("modalBackdrop").classList.remove("open");
+}
+
+function showPane(tab) {
+  closeModal();
+  currentPane = mapPane(tab);
+  $("paneBody").scrollTop = 0;
+  render();
+}
+
+async function load() {
+  state = await api("/api/state").catch(() => null);
+  if (navigator.mediaDevices?.enumerateDevices) {
+    micDevices = (await navigator.mediaDevices.enumerateDevices().catch(() => [])).filter((d) => d.kind === "audioinput");
+  }
+  render();
+  if (state) {
+    api("/api/accounts/cli-status").then((s) => { cliStatus = s || {}; if (currentPane === "models") render(); }).catch(() => {});
+    api("/api/voice/tts-voices").then((r) => { ttsVoices = r.voices || []; if (currentPane === "voice") render(); }).catch(() => {});
+  }
+}
+
+metaReady.then((info) => {
+  meta = info;
+  $("railVersion").textContent = info.version || "";
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    const ico = btn.querySelector(".nav-ico");
+    if (ico?.dataset.ico) ico.innerHTML = icon(ico.dataset.ico, 15);
+    btn.onclick = () => showPane(btn.dataset.pane);
+  });
+  window.mydive.onSettingsTab((tab) => { showPane(tab); load(); });
+  $("modalBackdrop").onclick = (e) => { if (e.target === $("modalBackdrop")) closeModal(); };
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+  load();
+});

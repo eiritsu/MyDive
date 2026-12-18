@@ -1,0 +1,391 @@
+const input = $("askInput");
+let state, pending = false, connected = false, lastSpoken = "", lastConfirmId = "", confirmTick = null, wasRunning = false;
+let recording = false, transcribing = false;
+let mediaStream = null, audioCtx = null, audioProc = null, pcmChunks = [], recTimer = null, recStart = 0;
+
+const modeNotes = {
+  guide: "分析屏幕并给出操作指引，由你亲自操作。",
+  background: "后台自动操作应用，不抢占光标焦点。",
+  drive: "使用真实键鼠执行操作，按急停快捷键随时中止。",
+};
+
+function resolveDisplayProvider(st, full = false) {
+  const p = st.settings?.provider || "DeepSeek";
+  const m = st.settings?.model || "";
+  const task = st.current;
+  if (["instant", "local_plan"].includes(task?.route)) return "本地快速执行";
+  const engine = task ? task.realtime_engine : st.settings?.realtime_enabled && st.settings.realtime_engine;
+  if (engine && st.realtime_engines?.[engine]) {
+    const name = st.realtime_engines[engine].title;
+    return `${task?.source === "mcp" ? "MCP → " : ""}${name} · 实时执行`;
+  }
+  const effortMap = { none: "思考关", minimal: "极低", low: "低思考", medium: "中思考", high: "高思考" };
+  const ef = effortMap[st.settings?.reasoning_effort || ""] || "";
+  const suffix = ef ? ` · ${ef}` : "";
+  if (p.startsWith("channel:")) {
+    const ch = (st.channels || []).find((c) => `channel:${c.id}` === p);
+    return `${ch ? ch.name : p.slice(8)} · ${m}${suffix}`;
+  }
+  if (p.startsWith("sub:")) {
+    const acc = (st.accounts || []).find((a) => `sub:${a.id}` === p);
+    return `${acc ? acc.name : p.slice(4)} · ${m}${suffix}`;
+  }
+  return `${p} · ${m}${suffix}`;
+}
+
+function speakIfEnabled(text, taskId = "") {
+  const key = `${taskId}:${text}`;
+  if (!text || key === lastSpoken || !state?.settings?.speak_replies) return;
+  lastSpoken = key;
+  post("/api/voice/speak", { text }).catch(() => {});
+}
+
+function notice(text = "", tab) {
+  $("notice").hidden = !text;
+  $("noticeText").textContent = text;
+  $("resolve").hidden = !tab;
+  $("resolve").textContent = "前往设置";
+  $("resolve").onclick = () => window.mydive.openSettings(tab);
+}
+
+function syncRun() {
+  $("btnRun").disabled = pending || transcribing || !connected || !input.value.trim() || Boolean(state?.current);
+  $("btnVoice").disabled = pending || transcribing || !connected || Boolean(state?.current);
+  $("btnVoice").classList.toggle("recording", recording);
+  $("btnVoice").innerHTML = icon("microphone", 14);
+  $("btnVoice").title = recording ? "点击停止并转写" : "点击语音输入";
+}
+
+function downsampleTo16kPCM(chunks, inRate) {
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const merged = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+  const ratio = inRate / 16000;
+  const outLen = Math.max(1, Math.floor(merged.length / ratio));
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const s0 = Math.floor(i * ratio);
+    const s1 = Math.min(merged.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    for (let j = s0; j < s1; j++) sum += merged[j];
+    const v = Math.max(-1, Math.min(1, sum / Math.max(1, s1 - s0)));
+    out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  const bytes = new Uint8Array(out.buffer);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+async function toggleVoice() {
+  if (transcribing || pending) return;
+  if (recording) {
+    recording = false;
+    clearInterval(recTimer);
+    recTimer = null;
+    window.mydive.setRecording(false);
+    const inRate = audioCtx ? audioCtx.sampleRate : 16000;
+    const chunks = pcmChunks;
+    pcmChunks = [];
+    audioProc?.disconnect();
+    audioCtx?.close().catch(() => {});
+    mediaStream?.getTracks().forEach((t) => t.stop());
+    audioProc = audioCtx = mediaStream = null;
+
+    if (!chunks.length) {
+      window.mydive.sendBuddyVoice({ active: false });
+      notice("未采集到麦克风音频，请检查系统麦克风权限与输入设备。", "voice");
+      if (state) render(state);
+      return syncRun();
+    }
+
+    transcribing = true;
+    $("statusLabel").textContent = "转写中…";
+    $("statusDot").className = "dot hold";
+    window.mydive.sendBuddyVoice({ active: true, label: "转写中", note: "正在识别语音…" });
+    notice();
+    syncRun();
+    try {
+      const pcm_b64 = downsampleTo16kPCM(chunks, inRate);
+      const res = await post("/api/voice/transcribe", { pcm_b64, rate: 16000 });
+      if (res.text) {
+        input.value = res.text;
+        input.focus();
+      } else {
+        notice("未识别到清晰语音，请靠近麦克风重试。", "voice");
+      }
+    } catch (err) {
+      notice(`语音转写失败：${err.message}`, "voice");
+    } finally {
+      transcribing = false;
+      window.mydive.sendBuddyVoice({ active: false });
+      if (state) render(state);
+      syncRun();
+    }
+    return;
+  }
+
+  notice();
+  post("/api/voice/stop-speak", {}).catch(() => {});
+  try {
+    window.mydive.setRecording(true);
+    const allowed = await window.mydive.ensureMic();
+    if (!allowed) {
+      window.mydive.setRecording(false);
+      return notice("请先在「隐私与权限」中开启麦克风权限。", "privacy");
+    }
+    const devId = state?.settings?.mic_device_id;
+    const audioConstraint = devId ? { deviceId: { exact: devId } } : true;
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint }).catch(() =>
+      navigator.mediaDevices.getUserMedia({ audio: true })
+    );
+    audioCtx = new AudioContext();
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    const src = audioCtx.createMediaStreamSource(mediaStream);
+    audioProc = audioCtx.createScriptProcessor(4096, 1, 1);
+    pcmChunks = [];
+    recording = true;
+    recStart = Date.now();
+    audioProc.onaudioprocess = (e) => {
+      if (recording) pcmChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    };
+    src.connect(audioProc);
+    audioProc.connect(audioCtx.destination);
+    $("statusLabel").textContent = "聆听中 0.0s";
+    $("statusDot").className = "dot error";
+    window.mydive.sendBuddyVoice({ active: true, label: "聆听中", note: "再次按快捷键结束" });
+    recTimer = setInterval(() => {
+      const sec = ((Date.now() - recStart) / 1000).toFixed(1);
+      $("statusLabel").textContent = `聆听中 ${sec}s`;
+    }, 150);
+    syncRun();
+  } catch (err) {
+    recording = false;
+    clearInterval(recTimer);
+    recTimer = null;
+    window.mydive.setRecording(false);
+    window.mydive.sendBuddyVoice({ active: false });
+    mediaStream?.getTracks().forEach((t) => t.stop());
+    mediaStream = audioCtx = audioProc = null;
+    notice(`无法打开麦克风：${err.message}`, "privacy");
+    syncRun();
+  }
+}
+
+function render(st) {
+  const firstConnect = !connected;
+  const changed = state?.settings.provider !== st.settings.provider;
+  if (changed || state?.settings.mode !== st.settings.mode || firstConnect) notice();
+  connected = true;
+  state = st;
+  if (firstConnect && st.answer) lastSpoken = `${st.recent?.[0]?.id || ""}:${st.answer}`;
+  const { mode, drive_consent } = st.settings;
+  const labels = { idle: "就绪", thinking: "思考中", working: "执行中", confirm: "待确认", done: "已完成", error: "异常",
+    asked: "待补充", max_turns: "未完成", unverified: "待核实" };
+  const incomplete = ["asked", "max_turns", "unverified"].includes(st.status);
+  if (!recording && !transcribing) {
+    $("statusLabel").textContent = labels[st.status] || "就绪";
+    $("statusDot").className = `dot ${st.pending_confirm || incomplete ? "hold" : st.current ? "working" : st.answer_is_error ? "error" : "ready"}`;
+  }
+  if (st.pending_confirm && st.pending_confirm.id !== lastConfirmId) {
+    lastConfirmId = st.pending_confirm.id;
+    window.mydive.showPopover();
+  } else if (!st.pending_confirm) {
+    lastConfirmId = "";
+  }
+  $("routeText").textContent = resolveDisplayProvider(st);
+  $("routeLine").title = `${resolveDisplayProvider(st, true)} · 点击切换模型或渠道`;
+  $("btnRun").innerHTML = icon("send", 14);
+  syncRun();
+  $("modeNote").textContent = modeNotes[mode] || "";
+  $("modeSegments").innerHTML = Object.entries(modes)
+    .map(([key, label]) => {
+      const locked = controlsInput(key) && !drive_consent;
+      return `<button data-mode="${key}" class="${key === mode ? "active" : ""}" ${st.current ? "disabled" : ""}>${locked ? icon("lock", 11) : ""}${label}</button>`;
+    })
+    .join("");
+  const nowRunning = Boolean(st.current);
+  if (wasRunning && !nowRunning && (st.status === "done" || st.status === "error" || incomplete)) {
+    window.mydive.showPopover();
+  }
+  wasRunning = nowRunning;
+  if ((st.status === "done" || incomplete) && st.answer && !st.answer_is_error) {
+    speakIfEnabled(st.answer, st.recent?.[0]?.id || "");
+  }
+  renderActivity(st);
+}
+
+function renderActivity({ current, answer, answer_is_error, recent, pending_confirm, last_interrupted, session_turns, session_context }) {
+  clearInterval(confirmTick);
+  confirmTick = null;
+  const area = $("activityArea");
+  const blocks = [];
+  if (pending_confirm) {
+    const rem = Math.max(0, Math.ceil((pending_confirm.expires_at || 0) - Date.now() / 1000));
+    blocks.push(`
+      <div class="confirm-box">
+        <div class="toolbar"><span class="dot hold"></span><span style="color:var(--hold)">高危操作确认</span><span class="spacer"></span><span class="mono subtle" id="confirmTimer">${rem}s</span></div>
+        <div class="confirm-cmd">${esc(pending_confirm.command)}</div>
+        <div class="subtle">请核对当前窗口/联系人是否正确（${esc(pending_confirm.reason)}）</div>
+        <div class="confirm-actions">
+          <button id="btnConfirmDeny" class="btn btn-sm btn-danger">取消此步</button>
+          <button id="btnConfirmSkip" class="btn btn-sm">本次不再询问</button>
+          <button id="btnConfirmAllow" class="btn btn-sm btn-primary">确认执行</button>
+        </div>
+      </div>`);
+  }
+  if (current) {
+    const steps = current.steps.slice(-4).map((s) => `<div class="step">${s.status === "done" ? icon("check", 14) : `<span class="dot working"></span>`}${esc(s.text)}</div>`);
+    blocks.push(`<div class="block"><div class="toolbar"><span class="truncate spacer">${esc(current.title)}</span><button id="stop" class="btn btn-sm btn-danger">停止</button></div>${steps.join("")}</div>`);
+  }
+  if (!current && last_interrupted && last_interrupted.task) {
+    const doneCnt = (last_interrupted.steps || []).length;
+    blocks.push(`
+      <div class="block">
+        <div class="toolbar">
+          <span class="dot hold"></span>
+          <span class="truncate spacer">任务中断：${esc(last_interrupted.task)}</span>
+          <button id="btnResumeTask" class="btn btn-sm btn-primary">继续执行</button>
+        </div>
+        <div class="subtle">${esc(last_interrupted.reason || "已暂停")}${doneCnt ? ` · 已保留 ${doneCnt} 步进度` : ""}</div>
+      </div>`);
+  }
+  if (!current && session_turns > 0 && (session_context || []).length) {
+    const turns = session_context
+      .slice(-3)
+      .map(
+        (t) => `<div class="turn-card"><div class="turn-q">你：${esc(t.task)}</div><div class="turn-a">${esc(t.summary)}</div></div>`
+      )
+      .join("");
+    blocks.push(`<div class="block"><div class="toolbar"><span class="dot ready"></span><span>会话上下文（${session_turns} 轮）</span><span class="spacer"></span><button id="btnNewSession" class="btn btn-sm">新会话</button></div>${turns}</div>`);
+  } else if (answer && !current) {
+    blocks.push(`<div class="block"><div class="toolbar">${answer_is_error ? "执行异常" : "执行回复"}</div><div class="answer ${answer_is_error ? "error" : ""}">${esc(answer)}</div></div>`);
+  }
+  if (recent.length && !current && !session_turns) {
+    const items = recent.slice(0, 4).map((r) => `<button class="recent" data-replay="${esc(r.title)}">
+      <span class="dot ${r.state === "done" ? "ready" : "hold"}"></span><span class="truncate spacer">${esc(r.title)}</span>
+      <span class="subtle">${modes[r.mode] || ""}</span></button>`);
+    blocks.push(`<div class="block"><div class="toolbar">最近任务</div>${items.join("")}</div>`);
+  }
+  area.innerHTML = blocks.join("");
+  if (pending_confirm) {
+    $("btnConfirmAllow").onclick = () => post("/api/task/confirm", { id: pending_confirm.id, allow: true }).catch(() => {});
+    $("btnConfirmSkip").onclick = () => post("/api/task/confirm", { id: pending_confirm.id, allow: true, skip_rest: true }).catch(() => {});
+    $("btnConfirmDeny").onclick = () => post("/api/task/confirm", { id: pending_confirm.id, allow: false }).catch(() => {});
+    confirmTick = setInterval(() => {
+      const el = $("confirmTimer");
+      if (!el) return clearInterval(confirmTick);
+      const r = Math.max(0, Math.ceil((pending_confirm.expires_at || 0) - Date.now() / 1000));
+      el.textContent = `${r}s`;
+    }, 300);
+  }
+  if ($("btnResumeTask")) {
+    $("btnResumeTask").onclick = async () => {
+      const mode = state?.settings?.mode || "drive";
+      try {
+        if (mode === "drive") {
+          window.mydive.hidePopover();
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        await post("/api/task/resume", { mode });
+      } catch (err) {
+        if (mode === "drive") window.mydive.showPopover();
+        notice(err.message);
+      }
+    };
+  }
+  if ($("btnNewSession")) {
+    $("btnNewSession").onclick = () => post("/api/session/reset", {}).catch(() => {});
+  }
+  if ($("stop")) $("stop").onclick = stop;
+  area.querySelectorAll("[data-replay]").forEach((btn) => {
+    btn.onclick = () => { input.value = btn.dataset.replay; input.focus(); syncRun(); };
+  });
+}
+
+async function runTask() {
+  const text = input.value.trim();
+  if (!text || pending || transcribing || !connected || Boolean(state?.current)) return;
+  const { provider, mode } = state.settings;
+  const model = state.builtin_providers.find((p) => p.id === provider);
+  if (model?.key_env && !state.saved_key_envs.includes(model.key_env)) {
+    return notice(`请先配置 ${provider} 的 API Key 或切换订阅/自定义渠道。`, "models");
+  }
+  pending = true;
+  notice();
+  syncRun();
+  try {
+    if (mode === "drive") {
+      window.mydive.hidePopover();
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    await post("/api/task/run", { text, mode });
+    if (input.value.trim() === text) input.value = "";
+  } catch (error) {
+    if (mode === "drive") window.mydive.showPopover();
+    notice(error.message, error.message.includes("权限") ? "privacy" : null);
+  } finally {
+    pending = false;
+    syncRun();
+  }
+}
+
+async function stop() {
+  post("/api/voice/stop-speak", {}).catch(() => {});
+  try { await post("/api/task/stop", {}); }
+  catch { notice("停止请求失败，请重试。"); }
+}
+
+$("modeSegments").onclick = async (event) => {
+  const mode = event.target.closest("button")?.dataset.mode;
+  if (!mode || pending) return;
+  notice();
+  if (controlsInput(mode) && !state.settings.drive_consent) return notice("请先在「安全」中开启允许 Drive/接管模式。", "safety");
+  pending = true;
+  syncRun();
+  try { render(await post("/api/settings", { mode })); }
+  catch (error) { notice(error.message); }
+  finally { pending = false; syncRun(); }
+};
+
+metaReady.then(({ bridgeURL, shortcut, voiceShortcut, stopShortcut }) => {
+  $("shortcutKey").textContent = shortcut || "⌘⇧Space";
+  $("voiceKey").textContent = voiceShortcut || "⌥Space";
+  $("stopHint").textContent = `${stopShortcut || "⌘⇧Esc"} 急停`;
+  $("btnSettings").innerHTML = icon("sliders", 15);
+  $("btnSettings").onclick = () => window.mydive.openSettings("general");
+  $("routeLine").onclick = () => window.mydive.openSettings("models");
+  $("btnModelsLink").onclick = () => window.mydive.openSettings("models");
+  $("permissions").onclick = () => window.mydive.openSettings("privacy");
+  $("btnQuit").onclick = () => window.mydive.quit();
+  $("btnRun").onclick = runTask;
+  $("btnVoice").onclick = toggleVoice;
+  input.addEventListener("input", syncRun);
+  input.addEventListener("compositionend", syncRun);
+  input.addEventListener("keydown", (e) => {
+    if ((e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter")
+        && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      syncRun();
+      runTask();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !e.isComposing) {
+      window.speechSynthesis?.cancel();
+      state?.current ? stop() : window.mydive.hidePopover();
+    }
+  });
+  window.mydive.onPopoverShown(() => input.focus());
+  window.mydive.onToggleVoice(() => toggleVoice());
+  new ResizeObserver(() => window.mydive.resizePopover(Math.ceil($("root").getBoundingClientRect().height) + 10)).observe($("root"));
+  const es = new EventSource(`${bridgeURL}/api/events`);
+  es.onmessage = (e) => render(JSON.parse(e.data));
+  es.onerror = () => {
+    connected = false;
+    syncRun();
+    $("statusLabel").textContent = "重连中";
+    $("statusDot").className = "dot hold";
+  };
+});

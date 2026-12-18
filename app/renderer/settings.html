@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src http://127.0.0.1:*" />
+  <title>MyDive 控制台</title>
+  <link rel="stylesheet" href="theme.css" />
+  <style>
+    html, body, .shell { height: 100%; overflow: hidden; background: var(--bg); }
+    .shell { display: flex; }
+
+    /* Original MyDive Console Rail */
+    .rail {
+      flex: 0 0 202px;
+      padding: 40px 12px 14px;
+      background: var(--sidebar);
+      border-right: 0.5px solid var(--hairline-strong);
+      display: flex; flex-direction: column; gap: 14px;
+      -webkit-app-region: drag;
+    }
+    .brand-head {
+      display: flex; align-items: center; gap: 9px;
+      padding: 4px 8px 6px;
+    }
+    .brand-title { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand-tag {
+      font-size: 10px; font-weight: 600; color: var(--accent);
+      background: var(--accent-soft); padding: 1px 6px; border-radius: 999px;
+    }
+    .nav-list { display: flex; flex-direction: column; gap: 3px; flex: 1; }
+    .nav-item {
+      display: flex; align-items: center; gap: 9px;
+      height: 34px; padding: 0 10px; border-radius: 9px;
+      border: 0.5px solid transparent; background: transparent; color: var(--ink2);
+      font-size: 13px; font-weight: 500; text-align: left;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .nav-item:hover { background: var(--hairline); color: var(--ink); }
+    .nav-item.active {
+      background: var(--accent-soft);
+      border-color: rgba(11, 139, 154, 0.28);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .nav-ico { width: 17px; height: 17px; display: grid; place-items: center; flex-shrink: 0; }
+    .rail-foot {
+      padding: 9px 10px; border-radius: 9px;
+      background: var(--surface-sunken); border: 0.5px solid var(--hairline);
+      display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink2);
+    }
+
+    /* Main Workspace */
+    .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+    .topbar {
+      padding: 14px 26px 11px;
+      display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 0.5px solid var(--hairline);
+      -webkit-app-region: drag; flex-shrink: 0;
+    }
+    .topbar-left { display: flex; flex-direction: column; gap: 1px; }
+    .pane-title { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
+    .pane-sub { font-size: 11.5px; color: var(--ink2); }
+    #saveError:not(:empty) { padding: 4px 26px 4px; font-size: 12px; }
+    .content { flex: 1; overflow-y: auto; padding: 12px 26px 28px; display: flex; flex-direction: column; gap: 16px; }
+
+    /* Hero & Bento Primitives */
+    .hero-card {
+      background: linear-gradient(135deg, var(--accent-soft) 0%, transparent 62%), var(--surface);
+      border: 0.5px solid var(--hairline-strong);
+      border-radius: 13px;
+      padding: 14px 16px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .hero-meta { display: flex; align-items: center; gap: 8px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: var(--surface-sunken); border: 0.5px solid var(--hairline-strong); color: var(--ink2);
+    }
+    .pill.accent { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+    .pill.ok { color: var(--landed); }
+    .pill.warn { color: var(--hold); }
+
+    .sec-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      margin-bottom: 7px; padding: 0 2px;
+    }
+    .sec-title { font-size: 12px; font-weight: 650; color: var(--ink2); letter-spacing: 0.01em; }
+
+    .card {
+      background: var(--surface);
+      border: 0.5px solid var(--hairline-strong);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .row {
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+      padding: 11px 15px;
+      border-bottom: 0.5px solid var(--hairline);
+    }
+    .row.stack {
+      flex-direction: column; align-items: stretch; gap: 8px;
+    }
+    .row-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .row:last-child { border-bottom: none; }
+    .row-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+    .row-title { font-size: 13px; font-weight: 550; }
+    .row-sub { font-size: 11.5px; line-height: 1.5; color: var(--ink2); overflow-wrap: anywhere; }
+    .row-actions { display: flex; align-items: center; gap: 7px; flex-shrink: 0; flex-wrap: wrap; }
+    .row-note { padding: 9px 15px; font-size: 11.5px; line-height: 1.55; color: var(--ink2); border-top: 0.5px solid var(--hairline); background: var(--surface-sunken); }
+
+    .rt-card, .rt-keys, .content > .hero-card { flex-shrink: 0; }
+    .rt-card .rt-line { display: grid; grid-template-columns: minmax(145px, 1fr) 85px auto; align-items: center; gap: 10px; }
+    .rt-vendor, .rt-state { display: inline-flex; align-items: center; gap: 8px; }
+    .rt-vendor { cursor: pointer; font-weight: 500; font-size: 13px; }
+    .rt-vendor input { margin: 0; accent-color: var(--accent); }
+    .rt-state { font-size: 11.5px; color: var(--ink2); }
+    .rt-keys .row-title { min-width: 58px; }
+    .rt-keys input { flex: 1; min-width: 0; }
+    #rtModel { width: min(305px, 73%); }
+    .rt-card .row, .rt-keys .row { padding-block: 10px; }
+
+    .bento-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+    }
+    .bento-3 {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px;
+    }
+    .tile-card {
+      background: var(--surface);
+      border: 0.5px solid var(--hairline-strong);
+      border-radius: 11px;
+      padding: 11px 13px;
+      display: flex; flex-direction: column; gap: 7px;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .tile-card.active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1.5px var(--accent-soft);
+    }
+    .tile-card.clickable { cursor: pointer; text-align: left; }
+    .tile-card.clickable:hover { border-color: var(--accent); }
+    .tile-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .tile-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tile-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: auto; padding-top: 2px; }
+
+    .drawer {
+      background: var(--surface);
+      border: 0.5px solid var(--hairline-strong);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .drawer summary {
+      list-style: none; cursor: pointer;
+      padding: 11px 15px; font-size: 12.5px; font-weight: 600; color: var(--ink2);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .drawer summary::-webkit-details-marker { display: none; }
+    .drawer[open] summary { border-bottom: 0.5px solid var(--hairline); color: var(--ink); }
+
+    .progress-bar {
+      height: 5px; border-radius: 999px; background: var(--surface-sunken); overflow: hidden;
+    }
+    .progress-fill { height: 100%; background: var(--accent); transition: width 0.25s ease; }
+
+    .code-box {
+      font-family: var(--font-mono); font-size: 11.5px; line-height: 1.55;
+      background: var(--surface-sunken); color: var(--ink);
+      border: 0.5px solid var(--hairline-strong); border-radius: 9px;
+      padding: 10px 12px; white-space: pre; overflow-x: auto;
+      user-select: text;
+    }
+
+    /* Modal Sheet */
+    .backdrop {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.52);
+      display: none; align-items: center; justify-content: center; z-index: 99;
+    }
+    .backdrop.open { display: flex; }
+    .sheet {
+      width: 560px; max-height: 88vh; overflow-y: auto;
+      background: var(--surface); border-radius: 13px;
+      border: 0.5px solid var(--hairline-strong); box-shadow: var(--shadow);
+      padding: 18px 20px; display: flex; flex-direction: column; gap: 11px;
+    }
+    .sheet h3 { font-size: 15px; font-weight: 650; }
+    .form-grid { display: grid; grid-template-columns: 100px 1fr; gap: 8px 10px; align-items: center; }
+    .form-grid label { font-size: 12px; color: var(--ink2); text-align: right; }
+    .form-grid input, .form-grid select { width: 100%; }
+
+    .sub-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 9px 12px; border-radius: 8px;
+      background: var(--surface-sunken); border: 0.5px solid var(--hairline-strong);
+    }
+    details.adv { border: 0.5px solid var(--hairline); border-radius: 8px; padding: 8px 10px; }
+    details.adv summary { font-size: 12px; color: var(--ink2); cursor: pointer; }
+    details.adv[open] summary { margin-bottom: 8px; }
+
+    .model-box {
+      border: 0.5px solid var(--hairline-strong); border-radius: 8px;
+      background: var(--surface-sunken); padding: 8px 10px;
+      display: flex; flex-direction: column; gap: 7px;
+    }
+    .model-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .model-list {
+      max-height: 165px; overflow-y: auto;
+      display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; padding: 3px 2px;
+    }
+    .model-item {
+      display: flex; align-items: center; gap: 6px;
+      font-family: var(--font-mono); font-size: 11.5px;
+      cursor: pointer; padding: 2px 4px; border-radius: 5px; overflow-wrap: anywhere;
+    }
+    .model-item:hover { background: var(--hairline); }
+    .sheet-footer { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+    .toast { font-size: 11.5px; color: var(--ink2); min-height: 16px; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="rail">
+      <div class="brand-head">
+        <img src="../assets/ray.svg" width="22" height="22" alt="" />
+        <span class="brand-title">MyDive</span>
+        <span class="brand-tag">控制台</span>
+      </div>
+      <nav class="nav-list">
+        <button class="nav-item active" data-pane="models"><span class="nav-ico" data-ico="models"></span>模型与渠道</button>
+        <button class="nav-item" data-pane="control"><span class="nav-ico" data-ico="sliders"></span>操控与决策</button>
+        <button class="nav-item" data-pane="voice"><span class="nav-ico" data-ico="microphone"></span>语音交互</button>
+        <button class="nav-item" data-pane="mcp"><span class="nav-ico" data-ico="terminal"></span>MCP &amp; CLI</button>
+        <button class="nav-item" data-pane="system"><span class="nav-ico" data-ico="privacy"></span>快捷键与权限</button>
+        <button class="nav-item" data-pane="about"><span class="nav-ico" data-ico="info"></span>关于</button>
+      </nav>
+      <div class="rail-foot">
+        <span class="dot off" id="railDot"></span>
+        <span id="railStatus" class="spacer">连接中…</span>
+        <span id="railVersion" class="mono subtle"></span>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="topbar">
+        <div class="topbar-left">
+          <div class="pane-title" id="paneTitle">模型与渠道</div>
+          <div class="pane-sub" id="paneSub">选择主规划模型、思考强度，并管理订阅账户与第三方渠道商</div>
+        </div>
+      </div>
+      <div id="saveError" class="error" role="alert"></div>
+      <div class="content" id="paneBody">正在连接本地服务…</div>
+    </main>
+  </div>
+
+  <div class="backdrop" id="modalBackdrop">
+    <div class="sheet" id="modalSheet"></div>
+  </div>
+
+  <script src="shared.js"></script>
+  <script src="settings.js"></script>
+</body>
+</html>

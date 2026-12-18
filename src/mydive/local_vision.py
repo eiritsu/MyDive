@@ -1,0 +1,339 @@
+"""Local observations in screenshot pixels. No image is persisted or sent here."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import unicodedata
+from dataclasses import dataclass
+
+from .act.mapping import Mapping
+from .commands import quote
+from .local_plan import PlanError, Step
+from .types import Frame
+
+
+@dataclass(frozen=True)
+class Window:
+    pid: int
+    handle: int
+    bounds: tuple[int, int, int, int]
+
+    def contains(self, frame, x, y):
+        gx, gy = Mapping.for_frame(frame).to_global(x, y)
+        left, top, right, bottom = self.bounds
+        return left <= gx < right and top <= gy < bottom
+
+
+def foreground() -> Window:
+    if sys.platform == "win32":
+        import win32gui
+        import win32process
+        from ._win32 import ensure_dpi_aware
+
+        ensure_dpi_aware()
+        hwnd = win32gui.GetForegroundWindow()
+        if hwnd and not win32gui.IsIconic(hwnd):
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            return Window(pid, hwnd, tuple(win32gui.GetWindowRect(hwnd)))
+    elif sys.platform == "darwin":
+        import Quartz as Q
+        from .act.ax import front_pid
+
+        pid = front_pid()
+        if pid is None:
+            raise PlanError("未找到前台应用。")
+        windows = Q.CGWindowListCopyWindowInfo(
+            Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements, Q.kCGNullWindowID
+        )
+        for info in windows or ():
+            if int(info[Q.kCGWindowOwnerPID]) != pid or int(info[Q.kCGWindowLayer]) != 0:
+                continue
+            rect = info[Q.kCGWindowBounds]
+            x, y = int(rect["X"]), int(rect["Y"])
+            w, h = int(rect["Width"]), int(rect["Height"])
+            if w > 0 and h > 0:
+                return Window(pid, int(info[Q.kCGWindowNumber]), (x, y, x + w, y + h))
+    raise PlanError("未找到可核对的前台窗口。")
+
+
+def browser_matches(window: Window, browser: str) -> bool:
+    """Verify the OS owner of the focused window, not its page title."""
+    try:
+        if sys.platform == "darwin":
+            from AppKit import NSRunningApplication
+            from .act.executor import BROWSER_IDS
+
+            app = NSRunningApplication.runningApplicationWithProcessIdentifier_(window.pid)
+            return bool(app and browser in BROWSER_IDS and app.bundleIdentifier() == BROWSER_IDS[browser])
+        if sys.platform == "win32":
+            import ctypes
+            import ntpath
+            import win32api
+            from .act.win_apps import resolve_app
+
+            process = win32api.OpenProcess(0x1000, False, window.pid)
+            try:
+                path = ctypes.create_unicode_buffer(32768)
+                length = ctypes.c_ulong(len(path))
+                ok = ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                    ctypes.c_void_p(int(process)), 0, path, ctypes.byref(length))
+                return bool(ok and ntpath.normcase(path.value) == ntpath.normcase(resolve_app(browser)))
+            finally:
+                process.Close()
+    except Exception:
+        return False
+    return False
+
+
+async def remember_window(frame: Frame) -> bool:
+    """Bind a model observation to a window before waiting for the reply."""
+    try:
+        async with asyncio.timeout(0.4):
+            window = await asyncio.to_thread(foreground)
+    except Exception:
+        return False
+    return frame.meta.setdefault("local_window", window) == window
+
+
+def controls(frame: Frame) -> list[dict]:
+    if sys.platform == "win32":
+        from .act.uia import scan_front_elements
+    elif sys.platform == "darwin":
+        from .act.ax import scan_front_elements
+    else:
+        raise PlanError("当前平台缺少本地控件接口。")
+    return scan_front_elements(frame.display, frame.width, frame.height, budget_s=0.25)
+
+
+def ocr(frame: Frame) -> list[dict]:
+    if sys.platform == "win32":
+        from .ocr_win import recognize
+    elif sys.platform == "darwin":
+        from .ocr_mac import recognize
+    else:
+        raise PlanError("当前平台缺少本地文字识别。")
+    return recognize(frame)
+
+
+def normalized(text):
+    return " ".join(unicodedata.normalize("NFC", text).split()).casefold()
+
+
+def center(row):
+    return row["x"] + row["w"] // 2, row["y"] + row["h"] // 2
+
+
+def search_evidence(frame: Frame, window: Window, rows: list[dict], query: str, engine="baidu") -> bool:
+    """Check the address, query field and result tabs. Never use merged text to click."""
+    import re
+    from .open_links import result_term
+
+    anchors = {"baidu": {"综合"}, "google": {"全部", "all"}, "bing": {"全部", "all", "网页"}}[engine]
+    labels = anchors | {"图片", "视频", "资讯", "文库", "贴吧", "地图", "笔记", "搜索工具", "新闻",
+                        "购物", "短视频", "工具", "images", "videos", "news", "maps", "shopping", "tools"}
+    def tidy(text):
+        return re.sub(r"(?<=[一-鿿]) +(?=[一-鿿])", "", normalized(text))
+
+    expected = tidy(query)
+    address_y = None
+    fields = []
+    tabs = []
+    for row in rows:
+        x, y = center(row)
+        if not (0 <= x < frame.width and 0 <= y < frame.height and window.contains(frame, x, y)):
+            continue
+        label = tidy(row.get("title") or "")
+        if any(word in label for word in ("安全验证", "验证码", "访问受限", "网络异常", "无法访问此网站",
+                                          "异常流量", "unusual traffic", "captcha", "not a robot", "before you continue")):
+            return False
+        if row.get("confidence", 1) < 0.75:
+            continue
+        if label == expected:
+            fields.append(y)
+        for token in label.split():
+            if token in labels:
+                tabs.append((token, y, row["h"]))
+            elif token and token[0] >= "一":
+                chunks = re.findall("|".join(sorted(labels, key=len, reverse=True)), token)
+                if "".join(chunks) == token:
+                    tabs.extend((tag, y, row["h"]) for tag in chunks)
+        term = result_term(label, engine)
+        if not term:
+            continue
+        if tidy(term) != expected or address_y is not None:
+            return False
+        address_y = y
+    if address_y is None:
+        return False
+    for name, y, height in tabs:
+        if name in anchors and any(address_y < field < y for field in fields):
+            if len({tag for tag, ty, _ in tabs if abs(ty - y) <= height}) >= 3:
+                return True
+    return False
+
+
+def unique(rows, label, frame, window, *, click=False):
+    key = normalized(label)
+    found = []
+    for row in rows:
+        if row.get("secure") or row.get("password"):
+            continue
+        attrs = ["title", "label", "placeholder"]
+        if not click or row.get("role") == "AXStaticText":
+            attrs.append("value")
+        if not any(isinstance(row.get(k), str) and normalized(row[k]) == key for k in attrs):
+            continue
+        x, y = center(row)
+        if not (0 <= x < frame.width and 0 <= y < frame.height and window.contains(frame, x, y)):
+            continue
+        if row.get("enabled") is False or row.get("confidence", 1) < 0.75:
+            raise PlanError("控件不可用或识别置信度不足。")
+        found.append(row)
+    if len(found) > 1:
+        raise PlanError("前台窗口内有多个同名目标，请明确位置。")
+    return found[0] if found else None
+
+
+EDITABLE = {"AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"}
+
+
+def same_target(a, b):
+    return all(a.get(k) == b.get(k) for k in ("id", "role", "x", "y", "w", "h"))
+
+
+def same_region(a, b, row):
+    """An unrelated animation should not invalidate a read-only OCR check."""
+    if a.jpeg == b.jpeg:
+        return True
+    import io
+    from PIL import Image
+
+    x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
+    box = (max(0, x-4), max(0, y-4), min(a.width, x+w+4), min(a.height, y+h+4))
+    try:
+        with Image.open(io.BytesIO(a.jpeg)) as first, Image.open(io.BytesIO(b.jpeg)) as last:
+            return first.size == last.size == (a.width, a.height) and first.crop(box) == last.crop(box)
+    except (OSError, ValueError):
+        return False
+
+
+class LocalVision:
+    def __init__(self, actions, frame: Frame, *, timeout: float = 3.5):
+        self.actions = actions
+        self.brain = actions.brain
+        self.mapping = Mapping.for_frame(frame)
+        self.timeout = timeout
+        self.window = frame.meta.get("local_window")
+        self.cached_frame = None
+        self.cached_rows = []
+        self.posted = None
+
+    def current(self):
+        frame = self.brain.ring.newest()
+        if self.brain._stopping() or frame is None:
+            raise PlanError("桌面任务已停止。")
+        if Mapping.for_frame(frame) != self.mapping:
+            raise PlanError("显示区域变化，已停止本地计划。")
+        if self.brain.clock.now() - max(frame.t, frame.meta.get("verified_t", frame.t)) > 1.5:
+            raise PlanError("画面已过期，已停止本地计划。")
+        return frame
+
+    async def check_window(self):
+        current = await asyncio.to_thread(foreground)
+        if self.window is None:
+            self.window = current
+        elif current != self.window:
+            raise PlanError("前台窗口或位置已改变，已停止本地计划。")
+        return self.current()
+
+    async def fresh(self):
+        if self.posted is None:
+            return
+        frame = await self.brain.ring.wait_for(
+            lambda f: max(f.t, f.meta.get("verified_t", f.t)) > self.posted,
+            timeout=min(1.5, self.timeout), poll=0.04,
+        )
+        if frame is None:
+            raise PlanError("动作后未获得新画面。")
+        self.posted = None
+
+    async def locate(self, step: Step, *, editable=False):
+        click = step.op == "click"
+        while True:
+            frame = await self.check_window()
+            rows = await asyncio.to_thread(controls, frame)
+            match = unique(rows, step.text, frame, self.window, click=click)
+            if match:
+                if editable and match.get("role") not in EDITABLE:
+                    raise PlanError("未定位到可核对焦点的输入框。")
+                return frame, match, "control"
+            if not editable:
+                if self.cached_frame is not frame:
+                    self.cached_rows = await asyncio.to_thread(ocr, frame)
+                    self.cached_frame = frame
+                match = unique(self.cached_rows, step.text, frame, self.window, click=click)
+                if match:
+                    return frame, {**match, "role": "AXStaticText"}, "ocr"
+            await self.brain.ring.wait_for(lambda f: f.seq > frame.seq, timeout=0.15)
+
+    async def recheck(self, step, frame, row, source, *, typing=False):
+        now = await self.check_window()
+        if source == "ocr":
+            if now.jpeg != frame.jpeg and (step.op == "click" or not await asyncio.to_thread(same_region, frame, now, row)):
+                raise PlanError("识别后画面变化，请重新定位。")
+        else:
+            rows = await asyncio.to_thread(controls, now)
+            if typing:
+                focused = [r for r in rows if r.get("focused")]
+                match = focused[0] if len(focused) == 1 else None
+            else:
+                match = unique(rows, step.text, now, self.window, click=step.op == "click")
+            if not match or not same_target(match, row) or match.get("enabled") is False or match.get("secure"):
+                raise PlanError("目标或输入焦点变化，已停止。")
+        latest = await self.check_window()
+        if source == "ocr" and latest.jpeg != frame.jpeg and (
+            step.op == "click" or not await asyncio.to_thread(same_region, frame, latest, row)
+        ):
+            raise PlanError("识别后画面变化，请重新定位。")
+
+    async def execute(self, steps: tuple[Step, ...]) -> str:
+        if self.brain.cfg.dry_run or self.brain.cfg.guide or self.brain.cfg.background:
+            raise PlanError("仅接管模式支持本地视觉计划。")
+        previous = None
+        try:
+            for index, step in enumerate(steps, 1):
+                self.brain.print(f"本地步骤 {index}/{len(steps)}：{step.op}")
+                started = self.brain.clock.now()
+                async with asyncio.timeout(self.timeout):
+                    await self.fresh()
+                    if step.op == "type":
+                        if not previous or previous[1].get("role") not in EDITABLE:
+                            raise PlanError("请先定位输入框。")
+                        frame, row, source = previous
+                    else:
+                        editable = index < len(steps) and steps[index].op == "type"
+                        frame, row, source = await self.locate(step, editable=editable)
+                        await self.recheck(step, frame, row, source)
+                if step.op in ("click", "type"):
+                    typing = step.op == "type"
+                    x, y = center(row)
+                    command = "type " + quote(step.text) if typing else f"click {x} {y}"
+
+                    async def guard():
+                        async with asyncio.timeout(self.timeout):
+                            await self.recheck(step, frame, row, source, typing=typing)
+
+                    if typing:
+                        await guard()
+                    await self.actions.post([command], self.current(), before_send=guard, target=row)
+                    self.posted = self.brain.timings[-1].dispatched_t
+                    previous = (frame, row, source) if not typing else None
+                self.brain._log("local_step", index=index, op=step.op, source=source,
+                                ms=round((self.brain.clock.now() - started) * 1000, 1))
+        except TimeoutError as exc:
+            raise PlanError(f"本地步骤 {index} 等待目标或新画面超时，已停止。") from exc
+        except (ImportError, RuntimeError, OSError) as exc:
+            raise PlanError(f"本地步骤 {index} 执行中止：{exc}") from exc
+        verdict = "已核验目标文字出现" if steps[-1].op in ("verify", "wait") else "已下发操作，未核验结果"
+        return f"本地计划 {len(steps)} 步：{verdict}。"

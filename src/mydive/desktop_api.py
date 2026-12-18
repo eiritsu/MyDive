@@ -1,0 +1,1985 @@
+"""Local HTTP + SSE bridge for the cross-platform Electron desktop app (macOS & Windows)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import queue
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from copy import deepcopy
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from .channels import (
+    PROTOCOLS,
+    CustomChannel,
+    fetch_upstream_models,
+    load_channels,
+    remove_channel,
+    upsert_channel,
+)
+from .config import load_config, split_spec
+from . import realtime_settings as rt
+from .subscriptions import (
+    SUBSCRIPTION_PRESETS,
+    SubscriptionAccount,
+    load_accounts,
+    oauth_login,
+    remove_account,
+    upsert_account,
+)
+
+BUILTIN_PROVIDERS: list[dict[str, Any]] = [
+    {"id": "DeepSeek", "vendor": "deepseek", "key_env": "DEEPSEEK_API_KEY", "default_model": "deepseek-chat", "hint": "platform.deepseek.com/api_keys"},
+    {"id": "DashScope", "vendor": "dashscope", "key_env": "DASHSCOPE_API_KEY", "default_model": "qwen-vl-max", "hint": "dashscope.console.aliyun.com"},
+    {"id": "Zhipu", "vendor": "zhipu", "key_env": "ZHIPU_API_KEY", "default_model": "glm-4v-plus", "hint": "open.bigmodel.cn"},
+    {"id": "Moonshot", "vendor": "moonshot", "key_env": "MOONSHOT_API_KEY", "default_model": "kimi-latest", "hint": "platform.moonshot.cn"},
+    {"id": "SiliconFlow", "vendor": "siliconflow", "key_env": "SILICONFLOW_API_KEY", "default_model": "Qwen/Qwen2.5-VL-72B-Instruct", "hint": "cloud.siliconflow.cn"},
+    {"id": "Volcengine", "vendor": "volcengine", "key_env": "ARK_API_KEY", "default_model": "doubao-1.5-vision-pro-32k", "hint": "console.volcengine.com/ark"},
+    {"id": "OpenAI", "vendor": "openai", "key_env": "OPENAI_API_KEY", "default_model": "gpt-5.4", "hint": "platform.openai.com/api-keys"},
+    {"id": "Anthropic", "vendor": "anthropic", "key_env": "ANTHROPIC_API_KEY", "default_model": "claude-sonnet-4-5", "hint": "console.anthropic.com/settings/keys"},
+    {"id": "Gemini", "vendor": "gemini", "key_env": "GEMINI_API_KEY", "default_model": "gemini-2.5-flash", "hint": "aistudio.google.com/apikey"},
+    {"id": "xAI", "vendor": "xai", "key_env": "XAI_API_KEY", "default_model": "grok-4", "hint": "console.x.ai"},
+    {"id": "OpenRouter", "vendor": "openrouter", "key_env": "OPENROUTER_API_KEY", "default_model": "google/gemini-2.5-flash", "hint": "openrouter.ai/keys"},
+    {"id": "Local", "vendor": "ollama", "key_env": "", "default_model": "qwen2.5vl:7b", "hint": "Ollama localhost:11434"},
+    # Reuse the existing OpenAI / Gemini key fields, never infer a live endpoint
+    # from a model name in a third-party channel.
+    {"id": "OpenAI Realtime", "vendor": "openai-realtime", "key_env": "", "default_model": "gpt-realtime", "hint": "使用 OpenAI 密钥，任务期间发送变化画面"},
+    {"id": "Gemini Live", "vendor": "gemini-live", "key_env": "", "default_model": "gemini-4-live", "hint": "使用 Gemini 密钥，任务期间发送变化画面"},
+]
+
+LIVE_MODES = ("drive", "background")
+
+
+def settings_path() -> Path:
+    return Path.home() / ".config" / "mydive" / "desktop.json"
+
+
+def default_settings() -> dict[str, Any]:
+    return {
+        **rt.DEFAULTS,
+        "provider": "DeepSeek",
+        "model": "deepseek-chat",
+        "reasoning_effort": "none",  # "" | none | low | medium | high
+        "mode": "guide",
+        "drive_consent": False,
+        "speed": 0.5,
+        "max_batches": 50,
+        "show_overlay": True,
+        "follow_cursor": True,
+        "drawing_on": True,
+        "drawings_visible": True,
+        "pointer_speed": "normal",
+        "confirm_risky": True,
+        "countdown": 8,
+        "pointer_tolerance": "standard",
+        "voice_language": "zh",
+        "stt": "whisper:small",
+        "stt_url": "http://127.0.0.1:8178/v1",
+        "stt_api_key": "",
+        "stt_model": "whisper-1",
+        "hf_endpoint": "https://hf-mirror.com",
+        "mic_device_id": "",
+        "speak_replies": False,
+        "tts_engine": "system",  # system | local | custom
+        "tts_voice": "",
+        "tts_model": "tts:melo-zh-en",
+        "tts_speaker": 0,
+        "tts_rate": 1.0,
+        "tts_url": "",
+        "tts_api_key": "",
+        "tts_custom_model": "tts-1",
+        "tts_custom_voice": "alloy",
+        "decider_mode": "local",  # local | laya | same | provider | custom
+        "laya_url": "http://127.0.0.1:8000/v1",
+        "laya_model": "multilingual",
+        "decider_provider": "Local",
+        "decider_protocol": "openai-chat",
+        "decider_url": "http://127.0.0.1:11434/v1",
+        "decider_api_key": "",
+        "decider_model": "qwen2.5:3b",
+        "shortcut_open": "CommandOrControl+Shift+Space",
+        "shortcut_voice": "Alt+Space",
+        "shortcut_stop": "CommandOrControl+Shift+Escape",
+        "capture_mode": "screen",
+        "let_model_see": False,
+        "memory_enabled": True,
+        "mcp_http_port": 8767,
+        "mcp_token": "",
+        "mcp_no_auth": False,
+        "mcp_mode": "tools",  # tools | agent
+        "api_keys": {},
+    }
+
+
+def _default_model(provider: str) -> str:
+    for item in BUILTIN_PROVIDERS:
+        if item["id"].lower() == provider.strip().lower():
+            return item["default_model"]
+    return ""
+
+
+def _normalize_mode(settings: dict[str, Any]) -> None:
+    # Auto-migrate removed Demo default to a real provider
+    if split_spec(str(settings.get("provider") or ""))[0] in ("demo", "fake"):
+        settings["provider"] = "DeepSeek"
+        settings["model"] = "deepseek-chat"
+        settings.update(mode="guide", drive_consent=False)
+    settings["drive_consent"] = settings.get("drive_consent") is True
+    if settings.get("mode") == "dry-run":
+        settings["mode"] = "guide"
+    if not settings["drive_consent"] and settings.get("mode") in LIVE_MODES:
+        settings["mode"] = "guide"
+
+
+def load_settings() -> dict[str, Any]:
+    out = default_settings()
+    p = settings_path()
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("provider", ""), str):
+                out.update(raw)
+                # A partial older config must not inherit the Demo model.
+                if "model" in raw and "provider" not in raw:
+                    out["provider"] = "DeepSeek"
+                if "model" not in raw:
+                    out["model"] = _default_model(out["provider"])
+                rt.migrate(out, raw)
+        except (OSError, ValueError):
+            pass
+    _normalize_mode(out)
+    return out
+
+
+def save_settings(data: dict[str, Any]) -> dict[str, Any]:
+    merged = load_settings()
+    if "provider" in data and data["provider"] != merged["provider"] and "model" not in data:
+        merged["model"] = _default_model(data["provider"])
+    for k, v in data.items():
+        if k == "api_keys":
+            if not isinstance(v, dict):
+                raise ValueError("api_keys must be an object")
+            keys = dict(merged.get("api_keys") or {})
+            for ek, ev in v.items():
+                if ev:
+                    keys[str(ek)] = str(ev)
+                else:
+                    keys.pop(str(ek), None)
+            merged["api_keys"] = keys
+        elif k in merged:
+            merged[k] = v
+    if "provider" in data:
+        rt.migrate(merged, data)
+    rt.validate(merged, require_key=bool(data.keys() & rt.DEFAULTS.keys()) or "api_keys" in data)
+    _normalize_mode(merged)
+    p = settings_path()
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Create with owner-only permissions before writing keys, then publish atomically.
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=p.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(merged, tmp, ensure_ascii=False, indent=2)
+        os.replace(tmp.name, p)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    return merged
+
+
+def resolve_spec(provider: str, model: str) -> str:
+    p = provider.strip()
+    m = model.strip()
+    if p.startswith("channel:") or p.startswith("sub:"):
+        return f"{p}:{m}" if m else p
+    for item in BUILTIN_PROVIDERS:
+        if item["id"].lower() == p.lower():
+            return f"{item['vendor']}:{m or item['default_model']}"
+    return f"{p}:{m}" if m else p
+
+
+def _permission_status(module: str, name: str) -> str:
+    try:
+        result = getattr(import_module(module), name)()
+    except Exception:
+        return "unknown"
+    if type(result) in (bool, int) and result in (0, 1):
+        return "granted" if result else "denied"
+    return "unknown"
+
+
+def desktop_permissions(*, check_accessibility: bool = True) -> dict[str, str]:
+    """Silent probes in the process that actually captures and posts events."""
+    if sys.platform != "darwin":
+        return {"screen": "unsupported", "accessibility": "unsupported"}
+    return {
+        "screen": _permission_status("Quartz", "CGPreflightScreenCaptureAccess"),
+        "accessibility": (
+            _permission_status("ApplicationServices", "AXIsProcessTrusted")
+            if check_accessibility else "unknown"
+        ),
+    }
+
+
+def _preflight(live: bool) -> None:
+    permissions = desktop_permissions(check_accessibility=live)
+    missing = []
+    if permissions["screen"] == "denied":
+        missing.append("屏幕录制")
+    if live and permissions["accessibility"] == "denied":
+        missing.append("辅助功能")
+    if missing:
+        raise ValueError(f"请在 macOS 系统设置的“隐私与安全性”中为桌面桥进程开启{'、'.join(missing)}权限。")
+
+
+class DesktopRuntime:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.status = "idle"
+        self.status_note = ""
+        self.current: dict[str, Any] | None = None
+        self.recent: list[dict[str, Any]] = []
+        self.answer: str = ""
+        self.answer_is_error = False
+        self._killswitch: Any = None
+        self._brain_task: asyncio.Task[Any] | None = None
+        self._cancel = threading.Event()
+        self._worker: threading.Thread | None = None
+        self._draining: threading.Thread | None = None
+        self._subs: set[queue.Queue[str]] = set()
+        self.voice_download: dict[str, Any] = {"model": None, "progress": 0.0, "status": "idle", "error": ""}
+        self.tts_download: dict[str, Any] = {"model": None, "progress": 0.0, "status": "idle", "error": ""}
+        self._tts_proc: Any = None
+        self._tts_tmp: Path | None = None
+        self.pending_confirm: dict[str, Any] | None = None
+        self._confirm_event: threading.Event | None = None
+        self._confirm_allow = False
+        self._skip_confirm_for_task = False
+        self.laya_install: dict[str, Any] = {"status": "idle", "note": "", "error": ""}
+        self._laya_proc: Any = None
+        self._mcp_proc: Any = None
+        self.session_context: list[dict[str, Any]] = []
+        self.last_interrupted: dict[str, Any] | None = None
+
+    def stop_speak(self) -> None:
+        with self.lock:
+            p = self._tts_proc
+            self._tts_proc = None
+            tmp = self._tts_tmp
+            self._tts_tmp = None
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _win_no_window() -> dict[str, Any]:
+        if sys.platform == "win32":
+            import subprocess
+
+            return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+        return {}
+
+    def _play_audio_file(self, audio_path: Path) -> None:
+        import subprocess
+
+        if sys.platform == "darwin":
+            proc = subprocess.Popen(["/usr/bin/afplay", str(audio_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif sys.platform == "win32":
+            safe = str(audio_path).replace("'", "''")
+            script = f"(New-Object Media.SoundPlayer '{safe}').PlaySync()"
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **self._win_no_window(),
+            )
+        else:
+            audio_path.unlink(missing_ok=True)
+            return
+        with self.lock:
+            self._tts_proc = proc
+            self._tts_tmp = audio_path
+
+        def _cleanup() -> None:
+            try:
+                proc.wait(timeout=120)
+            except Exception:
+                pass
+            audio_path.unlink(missing_ok=True)
+
+        threading.Thread(target=_cleanup, daemon=True).start()
+
+    def speak(
+        self,
+        text: str,
+        voice: str = "",
+        rate: float = 1.0,
+        *,
+        engine: str | None = None,
+        model: str | None = None,
+        speaker: int | None = None,
+    ) -> None:
+        import subprocess
+
+        msg = text.strip()
+        if not msg:
+            return
+        self.stop_speak()
+        settings = load_settings()
+        eng = str(engine if engine is not None else settings.get("tts_engine", "system") or "system").strip().lower()
+        r = max(0.6, min(1.8, float(rate or 1.0)))
+
+        if eng == "local":
+            from .audio import local_tts
+
+            tts_spec = str(model or settings.get("tts_model") or "tts:melo-zh-en")
+            sid = int(speaker if speaker is not None else settings.get("tts_speaker", 0) or 0)
+            if local_tts.installed(tts_spec):
+                wav = local_tts.synthesize_to_wav(tts_spec, msg, speed=r, sid=sid)
+                self._play_audio_file(wav)
+                return
+            raise ValueError(f"离线 TTS 模型 {tts_spec} 尚未下载，请先点击下载。")
+
+        if eng == "custom":
+            import httpx
+
+            base = str(settings.get("tts_url") or "").strip().rstrip("/")
+            if not base:
+                raise ValueError("请先填写自定义 TTS Base URL。")
+            endpoint = base if base.endswith("/audio/speech") else f"{base}/audio/speech"
+            hdrs = {"Content-Type": "application/json"}
+            key = str(settings.get("tts_api_key") or "").strip()
+            if key:
+                hdrs["Authorization"] = f"Bearer {key}"
+            payload = {
+                "model": str(settings.get("tts_custom_model") or "tts-1"),
+                "input": msg,
+                "voice": str(settings.get("tts_custom_voice") or "alloy"),
+                "response_format": "wav",
+                "speed": r,
+            }
+            resp = httpx.post(endpoint, headers=hdrs, json=payload, timeout=30.0, follow_redirects=True)
+            resp.raise_for_status()
+            fd, tmp_path = tempfile.mkstemp(prefix="mydive-tts-", suffix=".wav")
+            with os.fdopen(fd, "wb") as f:
+                f.write(resp.content)
+            self._play_audio_file(Path(tmp_path))
+            return
+
+        if sys.platform == "darwin":
+            cmd = ["/usr/bin/say", "-r", str(int(180 * r))]
+            if voice.strip():
+                cmd += ["-v", voice.strip()]
+            cmd.append(msg)
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif sys.platform == "win32":
+            ps_rate = int((r - 1.0) * 6)
+            safe_msg = msg.replace("'", "''")
+            safe_voice = voice.strip().replace("'", "''")
+            v_cmd = f"$s.SelectVoice('{safe_voice}');" if safe_voice else ""
+            script = (
+                "Add-Type -AssemblyName System.Speech;"
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+                f"$s.Rate = {ps_rate}; {v_cmd} $s.Speak('{safe_msg}');"
+            )
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **self._win_no_window(),
+            )
+        else:
+            return
+        with self.lock:
+            self._tts_proc = proc
+
+    def list_tts_voices(self) -> list[dict[str, str]]:
+        import subprocess
+
+        out: list[dict[str, str]] = []
+        if sys.platform == "darwin":
+            try:
+                raw = subprocess.check_output(["/usr/bin/say", "-v", "?"], text=True, timeout=5)
+                for line in raw.splitlines():
+                    parts = line.split("#", 1)[0].strip().split()
+                    if len(parts) >= 2:
+                        lang = parts[-1]
+                        name = " ".join(parts[:-1])
+                        if lang.startswith(("zh", "en")):
+                            out.append({"name": name, "lang": lang})
+            except Exception:
+                pass
+        elif sys.platform == "win32":
+            try:
+                raw = subprocess.check_output(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        "Add-Type -AssemblyName System.Speech; "
+                        "(New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() "
+                        "| ForEach-Object { $_.VoiceInfo.Name + '|' + $_.VoiceInfo.Culture.Name }",
+                    ],
+                    text=True,
+                    timeout=5,
+                    **self._win_no_window(),
+                )
+                for line in raw.splitlines():
+                    if "|" in line:
+                        name, lang = line.split("|", 1)
+                        out.append({"name": name.strip(), "lang": lang.strip()})
+            except Exception:
+                pass
+        # Put Chinese voices first for convenience
+        out.sort(key=lambda v: (0 if v["lang"].lower().startswith("zh") else 1, v["name"]))
+        return out
+
+    def start_voice_install(self, model_id: str) -> dict[str, Any]:
+        from .audio import local_speech
+
+        with self.lock:
+            if self.voice_download.get("status") == "downloading":
+                return dict(self.voice_download)
+            self.voice_download = {"model": model_id, "progress": 0.0, "status": "downloading", "error": ""}
+
+        def worker() -> None:
+            try:
+                settings = load_settings()
+                if settings.get("hf_endpoint"):
+                    os.environ["HF_ENDPOINT"] = str(settings["hf_endpoint"])
+
+                def on_prog(p: float) -> None:
+                    with self.lock:
+                        self.voice_download["progress"] = round(float(p), 3)
+
+                local_speech.install(model_id, progress=on_prog)
+                with self.lock:
+                    self.voice_download = {"model": model_id, "progress": 1.0, "status": "done", "error": ""}
+            except Exception as exc:
+                with self.lock:
+                    self.voice_download = {
+                        "model": model_id,
+                        "progress": self.voice_download.get("progress", 0.0),
+                        "status": "error",
+                        "error": str(exc),
+                    }
+
+        threading.Thread(target=worker, daemon=True).start()
+        return dict(self.voice_download)
+
+    def remove_voice_model(self, model_id: str) -> dict[str, Any]:
+        from .audio import local_speech
+
+        local_speech.remove(model_id)
+        settings = load_settings()
+        if settings.get("stt") == model_id:
+            fallback = next((k for k in local_speech.MODELS if local_speech.installed(k)), local_speech.DEFAULT)
+            save_settings({"stt": fallback})
+            self.broadcast()
+        return self.snapshot()
+
+    def start_tts_install(self, model_id: str) -> dict[str, Any]:
+        from .audio import local_tts
+
+        with self.lock:
+            if self.tts_download.get("status") == "downloading":
+                return dict(self.tts_download)
+            self.tts_download = {"model": model_id, "progress": 0.0, "status": "downloading", "error": ""}
+
+        def worker() -> None:
+            try:
+                settings = load_settings()
+                if settings.get("hf_endpoint"):
+                    os.environ["HF_ENDPOINT"] = str(settings["hf_endpoint"])
+
+                def on_prog(p: float) -> None:
+                    with self.lock:
+                        self.tts_download["progress"] = round(float(p), 3)
+
+                local_tts.install(model_id, progress=on_prog)
+                with self.lock:
+                    self.tts_download = {"model": model_id, "progress": 1.0, "status": "done", "error": ""}
+            except Exception as exc:
+                with self.lock:
+                    self.tts_download = {
+                        "model": model_id,
+                        "progress": self.tts_download.get("progress", 0.0),
+                        "status": "error",
+                        "error": str(exc),
+                    }
+
+        threading.Thread(target=worker, daemon=True).start()
+        return dict(self.tts_download)
+
+    def remove_tts_model(self, model_id: str) -> dict[str, Any]:
+        from .audio import local_tts
+
+        self.stop_speak()
+        local_tts.remove(model_id)
+        settings = load_settings()
+        if settings.get("tts_engine") == "local" and settings.get("tts_model") == model_id:
+            fallback = next((k for k in local_tts.TTS_MODELS if local_tts.installed(k)), None)
+            if fallback:
+                save_settings({"tts_model": fallback})
+            else:
+                save_settings({"tts_engine": "system"})
+            self.broadcast()
+        return self.snapshot()
+
+    def subscribe(self) -> queue.Queue[str]:
+        q: queue.Queue[str] = queue.Queue(maxsize=64)
+        with self.lock:
+            self._subs.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[str]) -> None:
+        with self.lock:
+            self._subs.discard(q)
+
+    def broadcast(self) -> None:
+        with self.lock:
+            if not self._subs:
+                return
+            payload = json.dumps(self.snapshot(), ensure_ascii=False)
+            dead = []
+            for q in self._subs:
+                try:
+                    q.put_nowait(payload)
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                self._subs.discard(q)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            settings = load_settings()
+            saved_key_envs = sorted(
+                k for k, v in (settings.get("api_keys") or {}).items() if v
+            ) + [p["key_env"] for p in BUILTIN_PROVIDERS if p["key_env"] and os.environ.get(p["key_env"])]
+            keys = set(saved_key_envs) - rt.START_KEYS.keys()
+            keys.update(item["key"] for engine, item in rt.ENGINES.items() if rt.key_for(settings, engine))
+            return {
+                "platform": sys.platform,
+                "status": self.status,
+                "status_note": self.status_note,
+                "current": deepcopy(self.current),
+                "recent": self.recent[:15],
+                "answer": self.answer,
+                "answer_is_error": self.answer_is_error,
+                "pending_confirm": deepcopy(self.pending_confirm),
+                "last_interrupted": deepcopy(self.last_interrupted),
+                "session_turns": len(self.session_context),
+                "session_context": deepcopy(self.session_context[-5:]),
+                "settings": {k: v for k, v in settings.items() if k != "api_keys"},
+                "saved_key_envs": sorted(keys),
+                "realtime_engines": rt.ENGINES,
+                "builtin_providers": [p for p in BUILTIN_PROVIDERS if p["vendor"] not in ("openai-realtime", "gemini-live")],
+                "protocols": list(PROTOCOLS),
+                "subscription_presets": SUBSCRIPTION_PRESETS,
+                "accounts": [asdict(a) for a in load_accounts()],
+                "channels": [asdict(c) for c in load_channels()],
+            }
+
+    def update_settings(self, data: dict[str, Any]) -> dict[str, Any]:
+        # Serialize consent changes with the start check in the threaded server.
+        restart_mcp = False
+        with self.lock:
+            prev = load_settings()
+            settings = save_settings(data)
+            if (
+                self._mcp_proc is not None
+                and self._mcp_proc.poll() is None
+                and (
+                    prev.get("mcp_mode") != settings.get("mcp_mode")
+                    or prev.get("mcp_http_port") != settings.get("mcp_http_port")
+                )
+            ):
+                restart_mcp = True
+            if self.current and self.current["mode"] in LIVE_MODES and not settings["drive_consent"]:
+                self.stop_task()
+            else:
+                self.broadcast()
+        if restart_mcp:
+            self.stop_mcp_http()
+            self.start_mcp_http()
+        return self.snapshot()
+
+    def resolve_confirm(self, confirm_id: str, allow: bool, skip_rest: bool = False) -> bool:
+        with self.lock:
+            if not self.pending_confirm or (confirm_id and self.pending_confirm.get("id") != confirm_id):
+                return False
+            self._confirm_allow = bool(allow)
+            if allow and skip_rest:
+                self._skip_confirm_for_task = True
+            ev = self._confirm_event
+            if ev is not None:
+                ev.set()
+            return True
+
+    def laya_status(self) -> dict[str, Any]:
+        import importlib.util
+        import urllib.request
+
+        settings = load_settings()
+        url = str(settings.get("laya_url") or "http://127.0.0.1:8000/v1").strip().rstrip("/")
+        installed = importlib.util.find_spec("laya") is not None
+        running = False
+        if url not in ("local", "inprocess"):
+            health_root = url[:-3] if url.endswith("/v1") else url
+            for probe in (f"{health_root}/health", f"{url}/health"):
+                try:
+                    with urllib.request.urlopen(probe, timeout=0.8) as r:
+                        if r.status < 500:
+                            running = True
+                            break
+                except Exception:
+                    pass
+        with self.lock:
+            managed = self._laya_proc is not None and self._laya_proc.poll() is None
+            inst = dict(self.laya_install)
+        return {
+            "installed": installed,
+            "running": running,
+            "managed": managed,
+            "url": url,
+            "model": str(settings.get("laya_model") or "multilingual"),
+            "install": inst,
+        }
+
+    def start_laya_install(self) -> dict[str, Any]:
+        import shutil
+        import subprocess
+
+        with self.lock:
+            if self.laya_install.get("status") == "installing":
+                return dict(self.laya_install)
+            self.laya_install = {"status": "installing", "note": "正在安装 laya[serve]（首次含 PyTorch 约需几分钟）…", "error": ""}
+
+        def worker() -> None:
+            try:
+                uv_bin = shutil.which("uv")
+                if uv_bin:
+                    cmd = [uv_bin, "pip", "install", "--python", sys.executable, "laya[serve]"]
+                else:
+                    cmd = [sys.executable, "-m", "pip", "install", "laya[serve]"]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+                if proc.returncode != 0:
+                    raise RuntimeError((proc.stderr or proc.stdout or "pip install failed").strip()[-300:])
+                with self.lock:
+                    self.laya_install = {"status": "done", "note": "laya[serve] 安装完成", "error": ""}
+            except Exception as exc:
+                with self.lock:
+                    self.laya_install = {"status": "error", "note": "", "error": str(exc)}
+
+        threading.Thread(target=worker, daemon=True).start()
+        return dict(self.laya_install)
+
+    def start_laya_server(self) -> dict[str, Any]:
+        import shutil
+        import subprocess
+
+        with self.lock:
+            if self._laya_proc is not None and self._laya_proc.poll() is None:
+                return self.laya_status()
+        settings = load_settings()
+        url = str(settings.get("laya_url") or "http://127.0.0.1:8000/v1").strip()
+        parts = urlsplit(url if "://" in url else f"http://{url}")
+        host = parts.hostname or "127.0.0.1"
+        port = str(parts.port or 8000)
+        bin_dir = Path(sys.executable).parent
+        laya_exe = bin_dir / ("laya-serve.exe" if sys.platform == "win32" else "laya-serve")
+        exe = str(laya_exe) if laya_exe.is_file() else shutil.which("laya-serve")
+        if not exe:
+            raise ValueError("未找到 laya-serve，请先点击「一键安装 Laya」或手动执行 pip install 'laya[serve]'。")
+        env = dict(os.environ)
+        env["LAYA_HOST"] = host
+        env["LAYA_PORT"] = port
+        env["LAYA_MODELS"] = "multilingual"
+        env["LAYA_DEFAULT_MODEL"] = "multilingual"
+        env["LAYA_PRELOAD"] = "1"
+        if settings.get("hf_endpoint"):
+            env["HF_ENDPOINT"] = str(settings["hf_endpoint"])
+        proc = subprocess.Popen(
+            [exe],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **self._win_no_window(),
+        )
+        with self.lock:
+            self._laya_proc = proc
+        return self.laya_status()
+
+    def reset_session(self) -> dict[str, Any]:
+        with self.lock:
+            self.session_context.clear()
+            self.last_interrupted = None
+            self.answer = ""
+            self.answer_is_error = False
+        self.broadcast()
+        return self.snapshot()
+
+    def _ensure_mcp_token(self) -> str:
+        import secrets
+
+        settings = load_settings()
+        tok = str(settings.get("mcp_token") or "").strip()
+        if len(tok) < 32:
+            tok = secrets.token_hex(20)
+            save_settings({"mcp_token": tok})
+        return tok
+
+    def mcp_status(self) -> dict[str, Any]:
+        import importlib.util
+        import socket
+
+        settings = load_settings()
+        port = int(settings.get("mcp_http_port") or 8767)
+        tok = self._ensure_mcp_token()
+        src_dir = str(Path(__file__).resolve().parents[1])
+        bin_dir = Path(sys.executable).parent
+        cli_bin = bin_dir / ("mydive.exe" if sys.platform == "win32" else "mydive")
+        running = False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.35):
+                running = True
+        except OSError:
+            pass
+        with self.lock:
+            managed = self._mcp_proc is not None and self._mcp_proc.poll() is None
+        mode = str(settings.get("mcp_mode") or "tools").strip().lower()
+        if mode not in ("tools", "agent"):
+            mode = "tools"
+        tools_list = (
+            [
+                {"name": "mydive_execute", "desc": "接收自然语言任务，由 MyDive 自主执行并返回结果"},
+                {"name": "mydive_observe", "desc": "250ms 轻量截屏与前台控件状态（不调 LLM）"},
+                {"name": "mydive_act", "desc": "20ms 直接执行键鼠/快捷键/应用唤起指令"},
+                {"name": "mydive_stop", "desc": "紧急中止正在运行的任务"},
+                {"name": "mydive_reset_session", "desc": "清空当前多轮会话上下文"},
+            ]
+            if mode == "agent"
+            else [
+                {"name": "mydive_observe", "desc": "获取当前屏幕截图、控件树与运行状态"},
+                {"name": "mydive_act", "desc": "直接执行键鼠/控件/应用唤起指令行"},
+                {"name": "mydive_point", "desc": "单步精准指针定位与点击"},
+                {"name": "mydive_decide", "desc": "调用本地 Laya 或配置好的决策模型评估状态"},
+                {"name": "mydive_set_mode", "desc": "切换 guide / background / drive 模式"},
+                {"name": "mydive_stop", "desc": "紧急中止正在运行的任务"},
+            ]
+        )
+        return {
+            "mcp_installed": importlib.util.find_spec("mcp") is not None,
+            "running": running,
+            "managed": managed,
+            "mode": mode,
+            "http_url": f"http://127.0.0.1:{port}/mcp",
+            "port": port,
+            "token": tok,
+            "no_auth": bool(settings.get("mcp_no_auth", False)),
+            "python": sys.executable,
+            "pythonpath": src_dir,
+            "cli_path": str(cli_bin) if cli_bin.is_file() else f"{sys.executable} -m mydive.cli",
+            "tools": tools_list,
+        }
+
+    def start_mcp_http(self) -> dict[str, Any]:
+        import subprocess
+
+        with self.lock:
+            if self._mcp_proc is not None and self._mcp_proc.poll() is None:
+                return self.mcp_status()
+        settings = load_settings()
+        port = int(settings.get("mcp_http_port") or 8767)
+        mode = str(settings.get("mcp_mode") or "tools").strip().lower()
+        tok = self._ensure_mcp_token()
+        env = dict(os.environ)
+        env["MYDIVE_MCP_TOKEN"] = tok
+        env["MYDIVE_MCP_MODE"] = mode
+        bundled = os.environ.get("MYDIVE_BUNDLED") == "1"
+        if bundled:
+            for k in list(env):
+                if k.upper().startswith(("PYTHON", "VIRTUAL_ENV")):
+                    env.pop(k, None)
+            cmd = [sys.executable, "-I", "-B", "-X", "utf8", "-m", "mydive.cli", "mcp", "--mode", mode, "--http", f"127.0.0.1:{port}"]
+        else:
+            src_dir = str(Path(__file__).resolve().parents[1])
+            env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
+            cmd = [sys.executable, "-m", "mydive.cli", "mcp", "--mode", mode, "--http", f"127.0.0.1:{port}"]
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **self._win_no_window(),
+        )
+        with self.lock:
+            self._mcp_proc = proc
+        time.sleep(0.6)
+        return self.mcp_status()
+
+    def stop_mcp_http(self) -> dict[str, Any]:
+        with self.lock:
+            proc = self._mcp_proc
+            self._mcp_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return self.mcp_status()
+
+    def regen_mcp_token(self) -> dict[str, Any]:
+        import secrets
+
+        tok = secrets.token_hex(20)
+        save_settings({"mcp_token": tok})
+        was_managed = False
+        with self.lock:
+            was_managed = self._mcp_proc is not None and self._mcp_proc.poll() is None
+        if was_managed:
+            self.stop_mcp_http()
+            return self.start_mcp_http()
+        return self.mcp_status()
+
+    def mcp_rpc(self, op: str, args: dict[str, Any]) -> Any:
+        import base64
+
+        settings = load_settings()
+        if op == "observe":
+            import io
+            import subprocess
+            from PIL import Image
+            from .capture.backends import downscale, make_backend
+            from .capture.displays import pick_display
+
+            disp_idx = int(args.get("display") or settings.get("display") or 1)
+            display = pick_display(disp_idx)
+            img = None
+            if sys.platform == "darwin":
+                tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+                tmp.close()
+                try:
+                    cmd_sc = ["/usr/sbin/screencapture", "-x", "-D", str(max(1, disp_idx)), "-t", "jpg", tmp.name]
+                    r = subprocess.run(cmd_sc, capture_output=True, timeout=4)
+                    if r.returncode != 0:
+                        r = subprocess.run(["/usr/sbin/screencapture", "-x", "-t", "jpg", tmp.name], capture_output=True, timeout=4)
+                    if r.returncode == 0:
+                        loaded = Image.open(tmp.name)
+                        loaded.load()
+                        img = downscale(loaded.convert("RGB"), 1280)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+            if img is None:
+                backend = make_backend("mss")
+                try:
+                    img = backend.grab(display, 1280)
+                finally:
+                    close = getattr(backend, "close", None)
+                    if callable(close):
+                        close()
+            w, h = img.size
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, format="JPEG", quality=70)
+            jpeg_bytes = buf.getvalue()
+            elements: list[str] = []
+            if sys.platform in ("darwin", "win32"):
+                try:
+                    if sys.platform == "win32":
+                        from .act.uia import scan_front_elements
+                    else:
+                        from .act.ax import scan_front_elements
+                    from .elements import parse_table
+
+                    els = scan_front_elements(display, w, h, limit=60, budget_s=0.35)
+                    if els:
+                        table = parse_table(
+                            {"table": "ax-obs", "frame_seq": 1, "frame": [w, h], "elements": els}
+                        )
+                        elements = table.lines("pixels", limit=60)
+                except Exception:
+                    pass
+            with self.lock:
+                tasks = ([deepcopy(self.current)] if self.current else []) + deepcopy(self.recent[:5])
+                label = self.status
+            return {
+                "seq": int(time.time()),
+                "label": label,
+                "mode": settings.get("mode", "guide"),
+                "drive_consent": bool(settings.get("drive_consent", False)),
+                "display": disp_idx,
+                "width": w,
+                "height": h,
+                "elements": elements,
+                "tasks": tasks,
+                "jpeg": base64.b64encode(jpeg_bytes).decode("ascii"),
+            }
+
+        if op == "execute_task":
+            text = str(args.get("text") or "").strip()
+            mode = args.get("mode") or settings.get("mode") or "drive"
+            timeout_s = max(10, min(300, int(args.get("timeout_s") or 45)))
+            include_shot = bool(args.get("include_screenshot", False))
+            replace = bool(args.get("replace", False))
+            disp_idx = int(args.get("display") or settings.get("display") or 1)
+            # If a previous task is winding down (or caller wants to replace it), wait briefly.
+            prev_worker = self._worker
+            if prev_worker is not None and prev_worker is not self._draining and prev_worker.is_alive():
+                if replace:
+                    self.stop_task()
+                prev_worker.join(timeout=2.5)
+            # Capture this task’s result, not a later request’s global answer.
+            result = queue.Queue(maxsize=1)
+            with self.lock:
+                task = self.start_task(text, mode=str(mode), display=disp_idx,
+                                       delegated=True, reply=result)
+                worker = self._worker
+            timed_out = False
+            try:
+                summary, failed, turns = result.get(timeout=timeout_s)
+            except queue.Empty:
+                timed_out = True
+                with self.lock:
+                    if self.current and self.current["id"] == task["id"]:
+                        self.stop_task()
+                    summary, failed, turns = "", True, len(self.session_context)
+                worker.join(timeout=3)
+            else:
+                if task["route"] != "realtime":
+                    worker.join(timeout=1)
+            with self.lock:
+                done_task = next((r for r in self.recent if r["id"] == task["id"]), None)
+            raw_steps = [s["text"] for s in (done_task or {}).get("steps", []) if s.get("text")]
+            clean_steps = [
+                s
+                for s in raw_steps
+                if not s.startswith(("turn ", "gate:", "interrupted:", "posted:"))
+            ][-12:]
+            state = done_task["state"] if done_task else "done"
+            if timed_out:
+                status = "timeout"
+                ok = False
+                summary = f"执行超时（{timeout_s}s）已自动停止；已完成 {len(clean_steps)} 步，可调用 mydive_observe 核对当前屏幕状态。"
+            elif state == "stopped":
+                status = "stopped"
+                ok = False
+                summary = summary or "任务已停止（未完成）。"
+            elif state in ("asked", "max_turns", "unverified"):
+                status = state
+                ok = False
+            elif "达到单轮上限" in (summary or ""):
+                status = "max_turns"
+                ok = False
+            else:
+                status = state
+                ok = not failed
+                summary = summary or "任务已执行完成。"
+            out: dict[str, Any] = {
+                "task_id": task["id"],
+                "mode": task["mode"],
+                "status": status,
+                "ok": ok,
+                "summary": summary,
+                "steps": clean_steps,
+                "session_turns": turns,
+            }
+            if include_shot:
+                try:
+                    obs = self.mcp_rpc("observe", {})
+                    out["jpeg"] = obs.get("jpeg")
+                except Exception:
+                    pass
+            return out
+
+        if op == "reset_session":
+            self.reset_session()
+            return {"ok": True, "session_turns": 0}
+
+        if op == "run_task":
+            text = str(args.get("text") or "").strip()
+            mode = args.get("mode") or settings.get("mode") or "guide"
+            task = self.start_task(text, mode=str(mode), delegated=True)
+            return {"task_id": task["id"], "mode": task["mode"], "status": task["state"]}
+
+        if op == "task_status":
+            tid = str(args.get("id") or "").strip()
+            with self.lock:
+                if self.current and (not tid or self.current["id"] == tid):
+                    return {"found": True, "task": deepcopy(self.current), "status": self.status, "answer": self.answer}
+                for r in self.recent:
+                    if r["id"] == tid:
+                        return {"found": True, "task": deepcopy(r), "status": r["state"], "answer": self.answer}
+            return {"found": False, "id": tid}
+
+        if op == "tasks":
+            with self.lock:
+                out = ([deepcopy(self.current)] if self.current else []) + deepcopy(self.recent[:10])
+            return out
+
+        if op == "stop":
+            self.stop_task()
+            return {"stopped": True}
+
+        if op == "set_mode":
+            mode = str(args.get("mode") or "guide")
+            if mode == "dry-run":
+                mode = "guide"
+            self.update_settings({"mode": mode})
+            return {"mode": load_settings().get("mode")}
+
+        if op == "act":
+            lines = args.get("lines") or []
+            if not isinstance(lines, list) or not lines:
+                return []
+            live = settings.get("mode") in LIVE_MODES and settings.get("drive_consent") is True
+            if live:
+                with self.lock:
+                    if self._worker and self._worker is not self._draining and self._worker.is_alive():
+                        raise ValueError("已有桌面任务在执行，请等待完成或先停止。")
+            _preflight(live)
+            from .act.backend import make_input_backend
+            from .act.executor import Executor
+            from .capture.backends import fit_size
+            from .capture.displays import pick_display
+            from .clock import SessionClock
+            from .commands import Command, parse_line
+            from .types import Frame
+
+            disp_idx = int(args.get("display") or settings.get("display") or 1)
+            display = pick_display(disp_idx)
+            w, h = fit_size(int(display.width_pt * display.scale), int(display.height_pt * display.scale), 1280)
+            frame = Frame(seq=1, t=0.0, width=w, height=h, jpeg=b"", display=display)
+            exec_backend = make_input_backend(live)
+            executor = Executor(exec_backend, SessionClock(), live=live)
+
+            async def _run_lines() -> list[str]:
+                out_lines: list[str] = []
+                for raw in lines:
+                    cmd = parse_line(str(raw), width=frame.width, height=frame.height)
+                    if not isinstance(cmd, Command):
+                        out_lines.append(f"rejected: {raw}")
+                        continue
+                    res = await executor.execute(cmd, frame)
+                    out_lines.append(f"error: {res.error}" if res.error else f"ok: {cmd.raw}")
+                return out_lines
+
+            from contextlib import nullcontext
+            from .safety.acting import acting
+
+            with acting() if live else nullcontext():
+                try:
+                    return asyncio.run(_run_lines())
+                finally:
+                    executor.release_all()
+
+        if op == "decide":
+            from .decide.base import Question
+
+            raw_qs = args.get("questions") or []
+            qs = [
+                Question(
+                    name=str(q.get("name") or f"q{i}"),
+                    kind=str(q.get("kind") or "predicate"),
+                    instructions=str(q.get("instructions") or ""),
+                    options=q.get("options"),
+                    levels=q.get("levels"),
+                )
+                for i, q in enumerate(raw_qs)
+                if isinstance(q, dict)
+            ]
+            cfg = load_config(overrides={"decider": "local"})
+            decider = self._build_decider(settings, None, cfg)
+            answers = asyncio.run(decider.decide(qs, text=str(args.get("text") or "")))
+            return [asdict(a) for a in answers]
+
+        raise ValueError(f"unknown mcp op: {op}")
+
+    def stop_laya_server(self) -> dict[str, Any]:
+        with self.lock:
+            proc = self._laya_proc
+            self._laya_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return self.laya_status()
+
+    def stop_task(self) -> None:
+        with self.lock:
+            if self.current is None:
+                return
+            # This also covers the window before the real KillSwitch exists.
+            self._cancel.set()
+            self._confirm_allow = False
+            if self._confirm_event is not None:
+                self._confirm_event.set()
+            self.pending_confirm = None
+            if self._killswitch is not None:
+                self._killswitch.trigger("Stopped by user")
+            # The kill switch stops inputs; cancellation also wakes a stalled
+            # provider stream so the capture loop can be shut down promptly.
+            if self._brain_task is not None:
+                self._brain_task.get_loop().call_soon_threadsafe(self._brain_task.cancel)
+            self._finish(self.current, "", failed=False)
+
+    def start_task(self, text: str, mode: str | None = None, display: int | None = None,
+                   *, delegated: bool = False, reply: queue.Queue | None = None) -> dict[str, Any]:
+        prompt = text.strip()
+        if not prompt:
+            raise ValueError("请输入任务内容。")
+        with self.lock:
+            # A stopped real worker can still be releasing held keys or closing capture.
+            if self._worker and self._worker is not self._draining and self._worker.is_alive():
+                raise ValueError("已有任务正在运行或停止中，请稍后重试。")
+            settings = load_settings()
+            run_mode = mode or settings.get("mode") or "guide"
+            if run_mode == "dry-run":
+                run_mode = "guide"
+            if run_mode not in ("guide", *LIVE_MODES):
+                raise ValueError("未知的任务模式。")
+            live = run_mode in LIVE_MODES
+            if live and settings.get("drive_consent") is not True:
+                raise ValueError("Drive 和 Background 都会操作真实键鼠，请先在设置中授权。")
+            spec = resolve_spec(settings["provider"], settings["model"])
+            rt.validate(settings)
+            _preflight(live)
+            from .desktop_engine import select_route
+
+            base = select_route(prompt, spec, run_mode)
+            engine = settings["realtime_engine"] if settings["realtime_enabled"] else ""
+            route = "realtime" if engine else base.kind
+            task = {
+                "context_engine": f"live:{engine}" if engine else settings["provider"],
+                "route": route,
+                "source": "mcp" if delegated else "desktop",
+                "realtime_engine": engine,
+                "planner_model": settings["model"],
+                "id": uuid.uuid4().hex[:8],
+                "title": prompt,
+                "mode": run_mode,
+                "display": int(display or settings.get("display") or 1),
+                "state": "active",
+                "started": time.time(),
+                "steps": [],
+            }
+            self._cancel.clear()
+            self._skip_confirm_for_task = False
+            self.current = task
+            self.answer = ""
+            self.answer_is_error = False
+            self.status = "thinking"
+            self.status_note = prompt
+            self._worker = threading.Thread(
+                target=self._run_worker, args=(task, spec, settings, reply), daemon=True
+            )
+            try:
+                self._worker.start()
+            except RuntimeError as exc:
+                self._finish(task, str(exc), failed=True)
+                raise
+            self.broadcast()
+            return deepcopy(task)
+
+    def _append_step(self, task: dict[str, Any], text: str) -> None:
+        line = text.strip()
+        if not line:
+            return
+        with self.lock:
+            if self.current is not task:
+                return
+            if task["steps"]:
+                task["steps"][-1]["status"] = "done"
+            task["steps"].append({"id": uuid.uuid4().hex[:6], "text": line, "status": "active"})
+            task["steps"] = task["steps"][-40:]
+            self.status = "working"
+            self.status_note = line
+            self.broadcast()
+
+    def resume_task(self, mode: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            info = deepcopy(self.last_interrupted)
+        if not info or not info.get("task"):
+            raise ValueError("当前没有可继续的中断任务。")
+        orig = str(info["task"]).strip()
+        steps = [s for s in (info.get("steps") or []) if s][-6:]
+        steps_line = f"\n上次中断前已执行：{'; '.join(steps)}" if steps else ""
+        prompt = (
+            f"继续上次中断未完成的任务：{orig}{steps_line}\n"
+            "请直接观察当前屏幕并从当前状态继续完成剩余步骤，不要重复已经生效的动作。"
+        )
+        return self.start_task(prompt, mode=mode)
+
+    def _finish(self, task: dict[str, Any], summary: str, failed: bool) -> None:
+        with self.lock:
+            if self.current is not task:
+                return
+            stopped = self._cancel.is_set()
+            if task["steps"]:
+                task["steps"][-1]["status"] = "stopped" if stopped else "failed" if failed else "done"
+            task["state"] = "stopped" if stopped or failed else task.get("outcome", "done")
+            task["ended"] = time.time()
+            self.recent.insert(0, task)
+            del self.recent[20:]
+            clean_steps = [
+                s["text"]
+                for s in task.get("steps", [])
+                if s.get("text") and not s["text"].startswith(("turn ", "gate:", "interrupted:", "posted:"))
+            ][-6:]
+            interrupted = stopped or failed or task["state"] in ("stopped", "max_turns", "timeout")
+            if load_settings().get("memory_enabled", True):
+                self.session_context.append(
+                    {
+                        "context_engine": task.get("context_engine"),
+                        "source": task.get("source"),
+                        "search": task.get("search") if not failed else None,
+                        "task": task["title"],
+                        "mode": task["mode"],
+                        "interrupted": interrupted,
+                        "summary": (summary or ("已中断" if stopped else "失败" if failed else "已执行"))[:180],
+                        "steps": clean_steps[-4:],
+                        "ended": task["ended"],
+                    }
+                )
+                del self.session_context[:-8]
+            if interrupted:
+                self.last_interrupted = {
+                    "id": task["id"],
+                    "task": task["title"],
+                    "steps": clean_steps,
+                    "reason": "已停止" if stopped else (summary or "任务未完成")[:100],
+                }
+            else:
+                self.last_interrupted = None
+            self.current = None
+            self._killswitch = None
+            self.answer = summary
+            self.answer_is_error = failed
+            self.status = "idle" if stopped else "error" if failed else task["state"]
+            self.status_note = "已停止（可点击继续执行）" if stopped else summary[:120]
+            self.broadcast()
+
+    def _run_worker(self, task, spec, settings, reply=None):
+        asyncio.run(self._run_session(task, spec, settings, reply))
+
+    async def _run_session(self, task, spec, settings, reply):
+        # The task loop must survive until its own WebSocket has shut down.
+        # Only the socket may outlive _finish, never capture, input or the planner.
+        closing = []
+        try:
+            if self._cancel.is_set():
+                if reply is not None:
+                    reply.put_nowait(("", True, len(self.session_context)))
+                return
+            try:
+                options = {"closing": closing} if task.get("route") in ("joint", "realtime") else {}
+                summary, failed = await self._execute_brain(
+                    task, spec, task["mode"] in LIVE_MODES, settings, **options
+                )
+            except asyncio.CancelledError:
+                summary, failed = "任务已取消", True
+            except Exception as exc:
+                summary, failed = str(exc), True
+            with self.lock:
+                if self._worker is threading.current_thread():
+                    self._draining = self._worker
+                self._finish(task, summary, failed)
+                if reply is not None:
+                    reply.put_nowait((self.answer, self.answer_is_error, len(self.session_context)))
+        finally:
+            if closing:
+                await asyncio.gather(*closing, return_exceptions=True)
+
+    def _build_decider(self, settings: dict[str, Any], planner_provider: Any, cfg: Any) -> Any:
+        from .channels import build_provider_for_protocol
+        from .decide import get_decider
+        from .decide.structured import StructuredDecider
+        from .providers import get_provider
+
+        mode = str(settings.get("decider_mode") or "local").strip().lower()
+        if mode == "laya":
+            from .decide.laya import LayaDecider
+
+            return LayaDecider(
+                model=str(settings.get("laya_model") or "multilingual").strip(),
+                base_url=str(settings.get("laya_url") or "http://127.0.0.1:8000/v1").strip(),
+            )
+        if mode == "same":
+            return StructuredDecider(planner_provider)
+        if mode == "provider":
+            dp = str(settings.get("decider_provider") or "").strip()
+            dm = str(settings.get("decider_model") or "").strip()
+            if dp:
+                return StructuredDecider(get_provider(resolve_spec(dp, dm), cfg))
+        if mode == "custom":
+            url = str(settings.get("decider_url") or "").strip()
+            model = str(settings.get("decider_model") or "").strip()
+            proto = str(settings.get("decider_protocol") or "openai-chat").strip()
+            key = str(settings.get("decider_api_key") or "").strip() or None
+            if url and model:
+                return StructuredDecider(
+                    build_provider_for_protocol(proto, model, url, key, vendor="decider-custom")
+                )
+        return get_decider("local", cfg)
+
+    async def _execute_brain(
+        self, task: dict[str, Any], spec: str, live: bool, settings: dict[str, Any], *, closing=None
+    ) -> tuple[str, bool]:
+        for k, v in (settings.get("api_keys") or {}).items():
+            if v:
+                os.environ[str(k)] = str(v)
+        if settings.get("hf_endpoint"):
+            os.environ["HF_ENDPOINT"] = str(settings["hf_endpoint"])
+
+        from .act.backend import make_input_backend
+        from .act.executor import Executor
+        from .brain import Brain, BrainConfig
+        from .capture.backends import make_backend
+        from .capture.capturer import Capturer
+        from .capture.displays import cursor_position, pick_display
+        from .capture.gate import ChangeGate
+        from .capture.ring import FrameRing
+        from .clock import SessionClock
+        from .desktop_engine import run_desktop, select_route
+        from .providers import get_provider
+        from .providers._http import aclose_all
+        from .safety import KillSwitch, SafetyGate
+        from .tasks import TaskStore
+        from .telemetry import Telemetry
+
+        killswitch = KillSwitch()
+        with self.lock:
+            if self.current is not task:
+                return "", False
+            self._killswitch = killswitch
+
+        stt_spec = str(settings.get("stt") or "whisper-local")
+        if stt_spec == "custom":
+            stt_model = str(settings.get("stt_model") or "whisper-1").strip()
+            stt_spec = f"openai-compatible:{stt_model}"
+            if settings.get("stt_url"):
+                os.environ["MYDIVE_OPENAI_COMPATIBLE_BASE_URL"] = str(settings["stt_url"]).strip()
+            if settings.get("stt_api_key"):
+                os.environ["OPENAI_COMPATIBLE_API_KEY"] = str(settings["stt_api_key"]).strip()
+
+        spd = float(settings.get("speed") if settings.get("speed") is not None else 0.5)
+        if spd >= 0.8:
+            resp_timeout, max_edge, jpeg_q = 0.4, 1024, 65
+        elif spd <= 0.2:
+            resp_timeout, max_edge, jpeg_q = 1.0, 1280, 75
+        else:
+            resp_timeout, max_edge, jpeg_q = 0.6, 1280, 70
+
+        cfg = load_config(
+            overrides={
+                "provider": spec,
+                "decider": "local",
+                "stt": stt_spec,
+                "stt_language": settings.get("voice_language", "zh"),
+                "dry_run": not live,
+                "runs_dir": str(Path.home() / ".mydive" / "runs"),
+                "reasoning_effort": str(settings.get("reasoning_effort", "none")),
+                "app_response_timeout_s": resp_timeout,
+                "max_edge": max_edge,
+                "jpeg_quality": jpeg_q,
+                "exclude_bundle_ids": [] if settings.get("let_model_see") else [
+                    "ai.mydive.app", "com.mydive.desktop", "com.github.Electron",
+                ],
+            }
+        )
+        route = select_route(task["title"], spec, task["mode"])
+        realtime = None
+        if settings.get("realtime_enabled") and route.kind in ("planner", "realtime"):
+            from .desktop_engine import Route
+
+            route = Route("realtime", plan_first=False)
+            realtime = rt.DesktopRealtime(settings)
+            realtime.closing = closing
+        elif route.kind == "realtime":
+            from .live import make_backend as make_live_backend
+
+            realtime = make_live_backend(spec, cfg)
+        # The safety decider may explicitly share the planner; never replace it
+        # with a weaker one merely because a command matched locally.
+        shared = str(settings.get("decider_mode", "local")).strip().lower() == "same"
+        need_provider = route.kind == "planner" or route.plan_first or shared
+        provider = get_provider(spec, cfg) if need_provider else None
+        decider = self._build_decider(settings, provider, cfg)
+        clock = SessionClock()
+        if killswitch.stopped:
+            return "", False
+
+        disp_idx = int(task.get("display") or settings.get("display") or 1)
+        display = pick_display(disp_idx)
+        ring = FrameRing(cfg.ring_size)
+        backend = make_backend("auto", cfg.exclude_bundle_ids)
+        exec_backend = make_input_backend(live)
+        executor = Executor(exec_backend, clock, killswitch, live=live)
+        tele = Telemetry(cfg.runs_dir, clock)
+        tele.event("desktop_route", route=route.kind, mode=task["mode"],
+                   source=task["source"], plan_first=route.plan_first)
+        capturer = Capturer(
+            backend,
+            display,
+            clock,
+            ring,
+            fps=cfg.fps,
+            max_edge=cfg.max_edge,
+            jpeg_quality=cfg.jpeg_quality,
+            # A single typed character is much smaller than the whole-screen threshold.
+            gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s, local_changes=live or realtime is not None),
+            on_capture_lost=lambda: killswitch.trigger("屏幕采集中断"),
+        )
+
+        def on_line(msg: str) -> None:
+            self._append_step(task, msg)
+
+        async def on_confirm(cmd: Any, verdict: Any) -> bool:
+            from .commands import describe_command
+
+            with self.lock:
+                if self._skip_confirm_for_task:
+                    return True
+            timeout_s = max(5, min(30, int(settings.get("countdown") or 8)))
+            cid = uuid.uuid4().hex[:8]
+            ev = threading.Event()
+            with self.lock:
+                if self._cancel.is_set() or self.current is not task:
+                    return False
+                self._confirm_event = ev
+                self._confirm_allow = False
+                self.pending_confirm = {
+                    "id": cid,
+                    "command": describe_command(cmd),
+                    "reason": str(getattr(verdict, "reason", "") or "高风险操作"),
+                    "expires_at": time.time() + timeout_s,
+                    "timeout_s": timeout_s,
+                }
+                self.status = "confirm"
+                self.status_note = f"等待确认：{describe_command(cmd)}"
+            self.broadcast()
+            try:
+                await asyncio.to_thread(ev.wait, timeout_s)
+                with self.lock:
+                    return bool(self._confirm_allow) and not self._cancel.is_set()
+            finally:
+                with self.lock:
+                    if self.pending_confirm and self.pending_confirm.get("id") == cid:
+                        self.pending_confirm = None
+                    self._confirm_event = None
+                    if self.current is task and not self._cancel.is_set():
+                        self.status = "working"
+                self.broadcast()
+
+        gate = SafetyGate(
+            decider,
+            threshold=cfg.risk_threshold,
+            timeout_s=cfg.risk_timeout_s,
+            mode="off" if not live else cfg.risk_check,
+            confirm=on_confirm,
+            live=live,
+            confirmations=bool(settings.get("confirm_risky", True)),
+            fast_path=True,
+        )
+        tasks = TaskStore(":memory:", session=tele.session_id)
+        ax_chain = None
+        ax_elements = None
+        if live and sys.platform in ("darwin", "win32"):
+            from .act.ax import LiveAXElementStore, element_chain
+
+            if sys.platform == "darwin":
+                ax_chain = element_chain
+            ax_elements = LiveAXElementStore(display)
+
+        raw_limit = settings.get("max_batches", 50)
+        try:
+            batch_limit = int(raw_limit)
+        except (TypeError, ValueError):
+            batch_limit = 50
+        effective_turns = 999 if batch_limit <= 0 else max(5, batch_limit)
+        effective_seconds = 600.0 if batch_limit <= 0 else max(180.0, float(effective_turns) * 12.0)
+
+        brain = Brain(
+            provider=provider,
+            decider=decider,
+            ring=ring,
+            executor=executor,
+            gate=gate,
+            clock=clock,
+            telemetry=tele,
+            tasks=tasks,
+            killswitch=killswitch,
+            printer=on_line,
+            cursor=cursor_position,
+            ax_chain=ax_chain,
+            elements=ax_elements,
+            config=BrainConfig(
+                max_turns=effective_turns,
+                guide=task["mode"] == "guide",
+                background=task["mode"] == "background",
+                local_plans=False,
+                max_seconds=effective_seconds,
+                max_tokens=cfg.max_tokens,
+                frames_per_turn=cfg.frames_per_turn,
+                app_response_timeout_s=cfg.app_response_timeout_s,
+                coordinate_space=cfg.coordinate_space,
+                language=cfg.stt_language,
+                dry_run=not live,
+                app_client=True,
+                draw=task["mode"] == "guide",
+                show_events=False,
+            ),
+        )
+        try:
+            with self.lock:
+                if killswitch.stopped:
+                    return "", False
+                capturer.start()
+                task_text = task["title"]
+                req = tasks.add(task_text, activate=True)
+                brain.note_task_id = req.id
+                from .act.executor import match_installed_apps_for_text
+
+                matched_apps = match_installed_apps_for_text(task_text)
+                if matched_apps:
+                    tasks.note_for(req.id, f"Matching installed apps on this computer: {', '.join(matched_apps)}")
+                history = []
+                if settings.get("memory_enabled", True) and self.session_context:
+                    for prev in self.session_context[-5:]:
+                        steps_brief = "; ".join(prev.get("steps") or [])
+                        note_line = f"Previous turn: {prev['task']} -> {prev['summary']}"
+                        if steps_brief:
+                            note_line += f" (actions: {steps_brief[:160]})"
+                        tasks.note_for(req.id, note_line)
+                        history.append(note_line)
+                self._brain_task = asyncio.create_task(
+                    run_desktop(brain, task_text, route, realtime, "\n".join(history))
+                )
+            result = await self._brain_task
+            raw_sum = (result.summary or "").strip()
+            said_last = (brain.said[-1] if getattr(brain, "said", None) else "").strip()
+            if said_last and (not raw_sum or len(said_last) > len(raw_sum) + 20):
+                raw_sum = said_last
+            steps_done = [s["text"] for s in task.get("steps", []) if s.get("text")]
+            n_steps = len(steps_done)
+            last_step = steps_done[-1] if steps_done else ""
+            if result.error:
+                summary = f"执行出错：{result.error}"
+            elif raw_sum and not raw_sum.startswith("verified complete by step_done"):
+                summary = raw_sum
+            elif result.status == "done":
+                summary = f"已完成（共执行 {n_steps} 步）" + (f"，最后一步：{last_step}" if last_step else "。")
+            elif result.status == "max_turns":
+                summary = f"已执行 {n_steps} 步（达到单轮上限），可继续补充指令接着做。" + (f"\n最后一步：{last_step}" if last_step else "")
+            elif result.status == "asked":
+                summary = raw_sum or "需要你进一步指示后继续。"
+            else:
+                summary = raw_sum or f"任务结束（{result.status}）"
+            failed = result.status not in ("done", "asked", "max_turns", "unverified")
+            if not failed:
+                with self.lock:
+                    if self.current is task:
+                        task["outcome"] = result.status
+            return summary, failed
+        finally:
+            with self.lock:
+                self._brain_task = None
+            executor.release_all()
+            capturer.stop()
+            await aclose_all()
+            tele.close()
+            tasks.close()
+
+
+def make_handler(runtime: DesktopRuntime):
+    class Handler(BaseHTTPRequestHandler):
+        _cors_origin: str | None = None
+
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            # Check before dispatch, including simple POSTs, OPTIONS and SSE.
+            host = self.headers.get("Host", "").lower()
+            port = self.server.server_port
+            hosts = {f"{name}:{port}" for name in ("127.0.0.1", "localhost", "[::1]")}
+            if port == 80:
+                hosts.update(("127.0.0.1", "localhost", "[::1]"))
+            origin = self.headers.get("Origin")
+            allowed = origin == f"http://{host}" or (
+                origin is None and self.headers.get("Sec-Fetch-Site") != "cross-site"
+            )
+            # Electron 35 omits Origin entirely on file: GETs (including SSE).
+            if origin in (None, "null", "file://") and not allowed:
+                # Electron loads file: pages. Sandboxed web frames can also send
+                # null, so do not allow ordinary browsers through that exception.
+                ua = self.headers.get("User-Agent", "")
+                allowed = "Electron/" in ua or (
+                    "Sec-Fetch-Site" not in self.headers and "Mozilla/" not in ua
+                )
+            if (
+                not allowed or host not in hosts
+                or len(self.headers.get_all("Host", [])) != 1
+                or len(self.headers.get_all("Origin", [])) > 1
+            ):
+                self._send_json(403, {"error": "来源不受信任。"})
+                return False
+            self._cors_origin = origin
+            return True
+
+        def end_headers(self) -> None:
+            if self._cors_origin is not None:
+                self.send_header("Access-Control-Allow-Origin", self._cors_origin)
+            self.send_header("Vary", "Origin")
+            super().end_headers()
+
+        def _send_json(self, code: int, data: Any) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0:
+                return {}
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/api/health":
+                self._send_json(200, {"ok": True, "platform": sys.platform})
+                return
+            if path == "/api/state":
+                self._send_json(200, runtime.snapshot())
+                return
+            if path == "/api/permissions":
+                self._send_json(200, desktop_permissions())
+                return
+            if path == "/api/accounts/cli-status":
+                from .accounts import detect
+
+                self._send_json(200, detect())
+                return
+            if path == "/api/voice/status":
+                from .audio import local_speech, local_tts
+
+                with runtime.lock:
+                    dl = dict(runtime.voice_download)
+                    tts_dl = dict(runtime.tts_download)
+                stt_cat = local_speech.catalog()
+                tts_cat = local_tts.catalog()
+                self._send_json(
+                    200,
+                    {
+                        "runtime": local_speech.runtime_available(),
+                        "sherpa_runtime": local_speech.sherpa_available(),
+                        "python_supported": local_speech.python_supported(),
+                        "models": {m["id"]: m["installed"] for m in stt_cat},
+                        "stt_catalog": stt_cat,
+                        "tts_models": {m["id"]: m["installed"] for m in tts_cat},
+                        "tts_catalog": tts_cat,
+                        "download": dl,
+                        "tts_download": tts_dl,
+                    },
+                )
+                return
+            if path == "/api/voice/tts-voices":
+                self._send_json(200, {"voices": runtime.list_tts_voices()})
+                return
+            if path == "/api/decider/laya/status":
+                self._send_json(200, runtime.laya_status())
+                return
+            if path == "/api/mcp/status":
+                self._send_json(200, runtime.mcp_status())
+                return
+            if path == "/api/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                with runtime.lock:
+                    initial = json.dumps(runtime.snapshot(), ensure_ascii=False)
+                    q = runtime.subscribe()
+                try:
+                    self.wfile.write(f"data: {initial}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            msg = q.get(timeout=15)
+                            self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    runtime.unsubscribe(q)
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            path = urlsplit(self.path).path
+            try:
+                body = self._read_json()
+                if path == "/api/settings":
+                    self._send_json(200, runtime.update_settings(body))
+                    return
+                if path == "/api/realtime/test":
+                    self._send_json(200, asyncio.run(rt.probe(load_settings(), body.get("engine"))))
+                    return
+                if path == "/api/task/run":
+                    task = runtime.start_task(str(body.get("text") or ""), body.get("mode"))
+                    self._send_json(200, {"task": task})
+                    return
+                if path == "/api/task/resume":
+                    task = runtime.resume_task(body.get("mode"))
+                    self._send_json(200, {"task": task})
+                    return
+                if path == "/api/task/stop":
+                    runtime.stop_task()
+                    self._send_json(200, {"ok": True})
+                    return
+                if path == "/api/task/confirm":
+                    ok = runtime.resolve_confirm(
+                        str(body.get("id") or ""),
+                        bool(body.get("allow", False)),
+                        bool(body.get("skip_rest", False)),
+                    )
+                    self._send_json(200, {"ok": ok})
+                    return
+                if path == "/api/decider/laya/install":
+                    self._send_json(200, {"ok": True, "install": runtime.start_laya_install()})
+                    return
+                if path == "/api/decider/laya/start":
+                    self._send_json(200, runtime.start_laya_server())
+                    return
+                if path == "/api/decider/laya/stop":
+                    self._send_json(200, runtime.stop_laya_server())
+                    return
+                if path == "/api/history/clear":
+                    with runtime.lock:
+                        runtime.recent.clear()
+                        runtime.session_context.clear()
+                        runtime.answer = ""
+                        runtime.answer_is_error = False
+                    runtime.broadcast()
+                    self._send_json(200, {"ok": True, "state": runtime.snapshot()})
+                    return
+                if path == "/api/session/reset":
+                    self._send_json(200, {"ok": True, "state": runtime.reset_session()})
+                    return
+                if path == "/api/mcp/start":
+                    self._send_json(200, runtime.start_mcp_http())
+                    return
+                if path == "/api/mcp/stop":
+                    self._send_json(200, runtime.stop_mcp_http())
+                    return
+                if path == "/api/mcp/regen-token":
+                    self._send_json(200, runtime.regen_mcp_token())
+                    return
+                if path == "/api/mcp/rpc":
+                    val = runtime.mcp_rpc(str(body.get("op") or ""), dict(body.get("args") or {}))
+                    self._send_json(200, {"value": val})
+                    return
+                if path == "/api/voice/install":
+                    model_id = str(body.get("model") or "sensevoice:small")
+                    dl = runtime.start_voice_install(model_id)
+                    self._send_json(200, {"ok": True, "download": dl})
+                    return
+                if path == "/api/voice/remove":
+                    model_id = str(body.get("model") or "").strip()
+                    st = runtime.remove_voice_model(model_id)
+                    self._send_json(200, {"ok": True, "state": st})
+                    return
+                if path == "/api/voice/tts/install":
+                    model_id = str(body.get("model") or "tts:melo-zh-en")
+                    dl = runtime.start_tts_install(model_id)
+                    self._send_json(200, {"ok": True, "download": dl})
+                    return
+                if path == "/api/voice/tts/remove":
+                    model_id = str(body.get("model") or "").strip()
+                    st = runtime.remove_tts_model(model_id)
+                    self._send_json(200, {"ok": True, "state": st})
+                    return
+                if path == "/api/voice/speak":
+                    settings = load_settings()
+                    runtime.speak(
+                        str(body.get("text") or ""),
+                        voice=str(body.get("voice") if "voice" in body else settings.get("tts_voice", "")),
+                        rate=float(body.get("rate") if "rate" in body else settings.get("tts_rate", 1.0)),
+                        engine=body.get("engine"),
+                        model=body.get("model"),
+                        speaker=body.get("speaker"),
+                    )
+                    self._send_json(200, {"ok": True})
+                    return
+                if path == "/api/voice/stop-speak":
+                    runtime.stop_speak()
+                    self._send_json(200, {"ok": True})
+                    return
+                if path == "/api/voice/transcribe":
+                    import base64
+                    from .audio import local_speech
+                    from .audio.stt import make_stt
+
+                    pcm_b64 = str(body.get("pcm_b64") or "")
+                    rate = int(body.get("rate") or 16000)
+                    if not pcm_b64:
+                        raise ValueError("未收到音频数据。")
+                    pcm = base64.b64decode(pcm_b64)
+                    if len(pcm) < 640:
+                        raise ValueError("录音时间过短，请重试。")
+                    settings = load_settings()
+                    for k, v in (settings.get("api_keys") or {}).items():
+                        if v:
+                            os.environ[str(k)] = str(v)
+                    if settings.get("hf_endpoint"):
+                        os.environ["HF_ENDPOINT"] = str(settings["hf_endpoint"])
+                    stt_spec = str(settings.get("stt") or "whisper:small")
+                    if stt_spec == "custom":
+                        stt_model = str(settings.get("stt_model") or "whisper-1").strip()
+                        stt_spec = f"openai-compatible:{stt_model}"
+                        if settings.get("stt_url"):
+                            os.environ["MYDIVE_OPENAI_COMPATIBLE_BASE_URL"] = str(settings["stt_url"]).strip()
+                        if settings.get("stt_api_key"):
+                            os.environ["OPENAI_COMPATIBLE_API_KEY"] = str(settings["stt_api_key"]).strip()
+                    elif stt_spec == "whisper-local" and settings.get("stt_url"):
+                        os.environ["MYDIVE_WHISPER_LOCAL_BASE_URL"] = str(settings["stt_url"]).strip()
+                    elif local_speech.is_local(stt_spec) and not local_speech.installed(stt_spec):
+                        local_speech.install(stt_spec)
+                    cfg = load_config(
+                        overrides={
+                            "stt": stt_spec,
+                            "stt_language": settings.get("voice_language", "zh"),
+                        }
+                    )
+                    stt = make_stt(stt_spec, cfg)
+                    text = asyncio.run(stt.transcribe(pcm, rate))
+                    self._send_json(200, {"text": (text or "").strip(), "stt": stt_spec})
+                    return
+                if path == "/api/channels":
+                    ch = CustomChannel(
+                        id=str(body.get("id") or ""),
+                        name=str(body.get("name") or ""),
+                        protocol=str(body.get("protocol") or "openai-chat"),
+                        base_url=str(body.get("base_url") or ""),
+                        api_key=str(body.get("api_key") or ""),
+                        fetched_models=[str(m) for m in (body.get("fetched_models") or []) if m],
+                        selected_models=[str(m) for m in (body.get("selected_models") or []) if m],
+                        enabled=bool(body.get("enabled", True)),
+                    )
+                    saved = upsert_channel(ch)
+                    runtime.broadcast()
+                    self._send_json(200, {"channel": asdict(saved), "state": runtime.snapshot()})
+                    return
+                if path == "/api/channels/fetch":
+                    models = fetch_upstream_models(
+                        str(body.get("protocol") or "openai-chat"),
+                        str(body.get("base_url") or ""),
+                        str(body.get("api_key") or ""),
+                        use_bearer=bool(body.get("use_bearer", False)),
+                    )
+                    self._send_json(200, {"models": models})
+                    return
+                if path == "/api/accounts":
+                    kind = str(body.get("kind") or "codex")
+                    preset = SUBSCRIPTION_PRESETS.get(kind, SUBSCRIPTION_PRESETS["codex"])
+                    acc = SubscriptionAccount(
+                        id=str(body.get("id") or f"{kind}-{uuid.uuid4().hex[:4]}"),
+                        kind=kind,
+                        name=str(body.get("name") or preset["name"]),
+                        auth_mode=str(body.get("auth_mode") or preset["auth_mode"]),
+                        protocol=str(body.get("protocol") or preset["protocol"]),
+                        base_url=str(body.get("base_url") or preset["base_url"]),
+                        access_token=str(body.get("access_token") or ""),
+                        refresh_token=str(body.get("refresh_token") or ""),
+                        expires_at=float(body.get("expires_at") or 0.0),
+                        client_id=str(body.get("client_id") or ""),
+                        client_secret=str(body.get("client_secret") or ""),
+                        authorize_url=str(body.get("authorize_url") or preset["authorize_url"]),
+                        token_url=str(body.get("token_url") or preset["token_url"]),
+                        scope=str(body.get("scope") or preset["scope"]),
+                        fetched_models=[str(m) for m in (body.get("fetched_models") or []) if m and str(m).lower() != "default"],
+                        selected_models=[str(m) for m in (body.get("selected_models") or []) if m and str(m).lower() != "default"],
+                        enabled=bool(body.get("enabled", True)),
+                    )
+                    saved = upsert_account(acc)
+                    runtime.broadcast()
+                    self._send_json(200, {"account": asdict(saved), "state": runtime.snapshot()})
+                    return
+                if path == "/api/accounts/fetch":
+                    models = fetch_upstream_models(
+                        str(body.get("protocol") or "openai-chat"),
+                        str(body.get("base_url") or ""),
+                        str(body.get("access_token") or ""),
+                        use_bearer=bool(body.get("auth_mode", "oauth") != "cli"),
+                    )
+                    self._send_json(200, {"models": models})
+                    return
+                if path.startswith("/api/accounts/") and path.endswith("/login"):
+                    aid = unquote(path[len("/api/accounts/") : -len("/login")])
+                    acc = oauth_login(aid)
+                    runtime.broadcast()
+                    self._send_json(200, {"account": asdict(acc), "state": runtime.snapshot()})
+                    return
+                self._send_json(404, {"error": "not found"})
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+
+        def do_DELETE(self):
+            path = urlsplit(self.path).path
+            if path.startswith("/api/channels/"):
+                cid = unquote(path[len("/api/channels/") :])
+                ok = remove_channel(cid)
+                runtime.broadcast()
+                self._send_json(200, {"removed": ok, "state": runtime.snapshot()})
+                return
+            if path.startswith("/api/accounts/"):
+                aid = unquote(path[len("/api/accounts/") :])
+                ok = remove_account(aid)
+                runtime.broadcast()
+                self._send_json(200, {"removed": ok, "state": runtime.snapshot()})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def log_message(self, format, *args):
+            return
+
+    return Handler
+
+
+def serve_desktop(host: str = "127.0.0.1", port: int = 8766) -> int:
+    runtime = DesktopRuntime()
+    server = ThreadingHTTPServer((host, port), make_handler(runtime))
+    print(f"mydive desktop bridge listening on http://{host}:{port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
