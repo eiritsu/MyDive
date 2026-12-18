@@ -1428,8 +1428,9 @@ class DesktopRuntime:
         display = pick_display(disp_idx)
         ring = FrameRing(cfg.ring_size)
         backend = make_backend("auto", cfg.exclude_bundle_ids)
-        exec_backend = make_input_backend(live)
-        executor = Executor(exec_backend, clock, killswitch, live=live)
+        is_bg = task["mode"] == "background"
+        exec_backend = make_input_backend(live, background=is_bg)
+        executor = Executor(exec_backend, clock, killswitch, live=live, background=is_bg)
         tele = Telemetry(cfg.runs_dir, clock)
         tele.event("desktop_route", route=route.kind, mode=task["mode"],
                    source=task["source"], plan_first=route.plan_first)

@@ -16,11 +16,15 @@ OUR_TAG = 0x05C7D1FE  # "mydive" marker in kCGEventSourceUserData
 class QuartzBackend:
     name = "quartz"
 
-    def __init__(self) -> None:
+    def __init__(self, *, background: bool = False) -> None:
         import Quartz as Q
 
         self.Q = Q
-        self.source = Q.CGEventSourceCreate(Q.kCGEventSourceStateHIDSystemState)
+        self.background = background
+        self.target_pid: int | None = None
+        self.last_bg_point: tuple[float, float] | None = None
+        state = Q.kCGEventSourceStatePrivate if background else Q.kCGEventSourceStateHIDSystemState
+        self.source = Q.CGEventSourceCreate(state)
         # Let our events through even right after real user input.
         Q.CGEventSourceSetLocalEventsSuppressionInterval(self.source, 0.0)
         self.buttons_down: set[str] = set()
@@ -32,13 +36,77 @@ class QuartzBackend:
     def _tag(self, ev) -> None:
         self.Q.CGEventSetIntegerValueField(ev, self.Q.kCGEventSourceUserData, OUR_TAG)
 
-    def _post(self, ev, flags: int) -> None:
+    def _window_at(self, x: float, y: float, pid: int | None = None) -> tuple[int | None, int | None]:
+        """Find (owner_pid, window_number) of the topmost normal window under (x, y)."""
+        Q = self.Q
+        my_pid = None
+        try:
+            import os
+            my_pid = os.getpid()
+        except Exception:
+            pass
+        info = Q.CGWindowListCopyWindowInfo(
+            Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements,
+            Q.kCGNullWindowID,
+        ) or []
+        fallback_wid: int | None = None
+        for w in info:
+            if int(w.get("kCGWindowLayer", 0) or 0) != 0:
+                continue
+            owner_pid = int(w.get("kCGWindowOwnerPID", 0) or 0)
+            if not owner_pid or owner_pid == my_pid:
+                continue
+            owner_name = str(w.get("kCGWindowOwnerName", "") or "")
+            if owner_name in ("MyDive", "Electron") and pid is None:
+                continue
+            wid = int(w.get("kCGWindowNumber", 0) or 0)
+            b = w.get("kCGWindowBounds") or {}
+            bx, by, bw, bh = float(b.get("X", 0)), float(b.get("Y", 0)), float(b.get("Width", 0)), float(b.get("Height", 0))
+            if pid is not None and owner_pid != pid:
+                continue
+            if bx <= x <= bx + bw and by <= y <= by + bh:
+                return owner_pid, wid
+            if pid is not None and fallback_wid is None and bw > 50 and bh > 50:
+                fallback_wid = wid
+        return pid, fallback_wid
+
+    def _fallback_target_pid(self) -> int | None:
+        """Topmost normal on-screen window PID excluding MyDive/Electron."""
+        Q = self.Q
+        import os
+
+        my_pid = os.getpid()
+        info = Q.CGWindowListCopyWindowInfo(
+            Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements,
+            Q.kCGNullWindowID,
+        ) or []
+        for w in info:
+            if int(w.get("kCGWindowLayer", 0) or 0) != 0:
+                continue
+            owner_pid = int(w.get("kCGWindowOwnerPID", 0) or 0)
+            owner_name = str(w.get("kCGWindowOwnerName", "") or "")
+            if not owner_pid or owner_pid == my_pid or owner_name in ("MyDive", "Electron"):
+                continue
+            b = w.get("kCGWindowBounds") or {}
+            if float(b.get("Width", 0)) > 80 and float(b.get("Height", 0)) > 80:
+                return owner_pid
+        return None
+
+    def _post(self, ev, flags: int, *, pid: int | None = None) -> None:
         Q = self.Q
         Q.CGEventSetFlags(ev, flags)
         self._tag(ev)
+        if self.background:
+            dst = pid or self.target_pid or self._fallback_target_pid()
+            if dst:
+                self.target_pid = int(dst)
+                Q.CGEventPostToPid(int(dst), ev)
+                return
         Q.CGEventPost(Q.kCGHIDEventTap, ev)
 
     def _cursor(self) -> tuple[float, float]:
+        if self.background and self.last_bg_point is not None:
+            return self.last_bg_point
         p = self.Q.CGEventGetLocation(self.Q.CGEventCreate(None))
         return p.x, p.y
 
@@ -128,7 +196,18 @@ class QuartzBackend:
             ev = Q.CGEventCreateMouseEvent(self.source, etype, (x, y), btn)
             if e.kind in {"mouse_down", "mouse_up"}:
                 Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventClickState, e.click_state)
-            self._post(ev, e.flags)
+            dst_pid = self.target_pid
+            if self.background:
+                hit_pid, wid = self._window_at(x, y, pid=None if e.kind == "mouse_down" else self.target_pid)
+                if hit_pid:
+                    dst_pid = hit_pid
+                    self.target_pid = hit_pid
+                if wid:
+                    # kCGMouseEventWindowUnderMousePointer(ThatCanHandleThisEvent) = 91, 92
+                    Q.CGEventSetIntegerValueField(ev, 91, int(wid))
+                    Q.CGEventSetIntegerValueField(ev, 92, int(wid))
+                self.last_bg_point = (x, y)
+            self._post(ev, e.flags, pid=dst_pid)
             return
         if e.kind in {"key_down", "key_up"}:
             down = e.kind == "key_down"
@@ -156,7 +235,17 @@ class QuartzBackend:
             return
         if e.kind == "scroll":
             ev = Q.CGEventCreateScrollWheelEvent(self.source, Q.kCGScrollEventUnitLine, 2, e.dy, e.dx)
-            self._post(ev, e.flags)
+            dst_pid = self.target_pid
+            if self.background and e.x is not None and e.y is not None:
+                Q.CGEventSetLocation(ev, (e.x, e.y))
+                hit_pid, wid = self._window_at(e.x, e.y)
+                if hit_pid:
+                    dst_pid = hit_pid
+                    self.target_pid = hit_pid
+                if wid:
+                    Q.CGEventSetIntegerValueField(ev, 91, int(wid))
+                    Q.CGEventSetIntegerValueField(ev, 92, int(wid))
+            self._post(ev, e.flags, pid=dst_pid)
             return
         raise ValueError(f"unknown event kind {e.kind}")
 

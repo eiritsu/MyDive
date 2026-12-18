@@ -74,6 +74,7 @@ class DesktopSession:
         self.previous = None
         self.openai = getattr(backend, "vendor", "") == "openai"
         self.last_observation = None
+        self._recent_sigs: list[str] = []
 
     def check(self):
         if self.brain._stopping():
@@ -126,9 +127,23 @@ class DesktopSession:
 
     async def act(self, ev: LiveEvent, frame: Frame):
         lines = ev.args.get("lines")
+        sig = " | ".join(
+            l.strip() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and not l.strip().lower().startswith("wait ")
+        )
         batch_key = (tuple(lines) if isinstance(lines, list) else lines, self.ring.changes)
         if self.previous == batch_key:
             raise CommandFailure("画面未更新，已阻止重复操作。")
+        if sig:
+            self._recent_sigs.append(sig)
+            del self._recent_sigs[:-6]
+            if self._recent_sigs.count(sig) >= 3:
+                raise CommandFailure("检测到连续重复执行相同操作，已自动停止。可点击「继续执行」或切换接管模式重试。")
+            # Also catch alternating open/cmd+t/cmd+l batches typing the exact same text 3 times
+            typed = [l.strip() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and l.strip().lower().startswith("type ")]
+            if typed:
+                t_key = typed[-1]
+                if sum(1 for s in self._recent_sigs if t_key in s) >= 3:
+                    raise CommandFailure("检测到多次重复输入相同内容仍未生效，已自动停止避免死循环。")
         self.previous = batch_key
         start = self.actions.count
         await self.actions.post(lines, frame)
@@ -238,6 +253,12 @@ class DesktopSession:
     async def run(self, text: str, frame: Frame, context: str) -> RunResult:
         plat = local_platform()
         instructions = PROMPT + f"OS: {plat}. Screen: {frame.width}x{frame.height}.\n"
+        if self.brain.cfg.background:
+            instructions += (
+                "Mode: BACKGROUND. Input events are delivered directly to the target app process without moving the user's real cursor or stealing focus. "
+                "Prefer open \"App\" / open \"https://...\" (launches in background), AX element commands (press #N / type #N), and clicks inside the target app window. "
+                "Do NOT repeat the same command if the page does not respond—report clearly via finish(failed, ...) instead.\n"
+            )
         instructions += "Read only. Explain, never act." if self.guide else _commands_hint(plat)
         tools = [FINISH] if self.guide else [ACT, FINISH]
         tasks = []

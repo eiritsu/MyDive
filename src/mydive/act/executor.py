@@ -84,19 +84,98 @@ BROWSER_IDS = {
 }
 
 
-def open_browser_url(browser: str, url: str) -> None:
+def _running_macos_pid(app_name: str, app_path: str | None = None) -> int | None:
+    """Resolve running macOS app PID without activating it."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        from AppKit import NSWorkspace
+
+        apps = NSWorkspace.sharedWorkspace().runningApplications() or []
+    except Exception:
+        return None
+    target_key = _norm_app_key(app_name)
+    norm_path = os.path.realpath(app_path).rstrip("/") if app_path else ""
+    stem_key = _norm_app_key(os.path.basename(app_path)[:-4]) if app_path and app_path.endswith(".app") else ""
+    fallback: int | None = None
+    for app in apps:
+        try:
+            pid = int(app.processIdentifier())
+            if pid <= 0:
+                continue
+            burl = app.bundleURL()
+            bpath = os.path.realpath(str(burl.path())).rstrip("/") if burl else ""
+            if norm_path and bpath == norm_path:
+                return pid
+            lname = _norm_app_key(str(app.localizedName() or ""))
+            bstem = _norm_app_key(os.path.basename(bpath)[:-4]) if bpath.endswith(".app") else ""
+            if target_key and (lname == target_key or bstem == target_key):
+                return pid
+            if stem_key and (lname == stem_key or bstem == stem_key):
+                return pid
+            if fallback is None and len(target_key) >= 4 and (
+                (lname and (target_key in lname or lname in target_key))
+                or (bstem and (target_key in bstem or bstem in target_key))
+            ):
+                fallback = pid
+        except Exception:
+            continue
+    return fallback
+
+
+def _ax_bg_element_act(verb: str, gx: float, gy: float, text: str = "") -> bool:
+    """Try macOS Accessibility API first in background mode (no focus steal)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ApplicationServices as AS
+        from .ax import element_chain, press as ax_press
+
+        chain = element_chain(gx, gy, depth=2)
+    except Exception:
+        return False
+    if not chain:
+        return False
+    if verb == "el_press":
+        return any(ax_press(el) for el in chain)
+    if verb == "el_focus":
+        for el in chain:
+            try:
+                if AS.AXUIElementSetAttributeValue(el.ref, "AXFocused", True) == 0:
+                    return True
+            except Exception:
+                continue
+        return False
+    if verb == "el_type":
+        for el in chain:
+            try:
+                AS.AXUIElementSetAttributeValue(el.ref, "AXFocused", True)
+                if AS.AXUIElementSetAttributeValue(el.ref, "AXValue", text) == 0:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def open_browser_url(browser: str, url: str, *, background: bool = False) -> None:
     """One OS request, no keystrokes and no fallback to a different browser."""
     from ..open_links import link_error
 
     if browser not in BROWSER_IDS or not url.startswith("https://") or link_error(url):
         raise ValueError("浏览器或网址无效。")
     if sys.platform == "darwin":
-        subprocess.run(["/usr/bin/open", "-b", BROWSER_IDS[browser], url],
-                       check=True, timeout=5, capture_output=True)
+        cmd = ["/usr/bin/open", *(["-g"] if background else []), "-b", BROWSER_IDS[browser], url]
+        subprocess.run(cmd, check=True, timeout=5, capture_output=True)
     elif sys.platform == "win32" and browser != "Safari":
         from .win_apps import resolve_app
 
-        subprocess.Popen([resolve_app(browser), url])
+        exe = resolve_app(browser)
+        if background:
+            import ctypes
+
+            ctypes.windll.shell32.ShellExecuteW(None, "open", exe, url, None, 4)
+        else:
+            subprocess.Popen([exe, url])
     else:
         raise ValueError("当前系统不支持所选浏览器。")
 
@@ -115,11 +194,20 @@ class ExecResult:
 
 
 class Executor:
-    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False):
+    def __init__(
+        self,
+        backend,
+        clock: SessionClock,
+        killswitch: KillSwitch | None = None,
+        live: bool = False,
+        *,
+        background: bool = False,
+    ):
         self.backend = backend
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
         self.live = live
+        self.background = background
         self.user_event_count: Callable[[], int] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
@@ -137,6 +225,12 @@ class Executor:
             cx = int(el["x"] + el["w"] // 2)
             cy = int(el["y"] + el["h"] // 2)
             mapping = Mapping.for_frame(frame)
+            if self.live and self.background and sys.platform == "darwin":
+                gx, gy = mapping.to_global(cx, cy)
+                if _ax_bg_element_act(cmd.verb, gx, gy, str(cmd.args.get("text", ""))):
+                    res.posted_t = self.clock.now()
+                    res.injected = True
+                    return res
             evs = plan_events(Command("click", {"x": cx, "y": cy, "button": "left", "count": 1}, cmd.raw), mapping, deepcopy(self.held))
             if cmd.verb == "el_type":
                 evs.append(OSEvent("sleep", ms=60))
@@ -173,33 +267,56 @@ class Executor:
             try:
                 if browser := cmd.args.get("browser"):
                     try:
-                        open_browser_url(browser, target)
+                        open_browser_url(browser, target, background=self.background)
                     except (OSError, subprocess.SubprocessError, ValueError):
                         res.error = "browser launch failed"
                         return res
                     app_name = browser
+                    if self.background and sys.platform == "darwin" and hasattr(self.backend, "target_pid"):
+                        for _ in range(8):
+                            pid = _running_macos_pid(browser)
+                            if pid:
+                                self.backend.target_pid = pid
+                                break
+                            await asyncio.sleep(0.05)
                 elif sys.platform == "darwin":
+                    bg_flags = ["-g"] if self.background else []
                     if target.startswith(("http://", "https://", "mailto:")) or os.path.exists(os.path.expanduser(target)):
-                        subprocess.Popen(["/usr/bin/open", os.path.expanduser(target)])
+                        subprocess.Popen(["/usr/bin/open", *bg_flags, os.path.expanduser(target)])
                     else:
                         app_path = _find_macos_app(app_name) or _find_macos_app(target)
-                        open_cmd = ["/usr/bin/open", app_path] if app_path else ["/usr/bin/open", "-a", app_name]
+                        open_cmd = ["/usr/bin/open", *bg_flags, app_path] if app_path else ["/usr/bin/open", *bg_flags, "-a", app_name]
                         r = subprocess.run(open_cmd, capture_output=True, text=True, timeout=5)
                         if r.returncode != 0 and ("-600" in (r.stderr or "") or "procNotFound" in (r.stderr or "")):
                             await asyncio.sleep(0.35)
                             r = subprocess.run(open_cmd, capture_output=True, text=True, timeout=5)
                         if r.returncode != 0 and app_path:
-                            r = subprocess.run(["/usr/bin/open", "-a", app_name], capture_output=True, text=True, timeout=5)
+                            r = subprocess.run(["/usr/bin/open", *bg_flags, "-a", app_name], capture_output=True, text=True, timeout=5)
                         if r.returncode != 0 and app_name != target:
-                            r = subprocess.run(["/usr/bin/open", "-a", target], capture_output=True, text=True, timeout=5)
+                            r = subprocess.run(["/usr/bin/open", *bg_flags, "-a", target], capture_output=True, text=True, timeout=5)
                         if r.returncode != 0:
                             res.error = (r.stderr or f"could not open {target}").strip()[:160]
                             return res
+                        if self.background and hasattr(self.backend, "target_pid"):
+                            for _ in range(8):
+                                pid = _running_macos_pid(app_name, app_path)
+                                if pid:
+                                    self.backend.target_pid = pid
+                                    break
+                                await asyncio.sleep(0.05)
                 elif sys.platform == "win32":
                     from .win_apps import resolve_app
 
                     app_name = resolve_app(target)
-                    os.startfile(app_name)  # type: ignore[attr-defined]
+                    if self.background:
+                        import ctypes
+
+                        # SW_SHOWNOACTIVATE = 4: open without stealing foreground focus
+                        ctypes.windll.shell32.ShellExecuteW(None, "open", app_name, None, None, 4)
+                        if hasattr(self.backend, "target_hwnd"):
+                            self.backend.target_hwnd = None
+                    else:
+                        os.startfile(app_name)  # type: ignore[attr-defined]
                 res.opened_app = app_name
                 res.posted_t = self.clock.now()
                 res.injected = True
@@ -209,7 +326,7 @@ class Executor:
         if cmd.verb == "copy" and self.live:
             res.error = "copy needs the MyDive app client"
             return res
-        if cmd.verb == "type" and self.live and sys.platform == "darwin":
+        if cmd.verb == "type" and self.live and sys.platform == "darwin" and not self.background:
             text = str(cmd.args.get("text") or "")
             if text and any(ord(ch) > 127 or ch == "\n" for ch in text):
                 return await self._paste_macos_text(cmd, text, res)

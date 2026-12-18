@@ -180,11 +180,86 @@ BUTTON_UP = {"left": MOUSEEVENTF_LEFTUP, "right": MOUSEEVENTF_RIGHTUP, "middle":
 class WindowsBackend:
     name = "sendinput"
 
-    def __init__(self) -> None:
+    def __init__(self, *, background: bool = False) -> None:
         ensure_dpi_aware()
+        self.background = background
+        self.target_hwnd: int | None = None
+        self._last_bg_point: tuple[float, float] | None = None
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
+
+    def _resolve_hwnd(self, x: float | None = None, y: float | None = None) -> int | None:
+        if x is not None and y is not None:
+            pt = wintypes.POINT(int(round(x)), int(round(y)))
+            hwnd = int(self._user32.WindowFromPoint(pt) or 0)
+            if hwnd:
+                self.target_hwnd = hwnd
+                return hwnd
+        return self.target_hwnd
+
+    def _post_bg(self, e: OSEvent) -> bool:
+        """Best-effort Windows background delivery via PostMessageW (real cursor stays put)."""
+        WM_MOUSEMOVE = 0x0200
+        WM_LBUTTONDOWN = 0x0201
+        WM_LBUTTONUP = 0x0202
+        WM_RBUTTONDOWN = 0x0204
+        WM_RBUTTONUP = 0x0205
+        WM_MBUTTONDOWN = 0x0207
+        WM_MBUTTONUP = 0x0208
+        WM_MOUSEWHEEL = 0x020A
+        WM_KEYDOWN = 0x0100
+        WM_KEYUP = 0x0101
+        WM_CHAR = 0x0102
+
+        if e.kind in {"mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll"}:
+            x, y = (e.x, e.y) if e.x is not None and e.y is not None else (self._last_bg_point or (None, None))
+            hwnd = self._resolve_hwnd(x, y)
+            if not hwnd or x is None or y is None:
+                return False
+            self._last_bg_point = (x, y)
+            pt = wintypes.POINT(int(round(x)), int(round(y)))
+            self._user32.ScreenToClient(hwnd, ctypes.byref(pt))
+            lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+            if e.kind in {"mouse_move", "mouse_drag"}:
+                self._user32.PostMessageW(hwnd, WM_MOUSEMOVE, 0x0001 if e.kind == "mouse_drag" else 0, lparam)
+            elif e.kind == "mouse_down":
+                msg, wp = {"left": (WM_LBUTTONDOWN, 0x0001), "right": (WM_RBUTTONDOWN, 0x0002), "middle": (WM_MBUTTONDOWN, 0x0010)}.get(e.button, (WM_LBUTTONDOWN, 0x0001))
+                self._user32.PostMessageW(hwnd, msg, wp, lparam)
+            elif e.kind == "mouse_up":
+                msg = {"left": WM_LBUTTONUP, "right": WM_RBUTTONUP, "middle": WM_MBUTTONUP}.get(e.button, WM_LBUTTONUP)
+                self._user32.PostMessageW(hwnd, msg, 0, lparam)
+            elif e.kind == "scroll" and e.dy:
+                wp = ((int(e.dy * WHEEL_DELTA) & 0xFFFF) << 16)
+                scr_lp = ((int(round(y)) & 0xFFFF) << 16) | (int(round(x)) & 0xFFFF)
+                self._user32.PostMessageW(hwnd, WM_MOUSEWHEEL, wp, scr_lp)
+            return True
+
+        hwnd = self._resolve_hwnd()
+        if not hwnd:
+            return False
+        if e.kind in {"key_down", "key_up"}:
+            vk = VK_NAMES.get(e.key or "")
+            if vk is None:
+                return False
+            scan = int(self._user32.MapVirtualKeyW(vk, 0)) & 0xFF
+            lparam = (1 | (scan << 16)) if e.kind == "key_down" else (0xC0000001 | (scan << 16))
+            self._user32.PostMessageW(hwnd, WM_KEYDOWN if e.kind == "key_down" else WM_KEYUP, vk, lparam)
+            return True
+        if e.kind == "unicode":
+            text = (e.text or "").replace("\r\n", "\n")
+            for ch in text:
+                if ch in ("\n", "\r"):
+                    self._user32.PostMessageW(hwnd, WM_KEYDOWN, 0x0D, 0)
+                    self._user32.PostMessageW(hwnd, WM_KEYUP, 0x0D, 0)
+                else:
+                    units = ch.encode("utf-16-le")
+                    for i in range(0, len(units), 2):
+                        cu = units[i] | (units[i + 1] << 8)
+                        self._user32.PostMessageW(hwnd, WM_CHAR, cu, 0)
+            time.sleep(0.004)
+            return True
+        return False
 
     def _dispatch(self, inputs: list[INPUT]) -> None:
         if not inputs:
@@ -222,6 +297,8 @@ class WindowsBackend:
     def post(self, e: OSEvent) -> None:
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)
+            return
+        if self.background and self._post_bg(e):
             return
         if e.kind in {"mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll"}:
             inputs: list[INPUT] = []
