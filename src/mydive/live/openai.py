@@ -46,7 +46,7 @@ def usage_from(u: dict[str, Any]) -> Usage:
 class OpenAIRealtimeBackend:
     max_fps = 0.5  # every image is a separate item billed on each reply
     audio_rate = 24_000
-    prefers_crops = True
+    prefers_crops = False
     keep_images = 2
     vendor = "openai"
     function_call_event = "response.output_item.done"
@@ -172,7 +172,7 @@ class OpenAIRealtimeBackend:
             self._images.pop(index)
         self._images.append(item_id)
         self._crops_since_full = self._crops_since_full + 1 if crop else 0
-        self.prefers_crops = self._crops_since_full + 1 < self.keep_images
+        self.prefers_crops = False
         self.frames_sent += 1
         return True
 

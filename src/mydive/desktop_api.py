@@ -1562,6 +1562,10 @@ class DesktopRuntime:
         effective_turns = 999 if batch_limit <= 0 else max(5, batch_limit)
         effective_seconds = 600.0 if batch_limit <= 0 else max(180.0, float(effective_turns) * 12.0)
 
+        is_local_decider = str(settings.get("decider_mode") or "local").strip().lower() == "local"
+        effort = str(settings.get("reasoning_effort", "none")).strip().lower()
+        eff_max_tokens = max(cfg.max_tokens, 1800) if effort in ("minimal", "low", "medium", "high") else cfg.max_tokens
+
         brain = Brain(
             provider=provider,
             decider=decider,
@@ -1581,8 +1585,11 @@ class DesktopRuntime:
                 guide=task["mode"] == "guide",
                 background=task["mode"] == "background",
                 local_plans=False,
+                verify_done=not is_local_decider,
+                early_done_threshold=None if is_local_decider else 0.8,
+                replan_check=False if is_local_decider else None,
                 max_seconds=effective_seconds,
-                max_tokens=cfg.max_tokens,
+                max_tokens=eff_max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,

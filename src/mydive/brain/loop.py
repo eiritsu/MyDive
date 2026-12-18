@@ -1860,7 +1860,15 @@ class Brain:
 
         guard = StreamGuard()
         try:
-            async for raw_chunk in stream:
+            ait = stream.__aiter__()
+            while True:
+                try:
+                    async with asyncio.timeout(28.0):
+                        raw_chunk = await anext(ait)
+                except StopAsyncIteration:
+                    break
+                except TimeoutError:
+                    raise ProviderError("模型响应超时（28 秒内未输出指令），建议将思考强度设为「关闭」或切换更快模型。") from None
                 now = self.clock.now()
                 if self.killswitch.stopped or self.interrupted.is_set():
                     stopped = True
@@ -1895,6 +1903,8 @@ class Brain:
                 else:
                     parser.feed(chunk)
             else:
+                pass
+            if not stopped:
                 if guard.missing:
                     # A gap that was never filled: the lines after it never run.
                     self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
@@ -2118,6 +2128,10 @@ class Brain:
                 self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
             )
             moved = self._moved_since_mutation(self._last_posted_client_t)
+            if (changed is not None or moved) and self._last_mutating_cmd is not None:
+                v = self._last_mutating_cmd.verb
+                if v in ("open", "click", "double", "el_press") or (v == "press" and "return" in self._last_mutating_cmd.args.get("keys", [])):
+                    await asyncio.sleep(0.5)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):

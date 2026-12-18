@@ -42,12 +42,12 @@ For a deterministic single-batch task (opening an app, pressing a shortcut, scro
 def _commands_hint(plat: str) -> str:
     mod = "cmd" if plat == "macos" else "ctrl"
     return (
-        f"Use act with command lines in exact screenshot pixels (top-left = 0 0):\n"
+        f"Use act with command lines using a 0-1000 normalized grid over the full screenshot (0 0 = top-left, 1000 1000 = bottom-right):\n"
         f'- open "App" or open "https://..." (launch/focus app or open URL directly)\n'
-        f"- press #N | type #N \"text\" | focus #N (exact AX element commands when Elements list is present—prefer over pixel clicks!)\n"
+        f"- press #N | type #N \"text\" | focus #N (exact AX element commands when Elements list is present—prefer over clicks!)\n"
         f'- press {mod}+t (new browser tab) | press {mod}+l (focus address bar) | press {mod}+f (search in app) | press return | press {mod}+a | press backspace\n'
         f'- type "text" | wait MS (e.g. wait 800)\n'
-        f"- click X Y | double X Y | move X Y | drag X1 Y1 X2 Y2 | scroll X Y DX DY (DY > 0 scrolls down, DY < 0 scrolls up)\n"
+        f"- click X Y | double X Y | move X Y | drag X1 Y1 X2 Y2 | scroll X Y DX DY (X,Y in 0..1000; DY in small line units -15..15, positive scrolls down)\n"
         f"IMPORTANT accuracy rules:\n"
         f"1. When asked to open an installed desktop app (even with spaces or slight spelling differences), call open \"AppName\" DIRECTLY first—do NOT search for it in Finder or Google.\n"
         f"2. Check Frontmost app first: if the target app is not frontmost, call open \"App\" before pressing shortcuts or typing.\n"
@@ -95,13 +95,13 @@ class DesktopSession:
             with suppress(Exception):
                 table = await self.brain.elements.wait_for(frame.seq, frame.width, frame.height, timeout=0.25)
         self.brain.table = table
-        note = f"Screen {frame.seq}: {frame.width}x{frame.height}"
+        note = f"Screen {frame.seq}: {frame.width}x{frame.height} (coordinates in 0-1000 grid)"
         if front:
             note += f" | Frontmost app: {front}"
         if table:
-            lines = table.lines("pixels", limit=50)
+            lines = table.lines("norm1000", limit=50)
             if lines:
-                note += "\nElements (#N):\n" + "\n".join(lines)
+                note += "\nElements (#N, @ in 0-1000 grid):\n" + "\n".join(lines)
         ok = await self.backend.send_frame(frame, note)
         if not ok:
             raise CommandFailure("实时服务未接收画面，已停止操作。")
@@ -281,7 +281,7 @@ class DesktopSession:
                         raise CommandFailure(f"已达到单任务步数上限（{max_batches} 批），可点击「继续执行」接着完成。")
                     self.ids.add(ev.call_id)
                     self.response_done.clear()
-                    basis = self.last_observation if self.openai else self.sent
+                    basis = self.sent or self.last_observation
                     self.job = asyncio.create_task(self.act(ev, basis))
                 incoming = asyncio.create_task(anext(stream))
         finally:

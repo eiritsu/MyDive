@@ -320,6 +320,8 @@ class Executor:
                 res.opened_app = app_name
                 res.posted_t = self.clock.now()
                 res.injected = True
+                if self.live:
+                    await asyncio.sleep(0.25)
             except Exception as exc:
                 res.error = str(exc)
             return res
@@ -333,6 +335,12 @@ class Executor:
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()
             return res
+        if cmd.verb == "scroll":
+            for axis in ("dx", "dy"):
+                val = int(cmd.args.get(axis, 0))
+                if abs(val) > 30:
+                    val = int(round(val / 40.0)) or (1 if val > 0 else -1)
+                cmd.args[axis] = max(-15, min(15, val))
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
             res.events = plan_events(cmd, mapping, deepcopy(self.held))

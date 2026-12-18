@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from .act.mapping import Mapping
 from .clock import ActionTiming
-from .commands import Command, parse_line
+from .commands import GRID, NORM1000, Command, grid_to_frame, parse_line
 from .config import split_spec
 from .types import Frame
 
@@ -44,7 +44,7 @@ class CheckedActions:
         self.count = 0
 
     async def post(self, lines: list[str], frame: Frame, *, before_send=None, target=None, browser=None,
-                   stop_after=None) -> None:
+                   stop_after=None, space: str = NORM1000) -> None:
         b = self.brain
         if b.cfg.guide or b.cfg.dry_run:
             raise CommandFailure("当前模式只读。")
@@ -54,7 +54,12 @@ class CheckedActions:
         for i, line in enumerate(lines, 1):
             if not isinstance(line, str) or len(line) > 8192 or len(line.splitlines()) != 1 or "\n" in line or "\r" in line:
                 raise CommandFailure("指令格式错误。")
-            cmd = parse_line(line, width=frame.width, height=frame.height, index=i, elements=b.table)
+            if space == NORM1000:
+                cmd = parse_line(line, width=GRID + 1, height=GRID + 1, index=i, elements=b.table)
+                if isinstance(cmd, Command):
+                    cmd = grid_to_frame(cmd, frame.width, frame.height)
+            else:
+                cmd = parse_line(line, width=frame.width, height=frame.height, index=i, elements=b.table)
             if not isinstance(cmd, Command) or cmd.verb not in self.allowed:
                 raise CommandFailure("指令无效或不适合当前模式。")
             if browser is not None:
