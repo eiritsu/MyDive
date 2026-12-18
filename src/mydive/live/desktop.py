@@ -14,9 +14,12 @@ from .base import LiveBackend, LiveEvent
 
 ACT = ToolSpec(
     "act",
-    "Execute one batch of 1-8 desktop commands in order. Use ONE call per response.",
-    {"type": "object", "properties": {"lines": {"type": "array", "items": {"type": "string"}}},
-     "required": ["lines"]},
+    "Execute one batch of 1-8 desktop commands in order. Use ONE call per response. Set done_if_ok=true with summary ONLY when this single deterministic batch completes the user's goal with no further verification needed.",
+    {"type": "object", "properties": {
+        "lines": {"type": "array", "items": {"type": "string"}},
+        "done_if_ok": {"type": "boolean"},
+        "summary": {"type": "string"},
+    }, "required": ["lines"]},
 )
 FINISH = ToolSpec(
     "finish",
@@ -32,6 +35,7 @@ Use exactly one function call per response. After each act, inspect the updated 
 Verify target recipient before sending messages, deleting, or paying. Never type secrets.
 Never ask the user for a UI element or address-bar label—use keyboard shortcuts or click coordinates directly from the screenshot.
 After submitting (press return, clicking a button, or open), NEVER repeat the same click/submit/navigation while the page is loading or already showing results; wait briefly if still loading, and call finish immediately once the goal is visibly achieved.
+For a deterministic single-batch task (opening an app, pressing a shortcut, scrolling, or typing where no further page inspection is needed), you MAY set done_if_ok=true and summary="..." inside act to complete immediately without an extra round trip. NEVER set done_if_ok=true when more steps remain or a newly loaded page must be checked.
 """
 
 
@@ -148,6 +152,11 @@ class DesktopSession:
         start = self.actions.count
         await self.actions.post(lines, frame)
         posted = self.actions.count - start
+        done_if_ok = bool(ev.args.get("done_if_ok"))
+        done_summary = str(ev.args.get("summary") or "").strip()
+        if done_if_ok and posted > 0 and not self.brain._stopping():
+            self.brain._log("act_done_if_ok", posted=posted, batch=self.actions.batch)
+            return RunResult("done", (done_summary or "已完成操作。")[:4096])
         changed = None
         if posted:
             when = self.brain.timings[-1].dispatched_t
@@ -178,11 +187,20 @@ class DesktopSession:
         self.check()
         self.last_observation = self.sent
         max_batches = int(self.brain.cfg.max_turns or 50)
+        front_after = None
+        with suppress(Exception):
+            front_after = self.brain.frontmost_app()
         payload = {
             "posted": posted,
             "changed_after_post": changed is not None,
             "screen": self.sent.seq,
         }
+        if front_after:
+            payload["frontmost_app"] = front_after
+        if self.brain.cfg.background:
+            tpid = getattr(self.brain.executor.backend, "target_pid", None)
+            if tpid:
+                payload["target_pid"] = int(tpid)
         if 0 < max_batches < 999 and len(self.ids) >= max_batches - 1:
             payload["note"] = "Action budget almost reached; call finish(status, summary) now with what you observed."
         await self.backend.send_tool_result(ev.call_id, ev.name, payload)

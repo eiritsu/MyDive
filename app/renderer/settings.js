@@ -565,6 +565,13 @@ function renderControl() {
               .join("")}
           </div>
         </div>
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">零延迟快路径（短口令 / 应用秒开）</span>
+            <span class="row-sub">对滚屏、缩放、标签页、复制粘贴、音量及「打开已装应用」跳过模型直通执行（~100 ms）；多步复杂指令仍交由大模型规划。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkFastpath" ${s.fastpath_enabled !== false ? "checked" : ""}/><span></span></label>
+        </div>
       </div>
       <div class="bento-3" id="speedCards">
         ${SPEED_PROFILES.map((p) => `
@@ -635,12 +642,32 @@ function renderControl() {
           <select id="selDeciderMode" style="width:230px">
             <option value="local" ${dMode === "local" ? "selected" : ""}>本地规则 (local · 零延迟)</option>
             <option value="laya" ${dMode === "laya" ? "selected" : ""}>Laya 本地决策模型 (~30ms)</option>
+            <option value="systemone" ${dMode === "systemone" ? "selected" : ""}>SystemOne / VLX 视觉核验 (DeskDive 兼容)</option>
             <option value="custom" ${dMode === "custom" ? "selected" : ""}>自定义 URL + API / Ollama</option>
             <option value="provider" ${dMode === "provider" ? "selected" : ""}>已配置提供商 / 渠道</option>
             <option value="same" ${dMode === "same" ? "selected" : ""}>跟随当前主规划模型（较慢）</option>
           </select>
         </div>
         ${layaBlock}
+        ${
+          dMode === "systemone"
+            ? `<div class="row">
+                 <div class="row-info"><span class="row-title">SystemOne 服务地址</span><span class="row-sub">兼容 DeskDive VLX-Decide-1.0-2B 的 /v1/systemone 协议</span></div>
+                 <div class="row-actions">
+                   <input type="text" id="inpSysOneUrl" class="mono" style="width:225px" value="${esc(s.systemone_url || "http://127.0.0.1:8000")}" placeholder="http://127.0.0.1:8000" />
+                   <button class="btn btn-sm" id="btnTestSysOne">测试连接</button>
+                 </div>
+               </div>
+               <div class="row">
+                 <div class="row-info"><span class="row-title">核验模型名</span><span class="row-sub" id="sysOneMsg">默认 omlab/VLX-Decide-1.0-2B，可填写本机或局域网 GPU 服务</span></div>
+                 <input type="text" id="inpSysOneModel" class="mono" style="width:245px" value="${esc(s.systemone_model || "omlab/VLX-Decide-1.0-2B")}" />
+               </div>
+               <div class="row">
+                 <div class="row-info"><span class="row-title">API Key（可选）</span></div>
+                 <input type="password" id="inpSysOneKey" class="mono" style="width:245px" value="${esc(s.systemone_api_key || "")}" placeholder="本地服务可留空" />
+               </div>`
+            : ""
+        }
         ${
           dMode === "provider"
             ? `<div class="row"><div class="row-info"><span class="row-title">决策提供商</span></div>
@@ -665,6 +692,28 @@ function renderControl() {
                  <input type="text" id="inpDeciderModel" class="mono" style="width:245px" value="${esc(s.decider_model || "")}" placeholder="qwen2.5:3b" /></div>
                <div class="row"><div class="row-info"><span class="row-title">API Key</span></div>
                  <input type="password" id="inpDeciderKey" class="mono" style="width:245px" value="${esc(s.decider_api_key || "")}" placeholder="本地服务可留空" /></div>`
+            : ""
+        }
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">可选独立视觉定位器 (Grounding)</span>
+            <span class="row-sub" id="groundingMsg">兼容 OpenAI 协议的本地/局域网定位模型（如 Qwen3.5-4B / UI-TARS），无 GPU 可保持关闭。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkGrounding" ${s.grounding_enabled ? "checked" : ""}/><span></span></label>
+        </div>
+        ${
+          s.grounding_enabled
+            ? `<div class="row">
+                 <div class="row-info"><span class="row-title">定位服务地址</span></div>
+                 <div class="row-actions">
+                   <input type="text" id="inpGroundingUrl" class="mono" style="width:225px" value="${esc(s.grounding_url || "http://127.0.0.1:8001/v1")}" />
+                   <button class="btn btn-sm" id="btnTestGrounding">测试连接</button>
+                 </div>
+               </div>
+               <div class="row">
+                 <div class="row-info"><span class="row-title">定位模型名</span></div>
+                 <input type="text" id="inpGroundingModel" class="mono" style="width:245px" value="${esc(s.grounding_model || "Qwen/Qwen3.5-4B")}" />
+               </div>`
             : ""
         }
       </div>
@@ -702,6 +751,7 @@ function renderControl() {
     const m = e.target.closest("button")?.dataset.mode;
     if (m && !e.target.closest("button").disabled) saveSettings({ mode: m });
   };
+  if ($("chkFastpath")) $("chkFastpath").onchange = (e) => saveSettings({ fastpath_enabled: e.target.checked });
   $("speedCards").onclick = (e) => {
     const b = e.target.closest("[data-speed]");
     if (b) saveSettings({ speed: Number(b.dataset.speed) });
@@ -729,6 +779,36 @@ function renderControl() {
   if ($("inpDeciderUrl")) $("inpDeciderUrl").onchange = (e) => saveSettings({ decider_url: e.target.value.trim() });
   if ($("inpDeciderModel")) $("inpDeciderModel").onchange = (e) => saveSettings({ decider_model: e.target.value.trim() });
   if ($("inpDeciderKey")) $("inpDeciderKey").onchange = (e) => saveSettings({ decider_api_key: e.target.value.trim() });
+  if ($("inpSysOneUrl")) $("inpSysOneUrl").onchange = (e) => saveSettings({ systemone_url: e.target.value.trim() });
+  if ($("inpSysOneModel")) $("inpSysOneModel").onchange = (e) => saveSettings({ systemone_model: e.target.value.trim() });
+  if ($("inpSysOneKey")) $("inpSysOneKey").onchange = (e) => saveSettings({ systemone_api_key: e.target.value.trim() });
+  if ($("btnTestSysOne")) {
+    $("btnTestSysOne").onclick = async () => {
+      const msg = $("sysOneMsg");
+      if (msg) msg.textContent = "正在探测端点…";
+      try {
+        const r = await post("/api/decider/test", { url: $("inpSysOneUrl").value.trim(), api_key: $("inpSysOneKey")?.value.trim() || "" });
+        if (msg) msg.textContent = `连接成功 · HTTP ${r.status} · ${r.elapsed_ms} ms`;
+      } catch (err) {
+        if (msg) msg.textContent = `连接失败：${err.message}`;
+      }
+    };
+  }
+  if ($("chkGrounding")) $("chkGrounding").onchange = (e) => saveSettings({ grounding_enabled: e.target.checked });
+  if ($("inpGroundingUrl")) $("inpGroundingUrl").onchange = (e) => saveSettings({ grounding_url: e.target.value.trim() });
+  if ($("inpGroundingModel")) $("inpGroundingModel").onchange = (e) => saveSettings({ grounding_model: e.target.value.trim() });
+  if ($("btnTestGrounding")) {
+    $("btnTestGrounding").onclick = async () => {
+      const msg = $("groundingMsg");
+      if (msg) msg.textContent = "正在探测定位端点…";
+      try {
+        const r = await post("/api/decider/test", { url: $("inpGroundingUrl").value.trim() });
+        if (msg) msg.textContent = `定位端点连接成功 · HTTP ${r.status} · ${r.elapsed_ms} ms`;
+      } catch (err) {
+        if (msg) msg.textContent = `定位端点连接失败：${err.message}`;
+      }
+    };
+  }
 
   if (dMode === "laya") {
     const refreshLaya = async () => {
@@ -822,6 +902,13 @@ function renderVoice() {
           </select>
           <input type="text" id="inpHf" class="mono" style="width:170px" value="${esc(s.hf_endpoint || "https://hf-mirror.com")}" title="HuggingFace 镜像地址" />
         </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:10px;border-top:0.5px solid var(--hairline)">
+        <div class="row-info">
+          <span class="row-title">停顿抢跑转写（离线模型极速出字）</span>
+          <span class="row-sub">使用本机离线模型时，说完停顿 0.45 秒即在后台提前转写，松开快捷键秒出结果；云端收费接口不触发。</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="chkSpeculativeStt" ${s.speculative_stt !== false ? "checked" : ""}/><span></span></label>
       </div>
     </div>
 
@@ -949,6 +1036,7 @@ function renderVoice() {
   if ($("inpSttUrl")) $("inpSttUrl").onchange = (e) => saveSettings({ stt_url: e.target.value.trim() });
   if ($("inpSttModel")) $("inpSttModel").onchange = (e) => saveSettings({ stt_model: e.target.value.trim() });
   if ($("inpSttKey")) $("inpSttKey").onchange = (e) => saveSettings({ stt_api_key: e.target.value.trim() });
+  if ($("chkSpeculativeStt")) $("chkSpeculativeStt").onchange = (e) => saveSettings({ speculative_stt: e.target.checked });
   $("chkSpeak").onchange = (e) => saveSettings({ speak_replies: e.target.checked });
   $("selTtsEngine").onchange = (e) => saveSettings({ tts_engine: e.target.value });
   if ($("selTtsVoice")) $("selTtsVoice").onchange = (e) => saveSettings({ tts_voice: e.target.value });

@@ -99,9 +99,18 @@ def default_settings() -> dict[str, Any]:
         "tts_api_key": "",
         "tts_custom_model": "tts-1",
         "tts_custom_voice": "alloy",
-        "decider_mode": "local",  # local | laya | same | provider | custom
+        "decider_mode": "local",  # local | laya | systemone | same | provider | custom
         "laya_url": "http://127.0.0.1:8000/v1",
         "laya_model": "multilingual",
+        "systemone_url": "http://127.0.0.1:8000",
+        "systemone_model": "omlab/VLX-Decide-1.0-2B",
+        "systemone_api_key": "",
+        "grounding_enabled": False,
+        "grounding_url": "http://127.0.0.1:8001/v1",
+        "grounding_model": "Qwen/Qwen3.5-4B",
+        "grounding_api_key": "",
+        "fastpath_enabled": True,
+        "speculative_stt": True,
         "decider_provider": "Local",
         "decider_protocol": "openai-chat",
         "decider_url": "http://127.0.0.1:11434/v1",
@@ -1319,6 +1328,14 @@ class DesktopRuntime:
                 model=str(settings.get("laya_model") or "multilingual").strip(),
                 base_url=str(settings.get("laya_url") or "http://127.0.0.1:8000/v1").strip(),
             )
+        if mode == "systemone":
+            from .decide.systemone import SystemOneDecider
+
+            return SystemOneDecider(
+                model=str(settings.get("systemone_model") or "omlab/VLX-Decide-1.0-2B").strip(),
+                base_url=str(settings.get("systemone_url") or "http://127.0.0.1:8000").strip(),
+                api_key=str(settings.get("systemone_api_key") or "").strip(),
+            )
         if mode == "same":
             return StructuredDecider(planner_provider)
         if mode == "provider":
@@ -1367,6 +1384,40 @@ class DesktopRuntime:
             if self.current is not task:
                 return "", False
             self._killswitch = killswitch
+
+        clock = SessionClock()
+        disp_idx = int(task.get("display") or settings.get("display") or 1)
+        display = pick_display(disp_idx)
+        is_bg = task["mode"] == "background"
+
+        # Zero-LLM fast-path for unambiguous atomic commands (~80-150 ms, before any model init)
+        if live and settings.get("fastpath_enabled", True):
+            from .commands import parse_line
+            from .fastpath import match_fastpath
+            from .types import Frame
+
+            fp = match_fastpath(
+                task["title"],
+                cx=max(1, int(display.width_pt // 2)),
+                cy=max(1, int(display.height_pt // 2)),
+            )
+            if fp is not None:
+                task["route"] = "instant"
+                exec_backend = make_input_backend(True, background=is_bg)
+                executor = Executor(exec_backend, clock, killswitch, live=True, background=is_bg)
+                geo_frame = Frame(b"", int(display.width_pt), int(display.height_pt), 0.0, display=display)
+                try:
+                    for i, line in enumerate(fp.lines, 1):
+                        if killswitch.stopped:
+                            return "已停止。", False
+                        self._append_step(task, f"快路径：{line}")
+                        cmd = parse_line(line, width=geo_frame.width, height=geo_frame.height, index=i)
+                        res = await executor.execute(cmd, geo_frame)
+                        if res.error:
+                            return f"执行出错：{res.error}", True
+                    return fp.summary, False
+                finally:
+                    executor.release_all()
 
         stt_spec = str(settings.get("stt") or "whisper-local")
         if stt_spec == "custom":
@@ -1420,15 +1471,11 @@ class DesktopRuntime:
         need_provider = route.kind == "planner" or route.plan_first or shared
         provider = get_provider(spec, cfg) if need_provider else None
         decider = self._build_decider(settings, provider, cfg)
-        clock = SessionClock()
         if killswitch.stopped:
             return "", False
 
-        disp_idx = int(task.get("display") or settings.get("display") or 1)
-        display = pick_display(disp_idx)
         ring = FrameRing(cfg.ring_size)
         backend = make_backend("auto", cfg.exclude_bundle_ids)
-        is_bg = task["mode"] == "background"
         exec_backend = make_input_backend(live, background=is_bg)
         executor = Executor(exec_backend, clock, killswitch, live=live, background=is_bg)
         tele = Telemetry(cfg.runs_dir, clock)
@@ -1781,6 +1828,15 @@ def make_handler(runtime: DesktopRuntime):
                 if path == "/api/decider/laya/stop":
                     self._send_json(200, runtime.stop_laya_server())
                     return
+                if path == "/api/decider/test":
+                    from .decide.systemone import probe_endpoint
+
+                    res = probe_endpoint(
+                        str(body.get("url") or "").strip(),
+                        str(body.get("api_key") or "").strip(),
+                    )
+                    self._send_json(200, res)
+                    return
                 if path == "/api/history/clear":
                     with runtime.lock:
                         runtime.recent.clear()
@@ -1849,10 +1905,14 @@ def make_handler(runtime: DesktopRuntime):
 
                     pcm_b64 = str(body.get("pcm_b64") or "")
                     rate = int(body.get("rate") or 16000)
+                    speculative = bool(body.get("speculative", False))
                     if not pcm_b64:
                         raise ValueError("未收到音频数据。")
                     pcm = base64.b64decode(pcm_b64)
                     if len(pcm) < 640:
+                        if speculative:
+                            self._send_json(200, {"text": "", "speculative": True})
+                            return
                         raise ValueError("录音时间过短，请重试。")
                     settings = load_settings()
                     for k, v in (settings.get("api_keys") or {}).items():
@@ -1861,6 +1921,9 @@ def make_handler(runtime: DesktopRuntime):
                     if settings.get("hf_endpoint"):
                         os.environ["HF_ENDPOINT"] = str(settings["hf_endpoint"])
                     stt_spec = str(settings.get("stt") or "whisper:small")
+                    if speculative and (not local_speech.is_local(stt_spec) or not local_speech.installed(stt_spec)):
+                        self._send_json(200, {"text": "", "stt": stt_spec, "speculative": True})
+                        return
                     if stt_spec == "custom":
                         stt_model = str(settings.get("stt_model") or "whisper-1").strip()
                         stt_spec = f"openai-compatible:{stt_model}"
@@ -1878,9 +1941,21 @@ def make_handler(runtime: DesktopRuntime):
                             "stt_language": settings.get("voice_language", "zh"),
                         }
                     )
-                    stt = make_stt(stt_spec, cfg)
-                    text = asyncio.run(stt.transcribe(pcm, rate))
-                    self._send_json(200, {"text": (text or "").strip(), "stt": stt_spec})
+                    stt_lock = getattr(runtime, "_stt_lock", None)
+                    if stt_lock is None:
+                        stt_lock = threading.Lock()
+                        runtime._stt_lock = stt_lock
+                    if speculative and not stt_lock.acquire(blocking=False):
+                        self._send_json(200, {"text": "", "stt": stt_spec, "speculative": True})
+                        return
+                    try:
+                        if not speculative:
+                            stt_lock.acquire()
+                        stt = make_stt(stt_spec, cfg)
+                        text = asyncio.run(stt.transcribe(pcm, rate))
+                    finally:
+                        stt_lock.release()
+                    self._send_json(200, {"text": (text or "").strip(), "stt": stt_spec, "speculative": speculative})
                     return
                 if path == "/api/channels":
                     ch = CustomChannel(

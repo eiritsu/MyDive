@@ -1,7 +1,7 @@
 {
   "name": "mydive-desktop",
   "productName": "MyDive",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MyDive cross-platform voice-and-screen computer-use agent (macOS & Windows)",
   "main": "main.js",
   "scripts": {

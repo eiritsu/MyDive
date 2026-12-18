@@ -2,6 +2,20 @@ const input = $("askInput");
 let state, pending = false, connected = false, lastSpoken = "", lastConfirmId = "", confirmTick = null, wasRunning = false;
 let recording = false, transcribing = false;
 let mediaStream = null, audioCtx = null, audioProc = null, pcmChunks = [], recTimer = null, recStart = 0;
+let specId = 0, specPromise = null, specResult = "", specValid = false;
+let speechSeen = false, speechMs = 0, silenceMs = 0;
+
+function isLocalOfflineStt(spec) {
+  const s = String(spec || "");
+  return /^(?:whisper|sensevoice|paraformer|parakeet|canary):/i.test(s);
+}
+
+function resetSpeculative() {
+  specId += 1;
+  specPromise = null;
+  specResult = "";
+  specValid = false;
+}
 
 const modeNotes = {
   guide: "分析屏幕并给出操作指引，由你亲自操作。",
@@ -107,10 +121,23 @@ async function toggleVoice() {
     notice();
     syncRun();
     try {
-      const pcm_b64 = downsampleTo16kPCM(chunks, inRate);
-      const res = await post("/api/voice/transcribe", { pcm_b64, rate: 16000 });
-      if (res.text) {
-        input.value = res.text;
+      let text = "";
+      if (specValid) {
+        if (specResult) {
+          text = specResult;
+        } else if (specPromise) {
+          const r = await specPromise;
+          if (specValid && r?.text) text = r.text;
+        }
+      }
+      resetSpeculative();
+      if (!text) {
+        const pcm_b64 = downsampleTo16kPCM(chunks, inRate);
+        const res = await post("/api/voice/transcribe", { pcm_b64, rate: 16000 });
+        text = res.text || "";
+      }
+      if (text) {
+        input.value = text;
         input.focus();
       } else {
         notice("未识别到清晰语音，请靠近麦克风重试。", "voice");
@@ -118,6 +145,7 @@ async function toggleVoice() {
     } catch (err) {
       notice(`语音转写失败：${err.message}`, "voice");
     } finally {
+      resetSpeculative();
       transcribing = false;
       window.mydive.sendBuddyVoice({ active: false });
       if (state) render(state);
@@ -145,10 +173,46 @@ async function toggleVoice() {
     const src = audioCtx.createMediaStreamSource(mediaStream);
     audioProc = audioCtx.createScriptProcessor(4096, 1, 1);
     pcmChunks = [];
+    resetSpeculative();
+    speechSeen = false;
+    speechMs = 0;
+    silenceMs = 0;
     recording = true;
     recStart = Date.now();
+    const specEnabled = state?.settings?.speculative_stt !== false && isLocalOfflineStt(state?.settings?.stt);
     audioProc.onaudioprocess = (e) => {
-      if (recording) pcmChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      if (!recording) return;
+      const chunk = new Float32Array(e.inputBuffer.getChannelData(0));
+      pcmChunks.push(chunk);
+      if (!specEnabled) return;
+      let sumSq = 0;
+      for (let i = 0; i < chunk.length; i++) sumSq += chunk[i] * chunk[i];
+      const rms = Math.sqrt(sumSq / Math.max(1, chunk.length));
+      const dtMs = (chunk.length / (audioCtx?.sampleRate || 16000)) * 1000;
+      if (rms > 0.014) {
+        speechMs += dtMs;
+        silenceMs = 0;
+        if (speechMs >= 240) speechSeen = true;
+        if (specValid) resetSpeculative();
+      } else {
+        silenceMs += dtMs;
+        if (speechSeen && silenceMs >= 450 && !specValid && pcmChunks.length > 0) {
+          const myId = ++specId;
+          specValid = true;
+          const snap = pcmChunks.slice();
+          const rate = audioCtx?.sampleRate || 16000;
+          specPromise = post("/api/voice/transcribe", {
+            pcm_b64: downsampleTo16kPCM(snap, rate),
+            rate: 16000,
+            speculative: true,
+          })
+            .then((r) => {
+              if (myId === specId && r?.text) specResult = r.text;
+              return r;
+            })
+            .catch(() => null);
+        }
+      }
     };
     src.connect(audioProc);
     audioProc.connect(audioCtx.destination);
