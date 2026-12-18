@@ -83,7 +83,7 @@ def default_settings() -> dict[str, Any]:
         "countdown": 8,
         "pointer_tolerance": "standard",
         "voice_language": "zh",
-        "stt": "whisper:small",
+        "stt": "whisper:turbo",
         "stt_url": "http://127.0.0.1:8178/v1",
         "stt_api_key": "",
         "stt_model": "whisper-1",
@@ -497,7 +497,7 @@ class DesktopRuntime:
         local_speech.remove(model_id)
         settings = load_settings()
         if settings.get("stt") == model_id:
-            fallback = next((k for k in local_speech.MODELS if local_speech.installed(k)), local_speech.DEFAULT)
+            fallback = next((k for k in local_speech.all_models() if local_speech.installed(k)), local_speech.DEFAULT)
             save_settings({"stt": fallback})
             self.broadcast()
         return self.snapshot()
@@ -542,7 +542,7 @@ class DesktopRuntime:
         local_tts.remove(model_id)
         settings = load_settings()
         if settings.get("tts_engine") == "local" and settings.get("tts_model") == model_id:
-            fallback = next((k for k in local_tts.TTS_MODELS if local_tts.installed(k)), None)
+            fallback = next((k for k in local_tts.all_models() if local_tts.installed(k)), None)
             if fallback:
                 save_settings({"tts_model": fallback})
             else:
@@ -1863,9 +1863,31 @@ def make_handler(runtime: DesktopRuntime):
                     self._send_json(200, {"value": val})
                     return
                 if path == "/api/voice/install":
-                    model_id = str(body.get("model") or "sensevoice:small")
+                    model_id = str(body.get("model") or "whisper:turbo")
                     dl = runtime.start_voice_install(model_id)
                     self._send_json(200, {"ok": True, "download": dl})
+                    return
+                if path == "/api/voice/search":
+                    from .audio import local_speech, local_tts
+
+                    settings = load_settings()
+                    if settings.get("hf_endpoint"):
+                        os.environ["HF_ENDPOINT"] = str(settings["hf_endpoint"])
+                    kind = str(body.get("kind") or "stt").strip().lower()
+                    q = str(body.get("query") or "").strip()
+                    items = local_tts.search_hf(q) if kind == "tts" else local_speech.search_hf(q)
+                    self._send_json(200, {"items": items})
+                    return
+                if path == "/api/voice/add-repo":
+                    from .audio import local_speech, local_tts
+
+                    settings = load_settings()
+                    if settings.get("hf_endpoint"):
+                        os.environ["HF_ENDPOINT"] = str(settings["hf_endpoint"])
+                    kind = str(body.get("kind") or "stt").strip().lower()
+                    repo = str(body.get("repo") or "").strip()
+                    spec = local_tts.register_hf_repo(repo) if kind == "tts" else local_speech.register_hf_repo(repo)
+                    self._send_json(200, {"ok": True, "id": spec})
                     return
                 if path == "/api/voice/remove":
                     model_id = str(body.get("model") or "").strip()

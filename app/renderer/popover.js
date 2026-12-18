@@ -2,12 +2,12 @@ const input = $("askInput");
 let state, pending = false, connected = false, lastSpoken = "", lastConfirmId = "", confirmTick = null, wasRunning = false;
 let recording = false, transcribing = false;
 let mediaStream = null, audioCtx = null, audioProc = null, pcmChunks = [], recTimer = null, recStart = 0;
-let specId = 0, specPromise = null, specResult = "", specValid = false;
+let specId = 0, specPromise = null, specResult = "", specValid = false, specChunkCount = 0;
 let speechSeen = false, speechMs = 0, silenceMs = 0;
 
 function isLocalOfflineStt(spec) {
   const s = String(spec || "");
-  return /^(?:whisper|sensevoice|paraformer|parakeet|canary):/i.test(s);
+  return /^(?:whisper|sensevoice|paraformer|parakeet|canary|hf-stt):/i.test(s);
 }
 
 function resetSpeculative() {
@@ -15,6 +15,7 @@ function resetSpeculative() {
   specPromise = null;
   specResult = "";
   specValid = false;
+  specChunkCount = 0;
 }
 
 const modeNotes = {
@@ -122,7 +123,9 @@ async function toggleVoice() {
     syncRun();
     try {
       let text = "";
-      if (specValid) {
+      const extraSamples = chunks.slice(specChunkCount).reduce((n, c) => n + c.length, 0);
+      const extraMs = (extraSamples / Math.max(1, inRate)) * 1000;
+      if (specValid && specChunkCount > 0 && extraMs <= 350) {
         if (specResult) {
           text = specResult;
         } else if (specPromise) {
@@ -199,6 +202,7 @@ async function toggleVoice() {
         if (speechSeen && silenceMs >= 450 && !specValid && pcmChunks.length > 0) {
           const myId = ++specId;
           specValid = true;
+          specChunkCount = pcmChunks.length;
           const snap = pcmChunks.slice();
           const rate = audioCtx?.sampleRate || 16000;
           specPromise = post("/api/voice/transcribe", {

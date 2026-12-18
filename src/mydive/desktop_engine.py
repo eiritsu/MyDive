@@ -65,9 +65,15 @@ class CheckedActions:
                 raise CommandFailure("指令无效或不适合当前模式。")
             if cmd.verb == "wait" and cmd.args["ms"] > 5000:
                 cmd.args["ms"] = 5000
+            if cmd.verb == "scroll":
+                for axis in ("dx", "dy"):
+                    val = int(cmd.args.get(axis, 0))
+                    if abs(val) > 30:
+                        val = int(round(val / 40.0)) or (1 if val > 0 else -1)
+                    cmd.args[axis] = max(-15, min(15, val))
             commands.append(cmd)
         self.batch += 1
-        for cmd in commands:
+        for idx, cmd in enumerate(commands):
             latest = b.ring.newest()
             if b._stopping() or latest is None:
                 raise CommandFailure("桌面操作已停止。")
@@ -84,6 +90,8 @@ class CheckedActions:
             b._log("desktop_action", batch=self.batch, verb=cmd.verb, dispatch_ms=timing.clocks()["dispatch"])
             if stop_after and stop_after(cmd, timing):
                 break
+            if cmd.verb == "open" and idx < len(commands) - 1:
+                await asyncio.sleep(0.35)
 
 
 async def run_desktop(brain: Brain, text: str, route: Route, backend=None, context: str = "") -> RunResult:

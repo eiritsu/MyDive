@@ -79,6 +79,7 @@ class DesktopSession:
         self.openai = getattr(backend, "vendor", "") == "openai"
         self.last_observation = None
         self._recent_sigs: list[str] = []
+        self._recent_patterns: list[tuple[str, tuple[int, int] | None]] = []
 
     def check(self):
         if self.brain._stopping():
@@ -148,6 +149,28 @@ class DesktopSession:
                 t_key = typed[-1]
                 if sum(1 for s in self._recent_sigs if t_key in s) >= 3:
                     raise CommandFailure("检测到多次重复输入相同内容仍未生效，已自动停止避免死循环。")
+            # Pattern-level loop guard (catches tweaked address-bar retries and near-identical click loops)
+            low_lines = [l.strip().lower() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and not l.strip().lower().startswith("wait ")]
+            pat: tuple[str, tuple[int, int] | None] = ("other", None)
+            if any(x in ("press cmd+l", "press ctrl+l") for x in low_lines) and any(x.startswith("type ") for x in low_lines):
+                pat = ("addr_search", None)
+            elif len(low_lines) == 1 and low_lines[0].startswith("click "):
+                parts = low_lines[0].split()
+                if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+                    pat = ("click", (int(parts[1]), int(parts[2])))
+            self._recent_patterns.append(pat)
+            del self._recent_patterns[:-6]
+            if pat[0] == "addr_search" and sum(1 for k, _ in self._recent_patterns if k == "addr_search") >= 4:
+                raise CommandFailure("检测到连续多次在地址栏重复搜索无实质进展，已自动停止。请确认搜索词或点击「继续执行」。")
+            if pat[0] == "click" and pat[1] is not None:
+                cx, cy = pat[1]
+                near = sum(
+                    1
+                    for k, pt in self._recent_patterns
+                    if k == "click" and pt is not None and abs(pt[0] - cx) <= 45 and abs(pt[1] - cy) <= 45
+                )
+                if near >= 4:
+                    raise CommandFailure("检测到在同一区域连续点击多次仍未生效，已自动停止。可手动点一下后点击「继续执行」。")
         self.previous = batch_key
         start = self.actions.count
         await self.actions.post(lines, frame)

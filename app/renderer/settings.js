@@ -38,9 +38,16 @@ const SPEED_PROFILES = [
   { val: 1, title: "极速", badge: "1024px · 0.6s", desc: "压缩截图边长并缩短等待，明显提升每轮速度。" },
 ];
 
-let voiceFilter = "all";
+let voiceFilter = ""; // "" = default installed only | "zh" | "multi" | "western"
+let ttsFilter = ""; // "" = default installed only | "zh" | "multi_spk" | "bilingual"
 let sttSearch = "";
 let ttsSearch = "";
+let sttRemoteItems = [];
+let ttsRemoteItems = [];
+let sttRemoteQuery = "";
+let ttsRemoteQuery = "";
+let sttSearchingRemote = false;
+let ttsSearchingRemote = false;
 
 const PANE_META = {
   models: { title: "模型与渠道", sub: "配置当前规划模型、思考强度，以及订阅账户与自定义渠道商" },
@@ -858,7 +865,7 @@ function formatBytes(n) {
 
 function renderVoice() {
   const s = state.settings;
-  const stt = s.stt || "sensevoice:small";
+  const stt = s.stt || "whisper:turbo";
   const isCustom = stt === "custom";
   const isLocalServer = stt === "whisper-local";
   const engineMode = isCustom ? "custom" : isLocalServer ? "whisper-local" : "builtin";
@@ -889,24 +896,24 @@ function renderVoice() {
         </div>
       </div>
 
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:10px;border-top:0.5px solid var(--hairline)">
-        <div class="row-info">
+      <div style="display:flex;flex-direction:column;gap:7px;padding-top:10px;border-top:0.5px solid var(--hairline)">
+        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <span class="row-title">转写引擎与国内镜像</span>
-          <span class="row-sub">支持本机多款离线 ONNX 模型（SenseVoice / Paraformer / Whisper / Parakeet / Canary），或自定义接口。</span>
+          <span class="subtle" style="font-size:11.5px">默认经国内镜像按需搜索/下载兼容 ONNX 模型，或切换自定义接口</span>
         </div>
-        <div class="row-actions">
-          <select id="selSttEngine" style="width:175px">
+        <div style="display:flex;align-items:center;gap:8px">
+          <select id="selSttEngine" style="width:175px;flex-shrink:0">
             <option value="builtin" ${engineMode === "builtin" ? "selected" : ""}>本机内置离线模型</option>
             <option value="whisper-local" ${engineMode === "whisper-local" ? "selected" : ""}>本机 Whisper 服务</option>
             <option value="custom" ${engineMode === "custom" ? "selected" : ""}>自定义 URL + API</option>
           </select>
-          <input type="text" id="inpHf" class="mono" style="width:170px" value="${esc(s.hf_endpoint || "https://hf-mirror.com")}" title="HuggingFace 镜像地址" />
+          <input type="text" id="inpHf" class="mono" style="flex:1;min-width:0" value="${esc(s.hf_endpoint || "https://hf-mirror.com")}" title="HuggingFace 镜像地址" />
         </div>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:10px;border-top:0.5px solid var(--hairline)">
         <div class="row-info">
           <span class="row-title">停顿抢跑转写（离线模型极速出字）</span>
-          <span class="row-sub">使用本机离线模型时，说完停顿 0.45 秒即在后台提前转写，松开快捷键秒出结果；云端收费接口不触发。</span>
+          <span class="row-sub">使用本机离线模型时，说完停顿 0.45 秒即在后台提前转写；若继续说话自动重转不截断。</span>
         </div>
         <label class="switch"><input type="checkbox" id="chkSpeculativeStt" ${s.speculative_stt !== false ? "checked" : ""}/><span></span></label>
       </div>
@@ -932,21 +939,20 @@ function renderVoice() {
     <div>
       <div class="sec-head">
         <span class="sec-title">离线语音识别模型库 (STT)</span>
-        <span class="subtle" id="voiceDownloadHint">支持按需下载、切换与删除释放空间</span>
+        <span class="subtle" id="voiceDownloadHint">默认仅显示已下载；点推荐或搜索可发现并下载更多模型</span>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px" id="sttFilterBar">
         ${[
-          ["all", "全部"],
           ["zh", "中文推荐"],
           ["multi", "多语种"],
           ["western", "欧美极速"],
-          ["installed", "已下载"],
         ]
           .map(([k, label]) => `<button class="btn btn-sm ${voiceFilter === k ? "btn-primary" : ""}" data-vfilter="${k}">${label}</button>`)
           .join("")}
-        <input type="text" id="inpSttSearch" placeholder="搜索 STT 模型（如 SenseVoice / Whisper / 中文）…" value="${esc(sttSearch)}" style="flex:1;min-width:170px;height:28px;font-size:12px" />
+        <input type="text" id="inpSttSearch" placeholder="搜索模型或输入 HF 仓库（回车搜镜像）…" value="${esc(sttSearch)}" style="flex:1;min-width:170px;height:28px;font-size:12px" />
+        <button class="btn btn-sm" id="btnSearchSttHf" ${sttSearchingRemote ? "disabled" : ""}>${sttSearchingRemote ? "搜索中…" : "搜镜像"}</button>
       </div>
-      <div class="card" id="localVoiceList">
+      <div class="card voice-scroll-card" id="localVoiceList">
         <div class="row"><span class="subtle">正在读取本机语音模型目录…</span></div>
       </div>
     </div>
@@ -954,7 +960,7 @@ function renderVoice() {
     <div>
       <div class="sec-head">
         <span class="sec-title">语音播报与离线 TTS 模型</span>
-        <span class="subtle" id="ttsDownloadHint">支持系统原生、离线神经语音下载与自定义接口</span>
+        <span class="subtle" id="ttsDownloadHint">默认仅显示已下载；点推荐或搜索可发现并下载更多音色</span>
       </div>
       <div class="card">
         <div class="row">
@@ -986,10 +992,10 @@ function renderVoice() {
                   ${voices.map((v) => `<option value="${esc(v.name)}" ${s.tts_voice === v.name ? "selected" : ""}>${esc(v.name)} (${esc(v.lang)})</option>`).join("")}
                 </select>
               </div>`
-            : ttsEngine === "local" && (s.tts_model || "") === "tts:vits-fanchen"
+            : ttsEngine === "local" && ["tts:vits-fanchen", "tts:vits-aishell3"].includes(s.tts_model || "")
               ? `<div class="row">
-                  <div class="row-info"><span class="row-title">说话人编号 (0–186)</span><span class="row-sub">VITS 凡尘内置 187 种中文音色</span></div>
-                  <input type="number" id="inpTtsSpeaker" min="0" max="186" value="${Number(s.tts_speaker || 0)}" style="width:90px" />
+                  <div class="row-info"><span class="row-title">说话人编号</span><span class="row-sub">当前模型支持多音色切换（0–${(s.tts_model || "") === "tts:vits-aishell3" ? 173 : 186}）</span></div>
+                  <input type="number" id="inpTtsSpeaker" min="0" max="${(s.tts_model || "") === "tts:vits-aishell3" ? 173 : 186}" value="${Number(s.tts_speaker || 0)}" style="width:90px" />
                 </div>`
               : ttsEngine === "custom"
                 ? `<div class="row"><div class="row-info"><span class="row-title">TTS Base URL</span></div>
@@ -1005,11 +1011,18 @@ function renderVoice() {
         }
       </div>
 
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;margin-bottom:6px">
-        <span class="subtle" style="font-size:12px">离线神经 TTS 模型库</span>
-        <input type="text" id="inpTtsSearch" placeholder="搜索 TTS 模型（如 Melo / VITS / 音色）…" value="${esc(ttsSearch)}" style="width:220px;height:28px;font-size:12px" />
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:10px;margin-bottom:8px" id="ttsFilterBar">
+        ${[
+          ["zh", "中文推荐"],
+          ["multi_spk", "多音色"],
+          ["bilingual", "中英双语"],
+        ]
+          .map(([k, label]) => `<button class="btn btn-sm ${ttsFilter === k ? "btn-primary" : ""}" data-tfilter="${k}">${label}</button>`)
+          .join("")}
+        <input type="text" id="inpTtsSearch" placeholder="搜索 TTS 模型或输入 HF 仓库（回车搜镜像）…" value="${esc(ttsSearch)}" style="flex:1;min-width:170px;height:28px;font-size:12px" />
+        <button class="btn btn-sm" id="btnSearchTtsHf" ${ttsSearchingRemote ? "disabled" : ""}>${ttsSearchingRemote ? "搜索中…" : "搜镜像"}</button>
       </div>
-      <div class="card" id="localTtsList">
+      <div class="card voice-scroll-card" id="localTtsList">
         <div class="row"><span class="subtle">正在读取离线 TTS 模型目录…</span></div>
       </div>
     </div>
@@ -1030,7 +1043,7 @@ function renderVoice() {
   $("selLang").onchange = (e) => saveSettings({ voice_language: e.target.value });
   $("selSttEngine").onchange = (e) => {
     const v = e.target.value;
-    saveSettings({ stt: v === "builtin" ? "sensevoice:small" : v });
+    saveSettings({ stt: v === "builtin" ? "whisper:turbo" : v });
   };
   $("inpHf").onchange = (e) => saveSettings({ hf_endpoint: e.target.value.trim() || "https://hf-mirror.com" });
   if ($("inpSttUrl")) $("inpSttUrl").onchange = (e) => saveSettings({ stt_url: e.target.value.trim() });
@@ -1048,22 +1061,57 @@ function renderVoice() {
   $("rngTtsRate").onchange = (e) => saveSettings({ tts_rate: Number(e.target.value) });
   $("sttFilterBar").querySelectorAll("[data-vfilter]").forEach((btn) => {
     btn.onclick = () => {
-      voiceFilter = btn.dataset.vfilter;
+      const k = btn.dataset.vfilter;
+      voiceFilter = voiceFilter === k ? "" : k;
+      renderVoice();
+    };
+  });
+  $("ttsFilterBar").querySelectorAll("[data-tfilter]").forEach((btn) => {
+    btn.onclick = () => {
+      const k = btn.dataset.tfilter;
+      ttsFilter = ttsFilter === k ? "" : k;
       renderVoice();
     };
   });
   let lastVoiceInfo = null;
+  const runRemoteSearch = async (kind) => {
+    const q = (kind === "tts" ? ttsSearch : sttSearch).trim();
+    if (!q) return;
+    $("saveError").textContent = "";
+    if (kind === "tts") { ttsSearchingRemote = true; ttsRemoteQuery = q; }
+    else { sttSearchingRemote = true; sttRemoteQuery = q; }
+    const btn = $(kind === "tts" ? "btnSearchTtsHf" : "btnSearchSttHf");
+    if (btn) { btn.disabled = true; btn.textContent = "搜索中…"; }
+    try {
+      const res = await post("/api/voice/search", { kind, query: q });
+      if (kind === "tts") ttsRemoteItems = res.items || [];
+      else sttRemoteItems = res.items || [];
+    } catch (err) {
+      $("saveError").textContent = `镜像搜索失败：${err.message}`;
+    } finally {
+      if (kind === "tts") ttsSearchingRemote = false;
+      else sttSearchingRemote = false;
+      if (btn) { btn.disabled = false; btn.textContent = "搜镜像"; }
+      if (lastVoiceInfo) paintVoiceCatalogs(lastVoiceInfo);
+    }
+  };
+  if ($("btnSearchSttHf")) $("btnSearchSttHf").onclick = () => runRemoteSearch("stt");
+  if ($("btnSearchTtsHf")) $("btnSearchTtsHf").onclick = () => runRemoteSearch("tts");
   if ($("inpSttSearch")) {
     $("inpSttSearch").oninput = (e) => {
       sttSearch = e.target.value;
+      if (!sttSearch.trim()) { sttRemoteItems = []; sttRemoteQuery = ""; }
       if (lastVoiceInfo) paintVoiceCatalogs(lastVoiceInfo);
     };
+    $("inpSttSearch").onkeydown = (e) => { if (e.key === "Enter") runRemoteSearch("stt"); };
   }
   if ($("inpTtsSearch")) {
     $("inpTtsSearch").oninput = (e) => {
       ttsSearch = e.target.value;
+      if (!ttsSearch.trim()) { ttsRemoteItems = []; ttsRemoteQuery = ""; }
       if (lastVoiceInfo) paintVoiceCatalogs(lastVoiceInfo);
     };
+    $("inpTtsSearch").onkeydown = (e) => { if (e.key === "Enter") runRemoteSearch("tts"); };
   }
   $("btnTestVoice").onclick = async () => {
     const btn = $("btnTestVoice");
@@ -1115,16 +1163,38 @@ function renderVoice() {
         else ttsHint.textContent = "支持系统原生、离线神经语音下载与自定义接口";
       }
 
+      const matchCat = (m, f) => !f || String(m.category || "").split(",").map((x) => x.trim()).includes(f);
+      const sortModels = (arr, curId, dlModel, dlStatus) =>
+        arr.slice().sort((a, b) => {
+          const rank = (m) => {
+            if (m.id === curId && m.installed) return 0;
+            if (dlStatus === "downloading" && dlModel === m.id) return 1;
+            if (m.installed) return 2;
+            return m.remote ? 4 : 3;
+          };
+          return rank(a) - rank(b);
+        });
+
       const sttBox = $("localVoiceList");
       if (sttBox) {
         const q = sttSearch.trim().toLowerCase();
-        const list = (info.stt_catalog || []).filter((m) => {
-          if (voiceFilter === "installed" && !m.installed) return false;
-          if (voiceFilter !== "all" && voiceFilter !== "installed" && m.category !== voiceFilter) return false;
-          if (!q) return true;
-          return `${m.id} ${m.title} ${m.tag || ""} ${m.desc || ""} ${m.engine || ""}`.toLowerCase().includes(q);
-        });
-        const curStt = state.settings.stt || "sensevoice:small";
+        const curStt = state.settings.stt || "whisper:turbo";
+        const base = info.stt_catalog || [];
+        const seenIds = new Set(base.map((m) => m.id));
+        const merged = q && sttRemoteQuery.toLowerCase() === q
+          ? [...base, ...sttRemoteItems.filter((r) => !seenIds.has(r.id))]
+          : base;
+        let list;
+        if (!voiceFilter && !q) {
+          list = merged.filter((m) => m.installed || (dl.status === "downloading" && dl.model === m.id));
+        } else {
+          list = merged.filter((m) => {
+            if (voiceFilter && !m.remote && !matchCat(m, voiceFilter)) return false;
+            if (!q) return true;
+            return `${m.id} ${m.repo || ""} ${m.title} ${m.tag || ""} ${m.desc || ""} ${m.engine || ""}`.toLowerCase().includes(q);
+          });
+        }
+        list = sortModels(list, curStt, dl.model, dl.status);
         sttBox.innerHTML = list.length
           ? list
               .map((m) => {
@@ -1159,7 +1229,7 @@ function renderVoice() {
                   </div>`;
               })
               .join("")
-          : `<div class="row"><span class="subtle">当前筛选下暂无模型。</span></div>`;
+          : `<div class="row"><span class="subtle">${!voiceFilter && !q ? "当前尚未下载离线 STT 模型，点击上方推荐分类或输入关键词 / 回车搜镜像即可下载。" : "未找到匹配模型，可按回车或点「搜镜像」从国内镜像检索更多兼容 ONNX 仓库。"}</span></div>`;
 
         sttBox.querySelectorAll("[data-stt-use]").forEach((b) => {
           b.onclick = () => saveSettings({ stt: b.dataset.sttUse });
@@ -1188,12 +1258,24 @@ function renderVoice() {
       const ttsBox = $("localTtsList");
       if (ttsBox) {
         const tq = ttsSearch.trim().toLowerCase();
-        const list = (info.tts_catalog || []).filter((m) => {
-          if (!tq) return true;
-          return `${m.id} ${m.title} ${m.tag || ""} ${m.desc || ""}`.toLowerCase().includes(tq);
-        });
         const curTtsEng = state.settings.tts_engine || "system";
         const curTts = state.settings.tts_model || "tts:melo-zh-en";
+        const baseTts = info.tts_catalog || [];
+        const seenTts = new Set(baseTts.map((m) => m.id));
+        const mergedTts = tq && ttsRemoteQuery.toLowerCase() === tq
+          ? [...baseTts, ...ttsRemoteItems.filter((r) => !seenTts.has(r.id))]
+          : baseTts;
+        let list;
+        if (!ttsFilter && !tq) {
+          list = mergedTts.filter((m) => m.installed || (ttsDl.status === "downloading" && ttsDl.model === m.id));
+        } else {
+          list = mergedTts.filter((m) => {
+            if (ttsFilter && !m.remote && !matchCat(m, ttsFilter)) return false;
+            if (!tq) return true;
+            return `${m.id} ${m.repo || ""} ${m.title} ${m.tag || ""} ${m.desc || ""}`.toLowerCase().includes(tq);
+          });
+        }
+        list = sortModels(list, curTtsEng === "local" ? curTts : "", ttsDl.model, ttsDl.status);
         ttsBox.innerHTML = list.length
           ? list
               .map((m) => {
@@ -1227,7 +1309,7 @@ function renderVoice() {
                   </div>`;
               })
               .join("")
-          : `<div class="row"><span class="subtle">暂无离线 TTS 模型。</span></div>`;
+          : `<div class="row"><span class="subtle">${!ttsFilter && !tq ? "当前尚未下载离线 TTS 模型，点击上方推荐分类或输入关键词 / 回车搜镜像即可下载。" : "未找到匹配 TTS 模型，可按回车或点「搜镜像」从国内镜像检索更多兼容模型。"}</span></div>`;
 
         ttsBox.querySelectorAll("[data-tts-use]").forEach((b) => {
           b.onclick = () => saveSettings({ tts_engine: "local", tts_model: b.dataset.ttsUse });
