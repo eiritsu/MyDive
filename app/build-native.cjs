@@ -16,6 +16,101 @@ function run(command, args) {
   if (proc.status !== 0) throw Error("Runtime build or validation failed");
 }
 
+const MACHO_MAGICS = new Set([0xcffaedfe, 0xcefaedfe, 0xcafebabe, 0xfeedfacf, 0xfecaedfe, 0xbebafeca]);
+function isMachO(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size < 4) return false;
+    const fd = fs.openSync(filePath, "r");
+    const buf = Buffer.alloc(4);
+    try { fs.readSync(fd, buf, 0, 4, 0); } finally { fs.closeSync(fd); }
+    return MACHO_MAGICS.has(buf.readUInt32LE(0)) || MACHO_MAGICS.has(buf.readUInt32BE(0));
+  } catch {
+    return false;
+  }
+}
+
+function walkMachOs(dir) {
+  const out = [];
+  const stack = [dir];
+  while (stack.length) {
+    const cur = stack.pop();
+    for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) stack.push(full);
+      else if (ent.isFile() && isMachO(full)) out.push(full);
+    }
+  }
+  out.sort((a, b) => b.split(path.sep).length - a.split(path.sep).length || a.localeCompare(b));
+  return out;
+}
+
+function buildEntitlements(workDir, basePlistPath, addDisableLibVal) {
+  let xml = basePlistPath && fs.existsSync(basePlistPath)
+    ? fs.readFileSync(basePlistPath, "utf8")
+    : `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n</dict>\n</plist>\n`;
+  if (addDisableLibVal && !xml.includes("com.apple.security.cs.disable-library-validation")) {
+    xml = xml.replace("</dict>", "  <key>com.apple.security.cs.disable-library-validation</key>\n  <true/>\n</dict>");
+  }
+  const dest = path.join(workDir, path.basename(basePlistPath || "runtime.entitlements.plist") + (addDisableLibVal ? ".adhoc" : ""));
+  fs.writeFileSync(dest, xml, "utf8");
+  return dest;
+}
+
+function signMacInsideOut(application, runtimeTree, workDir) {
+  let identity = process.env.MYDIVE_CODESIGN_IDENTITY || "";
+  if (!identity) {
+    const found = spawnSync("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"], { encoding: "utf8" });
+    const text = found.stdout || "";
+    const m = text.match(/"(MyDive Local Sign[^"]*|Developer ID Application:[^"]*)"/);
+    identity = m ? m[1] : "-";
+  }
+  const adhoc = identity === "-";
+  const signer = "/usr/bin/codesign";
+  const baseArgs = ["--force", "--options", "runtime", "--sign", identity, adhoc ? "--timestamp=none" : "--timestamp"];
+  const appEnts = buildEntitlements(workDir, path.join(__dirname, "entitlements.mac.plist"), adhoc);
+  const pyEnts = buildEntitlements(workDir, null, adhoc);
+
+  console.log(`Signing MyDive.app inside-out (identity: ${identity}, hardened runtime)`);
+
+  // 1. Bundled Python runtime: sign all nested .so/.dylib deepest-first, then python3.12.
+  const runtimeMachOs = walkMachOs(runtimeTree);
+  const runtimeExes = runtimeMachOs.filter((p) => path.basename(path.dirname(p)) === "bin");
+  const runtimeLibs = runtimeMachOs.filter((p) => path.basename(path.dirname(p)) !== "bin");
+  for (let i = 0; i < runtimeLibs.length; i += 64) {
+    run(signer, [...baseArgs, ...runtimeLibs.slice(i, i + 64)]);
+  }
+  if (runtimeExes.length) {
+    run(signer, [...baseArgs, "--entitlements", pyEnts, ...runtimeExes]);
+  }
+
+  // 2. Electron Frameworks & Helper apps: nested binaries/dylibs -> frameworks -> helpers.
+  const fwDir = path.join(application, "Contents", "Frameworks");
+  if (fs.existsSync(fwDir)) {
+    const fwEntries = fs.readdirSync(fwDir);
+    for (const name of fwEntries) {
+      if (!name.endsWith(".framework")) continue;
+      const fwPath = path.join(fwDir, name);
+      const fwBinName = name.slice(0, -".framework".length);
+      const inner = walkMachOs(fwPath).filter((p) => path.basename(p) !== fwBinName);
+      for (let i = 0; i < inner.length; i += 64) {
+        run(signer, [...baseArgs, ...inner.slice(i, i + 64)]);
+      }
+      run(signer, [...baseArgs, fwPath]);
+    }
+    for (const name of fwEntries) {
+      if (!name.endsWith(".app")) continue;
+      run(signer, [...baseArgs, "--entitlements", appEnts, path.join(fwDir, name)]);
+    }
+  }
+
+  // 3. Outer MyDive.app bundle itself (no deprecated --deep).
+  run(signer, [...baseArgs, "--entitlements", appEnts, application]);
+  run(signer, ["--verify", "--strict", "--deep", '-R=identifier "ai.mydive.app"', application]);
+  console.log(`Signed ${runtimeLibs.length} runtime libs, ${runtimeExes.length} runtime bins, and MyDive.app`);
+}
+
 async function main() {
   if (!(windows && process.arch === "x64" || process.platform === "darwin" && process.arch === "arm64")) {
     throw Error("Build on the native Windows x64 or macOS arm64 host");
@@ -46,26 +141,11 @@ async function main() {
       const res = path.join(appOutDir, windows ? "resources" : "MyDive.app/Contents/Resources");
       const tree = path.join(res, "runtime");
       fs.accessSync(path.join(tree, site, "mydive/tested_models.json"));
+      if (!windows) {
+        signMacInsideOut(path.join(appOutDir, "MyDive.app"), tree, work);
+      }
       run(path.join(tree, exe), ["-I", "-B", "-X", "utf8", "-c",
         "import mydive.cli, mydive.desktop_api, onnxruntime, sys, pathlib; assert pathlib.Path(mydive.cli.__file__).is_relative_to(sys.prefix)"]);
-      if (!windows) {
-        // Prefer an explicit or local Code Signing certificate so macOS TCC
-        // permissions survive rebuilds; fall back to ad-hoc "-" when none exists.
-        let identity = process.env.MYDIVE_CODESIGN_IDENTITY || "";
-        if (!identity) {
-          const found = spawnSync("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"], { encoding: "utf8" });
-          const text = found.stdout || "";
-          const m = text.match(/"(MyDive Local Sign[^"]*|Developer ID Application:[^"]*)"/);
-          identity = m ? m[1] : "-";
-        }
-        const application = path.join(appOutDir, "MyDive.app");
-        const signer = "/usr/bin/codesign";
-        const sign = ["--force", "--sign", identity, "--timestamp=none"];
-        console.log("Signing MyDive.app with identity:", identity);
-        run(signer, [...sign, "--identifier", "ai.mydive.app.runtime", path.join(tree, exe)]);
-        run(signer, [...sign, "--deep", application]);
-        run(signer, ["--verify", "--strict", "--deep", '-R=identifier "ai.mydive.app"', application]);
-      }
     };
     console.log((await build(options)).join("\n"));
   } finally {

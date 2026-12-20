@@ -1,5 +1,6 @@
-const { app, BrowserWindow, Tray, Menu, clipboard, globalShortcut, ipcMain, nativeImage, screen, session, shell, systemPreferences } = require("electron");
-const { spawn } = require("child_process");
+const { app, BrowserWindow, Tray, Menu, clipboard, desktopCapturer, globalShortcut, ipcMain, nativeImage, screen, session, shell, systemPreferences } = require("electron");
+const { execFile, spawn } = require("child_process");
+const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
@@ -25,6 +26,105 @@ let buddyPos = { x: 0, y: 0 };
 const setupFile = path.join(app.getPath("userData"), "setup-v1.json");
 let bridgeProc = null;
 let isQuitting = false;
+let captureServer = null;
+let captureURL = "";
+const captureToken = crypto.randomBytes(16).toString("hex");
+function setOwnWindowsProtection(protect) {
+  if (!IS_MAC) return;
+  for (const win of [popoverWin, overlayWin, settingsWin]) {
+    try {
+      if (win && !win.isDestroyed() && win._mydiveProtected !== protect) {
+        win.setContentProtection(protect);
+        win._mydiveProtected = protect;
+      }
+    } catch {}
+  }
+}
+
+function getSourcesWithTimeout(opts, timeoutMs = 4000) {
+  return Promise.race([
+    desktopCapturer.getSources(opts),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("desktopCapturer timed out")), timeoutMs)),
+  ]);
+}
+
+function ensureCaptureServer() {
+  if (!IS_MAC) return Promise.resolve("");
+  if (captureURL) return Promise.resolve(captureURL);
+  return new Promise((resolve) => {
+    const srv = http.createServer(async (req, res) => {
+      if (req.headers["x-mydive-token"] !== captureToken) {
+        res.writeHead(403);
+        res.end("forbidden");
+        return;
+      }
+      const parsed = new URL(req.url || "/", "http://127.0.0.1");
+      if (parsed.pathname === "/status") {
+        let scr = "unknown";
+        let acc = "unknown";
+        try { scr = systemPreferences.getMediaAccessStatus("screen"); } catch {}
+        try { acc = systemPreferences.isTrustedAccessibilityClient(false) ? "granted" : "denied"; } catch {}
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ screen: scr, accessibility: acc }));
+        return;
+      }
+      if (parsed.pathname === "/capture") {
+        try {
+          const displayId = parsed.searchParams.get("display_id") || "";
+          const w = Math.max(64, Math.min(3840, Number(parsed.searchParams.get("w")) || 1280));
+          const h = Math.max(64, Math.min(2160, Number(parsed.searchParams.get("h")) || 800));
+          const excludeOwn = parsed.searchParams.get("exclude_own") !== "0";
+          setOwnWindowsProtection(excludeOwn);
+          const sources = await getSourcesWithTimeout(
+            { types: ["screen"], thumbnailSize: { width: w, height: h }, fetchWindowIcons: false },
+            4000,
+          );
+          const chosen = (displayId && sources.find((s) => String(s.display_id) === String(displayId))) || sources[0];
+          if (!chosen || chosen.thumbnail.isEmpty()) {
+            res.writeHead(503);
+            res.end("no screen capture available (check Screen Recording permission)");
+            return;
+          }
+          const jpg = chosen.thumbnail.toJPEG(92);
+          res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": jpg.length });
+          res.end(jpg);
+        } catch (err) {
+          res.writeHead(500);
+          res.end(String(err?.message || err || "capture error"));
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    srv.on("error", () => resolve(""));
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      captureServer = srv;
+      captureURL = addr && typeof addr === "object" ? `http://127.0.0.1:${addr.port}` : "";
+      resolve(captureURL);
+    });
+  });
+}
+
+function macBundlePath() {
+  if (!IS_MAC || !app.isPackaged) return "";
+  return path.resolve(process.execPath, "..", "..", "..");
+}
+
+function inspectMacInstallEnv() {
+  if (!IS_MAC || !app.isPackaged) return Promise.resolve(null);
+  const bundlePath = macBundlePath();
+  const homeApps = path.join(app.getPath("home"), "Applications") + path.sep;
+  const translocated = bundlePath.includes("/AppTranslocation/");
+  const fromDmg = bundlePath.startsWith("/Volumes/");
+  const notInApplications = !bundlePath.startsWith("/Applications/") && !bundlePath.startsWith(homeApps);
+  return new Promise((resolve) => {
+    execFile("/usr/bin/xattr", ["-p", "com.apple.quarantine", bundlePath], { timeout: 1500 }, (err) => {
+      resolve({ bundlePath, translocated, fromDmg, notInApplications, quarantined: !err });
+    });
+  });
+}
 
 function readRuntimeConfig() {
   try {
@@ -107,6 +207,7 @@ function ensureBridge() {
 async function startBridge() {
   if (await checkBridgeAlive()) return { ok: true };
   if (isQuitting) return { ok: false, reason: "exit" };
+  const capUrl = await ensureCaptureServer();
   const { exe, pythonPath, bundled } = findPythonAndSrc();
   if (bundled && !fs.existsSync(exe)) return { ok: false, reason: "missing" };
   let reason = "exit";
@@ -119,6 +220,10 @@ async function startBridge() {
       env.MYDIVE_BUNDLED = "1";
     } else {
       env.PYTHONPATH = [pythonPath, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
+    }
+    if (capUrl) {
+      env.MYDIVE_CAPTURE_URL = capUrl;
+      env.MYDIVE_CAPTURE_TOKEN = captureToken;
     }
     const args = bundled ? ["-I", "-B", "-X", "utf8"] : [];
     args.push("-u", "-m", "mydive.cli", "desktop-bridge", "--port", String(BRIDGE_PORT));
@@ -465,7 +570,7 @@ ipcMain.handle("finish-setup", (event, skipped, nextTab) => {
 const privacyPages = {
   screen: "Privacy_ScreenCapture", accessibility: "Privacy_Accessibility", microphone: "Privacy_Microphone",
 };
-ipcMain.handle("mac-permissions", (event) => {
+ipcMain.handle("mac-permissions", async (event) => {
   if (!IS_MAC || ![setupWin?.webContents, settingsWin?.webContents].includes(event.sender)) return {};
   const state = { screen: "unknown", accessibility: "unknown" };
   try { state.screen = systemPreferences.getMediaAccessStatus("screen"); } catch {}
@@ -473,6 +578,7 @@ ipcMain.handle("mac-permissions", (event) => {
     const trusted = systemPreferences.isTrustedAccessibilityClient(false);
     if (typeof trusted === "boolean") state.accessibility = trusted ? "granted" : "denied";
   } catch {}
+  try { state.env = await inspectMacInstallEnv(); } catch {}
   return state;
 });
 ipcMain.handle("mic-status", () => (IS_MAC || IS_WIN) ? systemPreferences.getMediaAccessStatus("microphone") : "unsupported");
@@ -492,7 +598,41 @@ ipcMain.handle("permission-action", async (event, kind) => {
     await systemPreferences.askForMediaAccess(kind);
     return;
   }
+  if (kind === "screen" && systemPreferences.getMediaAccessStatus("screen") !== "granted") {
+    // Register MyDive.app in macOS TCC Screen & System Audio Recording list before opening settings.
+    try {
+      await getSourcesWithTimeout({ types: ["screen"], thumbnailSize: { width: 1, height: 1 }, fetchWindowIcons: false }, 2000);
+    } catch {}
+  }
+  if (kind === "accessibility") {
+    try {
+      if (!systemPreferences.isTrustedAccessibilityClient(false)) {
+        systemPreferences.isTrustedAccessibilityClient(true);
+      }
+    } catch {}
+  }
   await shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?${privacyPages[kind]}`);
+});
+ipcMain.handle("relaunch-app", async (event) => {
+  if (![setupWin?.webContents, settingsWin?.webContents, popoverWin?.webContents].includes(event.sender)) return false;
+  isQuitting = true;
+  if (bridgeProc) {
+    const proc = bridgeProc;
+    bridgeProc = null;
+    try { proc.kill("SIGTERM"); } catch {}
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 450);
+      proc.once("close", () => { clearTimeout(t); resolve(); });
+    });
+  }
+  if (captureServer) {
+    try { captureServer.close(); } catch {}
+    captureServer = null;
+    captureURL = "";
+  }
+  app.relaunch();
+  app.exit(0);
+  return true;
 });
 ipcMain.on("open-settings", (_e, tab) => openSettings(tab || "models"));
 ipcMain.on("show-popover", () => {
@@ -569,5 +709,10 @@ app.on("before-quit", () => {
   if (bridgeProc) {
     bridgeProc.kill();
     bridgeProc = null;
+  }
+  if (captureServer) {
+    try { captureServer.close(); } catch {}
+    captureServer = null;
+    captureURL = "";
   }
 });

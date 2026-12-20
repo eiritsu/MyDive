@@ -186,4 +186,7 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
 .permission .btn { min-width: 62px; }
 .tile { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 8px; color: var(--accent); background: var(--accent-soft); flex-shrink: 0; }
 .perm-note { margin-top: 8px; font-size: 11.5px; color: var(--ink2); }
-.perm-refresh { background: transparent; border: 0; color: var(--accent); margin-left: 6px; font-size: 11.5px; }
+.perm-refresh { background: transparent; border: 0; color: var(--accent); margin-left: 6px; font-size: 11.5px; cursor: pointer; }
+.perm-warn { margin-bottom: 10px; padding: 10px 12px; border-radius: 10px; border: 0.5px solid var(--hairline-strong); background: var(--surface); color: var(--ink); font-size: 11.5px; line-height: 1.5; }
+.perm-warn-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.perm-warn-row code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; padding: 4px 8px; border-radius: 6px; background: var(--bg); color: var(--ink2); }

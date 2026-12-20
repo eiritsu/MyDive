@@ -69,17 +69,19 @@ function mountPermissions(host, meta) {
   ];
   const appName = meta.packaged ? "MyDive" : "Electron";
   const note = mac
-    ? `在「隐私与安全性」中允许 ${appName}，然后从菜单栏彻底退出并重新打开。若升级后仍未生效，请移除旧条目，再点「＋」添加「应用程序」中的当前版本。`
+    ? `在「隐私与安全性 → 屏幕与系统音频录制 / 辅助功能」中允许 ${appName}，完成后请点击右侧按钮彻底重启应用生效。若升级后仍提示未授权，请先移除旧条目再点「＋」添加「应用程序」中的当前版本。`
     : "屏幕和键鼠访问由系统管理。真实键鼠操作还需在「常规」中单独允许。";
   host.classList.add("permissions");
-  host.innerHTML = `<div class="perm-list">${rows.map(([kind, label, detail]) => `
+  host.innerHTML = `<div class="perm-warn" hidden></div>
+    <div class="perm-list">${rows.map(([kind, label, detail]) => `
     <div class="permission" data-perm="${kind}">
       <span class="tile">${icon(kind)}</span>
       <div class="spacer"><b>${label}</b><small>检查中</small><div class="muted">${detail}</div></div>
       <button class="btn btn-sm" disabled aria-label="管理${label}">检查中</button>
     </div>`).join("")}</div>
-    <div class="perm-note">${note}<button class="perm-refresh">重新检查</button></div>
+    <div class="perm-note">${note}<button class="perm-refresh">重新检查</button>${mac ? `<button class="perm-refresh perm-relaunch">重启应用生效</button>` : ""}</div>
     <div role="status" class="error"></div>`;
+  const warn = host.querySelector(".perm-warn");
   const error = host.querySelector(".error");
   const controller = new AbortController();
   let revision = 0;
@@ -89,11 +91,30 @@ function mountPermissions(host, meta) {
     const request = ++revision;
     const status = await permissionStatus().catch(() => ({ owner: {} }));
     if (controller.signal.aborted || request !== revision) return;
+    const env = mac ? status.owner?.env : null;
+    if (warn && env && (env.translocated || env.fromDmg || env.quarantined)) {
+      const targetApp = env.notInApplications ? "/Applications/MyDive.app" : env.bundlePath;
+      const fixCmd = `xattr -cr "${targetApp}" && tccutil reset ScreenCapture ai.mydive.app`;
+      const reasons = [];
+      if (env.fromDmg || env.translocated) reasons.push("当前未从「应用程序」目录运行（或处于系统随机隔离路径）");
+      if (env.quarantined) reasons.push("检测到外部下载隔离属性（com.apple.quarantine）");
+      warn.hidden = false;
+      warn.innerHTML = `<div><b>检测到可能导致重启后重复弹窗的环境问题：</b>${esc(reasons.join("，"))}。请先将 MyDive 拖入「应用程序」文件夹，并在终端执行一次清理命令后重开：</div>
+        <div class="perm-warn-row"><code>${esc(fixCmd)}</code><button class="btn btn-sm perm-copy-fix">复制命令</button></div>`;
+      warn.querySelector(".perm-copy-fix").onclick = async (ev) => {
+        await window.mydive.copyText(fixCmd);
+        ev.currentTarget.textContent = "已复制";
+        setTimeout(() => { if (ev.currentTarget) ev.currentTarget.textContent = "复制命令"; }, 1600);
+      };
+    } else if (warn) {
+      warn.hidden = true;
+      warn.innerHTML = "";
+    }
     const unavailable = mac && !status.screen;
     const mismatch = mac && ["screen", "accessibility"].some((key) =>
       status.owner[key] === "granted" && status[key] === "denied");
     error.textContent = unavailable ? "本地服务尚未就绪，暂时查不到执行权限。"
-      : mismatch ? "主程序已获授权，但执行服务尚未生效，请彻底退出并重启 MyDive。" : "";
+      : mismatch ? "主程序已获授权，但执行服务尚未生效，请点击「重启应用生效」完成刷新。" : "";
     clearTimeout(retryTimer);
     if (unavailable && request < 10) retryTimer = setTimeout(refresh, 1500);
     host.querySelectorAll("[data-perm]").forEach((row) => {
@@ -122,6 +143,10 @@ function mountPermissions(host, meta) {
     });
   }
   host.querySelector(".perm-refresh").onclick = refresh;
+  const relaunchBtn = host.querySelector(".perm-relaunch");
+  if (relaunchBtn) {
+    relaunchBtn.onclick = () => window.mydive.relaunch();
+  }
   window.addEventListener("focus", refresh, { signal: controller.signal });
   refresh();
   return () => { controller.abort(); clearTimeout(retryTimer); };

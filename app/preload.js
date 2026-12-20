@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld("mydive", {
   ensureMic: () => ipcRenderer.invoke("ensure-mic"),
   setRecording: (active) => ipcRenderer.send("set-recording", Boolean(active)),
   permissionAction: (kind) => ipcRenderer.invoke("permission-action", kind),
+  relaunch: () => ipcRenderer.invoke("relaunch-app"),
   openSettings: (tab) => ipcRenderer.send("open-settings", tab),
   showPopover: () => ipcRenderer.send("show-popover"),
   hidePopover: () => ipcRenderer.send("hide-popover"),

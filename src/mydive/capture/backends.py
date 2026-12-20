@@ -8,9 +8,13 @@
 
 from __future__ import annotations
 
+import http.client
+import io
+import os
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 from PIL import Image
 
@@ -138,6 +142,43 @@ class MSSBackend:
         return downscale(img, max_edge)
 
 
+class ElectronCaptureBackend:
+    """Capture displays via the Electron main process (ai.mydive.app) on macOS
+    so ScreenCaptureKit/TCC always attributes capture to the .app bundle."""
+
+    name = "electron"
+
+    def __init__(self, exclude_bundle_ids: list[str] | None = None):
+        url = os.environ.get("MYDIVE_CAPTURE_URL", "").strip()
+        if not url:
+            raise CaptureError("MYDIVE_CAPTURE_URL not set")
+        parsed = urlsplit(url)
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or 80
+        self._token = os.environ.get("MYDIVE_CAPTURE_TOKEN", "").strip()
+        self.exclude = bool(exclude_bundle_ids)
+
+    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+        w, h = fit_size(int(display.width_pt * display.scale), int(display.height_pt * display.scale), max_edge)
+        qs = f"/capture?display_id={int(display.display_id)}&w={w}&h={h}&exclude_own={1 if self.exclude else 0}"
+        headers = {"X-MyDive-Token": self._token} if self._token else {}
+        conn = http.client.HTTPConnection(self._host, self._port, timeout=5.0)
+        try:
+            conn.request("GET", qs, headers=headers)
+            res = conn.getresponse()
+            body = res.read()
+        except Exception as exc:
+            raise CaptureError(f"electron capture failed: {exc}") from exc
+        finally:
+            conn.close()
+        if res.status != 200 or not body:
+            detail = body.decode("utf-8", errors="ignore").strip() if body else f"HTTP {res.status}"
+            raise CaptureError(detail or f"electron capture HTTP {res.status}")
+        img = Image.open(io.BytesIO(body))
+        img.load()
+        return img.convert("RGB")
+
+
 def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = None):
     errors = []
     if sys.platform == "win32":
@@ -147,6 +188,11 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
         if prefer == "auto":
             prefer = "mss"
+    if sys.platform == "darwin" and prefer in ("auto", "electron") and os.environ.get("MYDIVE_CAPTURE_URL"):
+        try:
+            return ElectronCaptureBackend(exclude_bundle_ids)
+        except Exception as exc:
+            errors.append(f"electron: {exc}")
     if prefer in ("auto", "sck", "screencapturekit"):
         try:
             return SCKBackend(exclude_bundle_ids)

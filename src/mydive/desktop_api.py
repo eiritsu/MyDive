@@ -225,12 +225,39 @@ def _permission_status(module: str, name: str) -> str:
     return "unknown"
 
 
+def _electron_permission_status() -> dict[str, str] | None:
+    url = os.environ.get("MYDIVE_CAPTURE_URL", "").strip()
+    if not url:
+        return None
+    import urllib.request
+
+    token = os.environ.get("MYDIVE_CAPTURE_TOKEN", "").strip()
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/status",
+        headers={"X-MyDive-Token": token} if token else {},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict):
+            return {k: str(v) for k, v in data.items()}
+    except Exception:
+        return None
+    return None
+
+
 def desktop_permissions(*, check_accessibility: bool = True) -> dict[str, str]:
     """Silent probes in the process that actually captures and posts events."""
     if sys.platform != "darwin":
         return {"screen": "unsupported", "accessibility": "unsupported"}
+    host = _electron_permission_status()
+    screen = (
+        host["screen"]
+        if host and host.get("screen") in ("granted", "denied", "not-determined", "restricted")
+        else _permission_status("Quartz", "CGPreflightScreenCaptureAccess")
+    )
     return {
-        "screen": _permission_status("Quartz", "CGPreflightScreenCaptureAccess"),
+        "screen": screen,
         "accessibility": (
             _permission_status("ApplicationServices", "AXIsProcessTrusted")
             if check_accessibility else "unknown"
@@ -241,12 +268,12 @@ def desktop_permissions(*, check_accessibility: bool = True) -> dict[str, str]:
 def _preflight(live: bool) -> None:
     permissions = desktop_permissions(check_accessibility=live)
     missing = []
-    if permissions["screen"] == "denied":
+    if permissions["screen"] in ("denied", "not-determined", "restricted"):
         missing.append("屏幕录制")
     if live and permissions["accessibility"] == "denied":
         missing.append("辅助功能")
     if missing:
-        raise ValueError(f"请在 macOS 系统设置的“隐私与安全性”中为桌面桥进程开启{'、'.join(missing)}权限。")
+        raise ValueError(f"请在 macOS 系统设置的“隐私与安全性”中为 MyDive 开启{'、'.join(missing)}权限，并重启 MyDive。")
 
 
 class DesktopRuntime:
@@ -880,28 +907,22 @@ class DesktopRuntime:
             disp_idx = int(args.get("display") or settings.get("display") or 1)
             display = pick_display(disp_idx)
             img = None
-            if sys.platform == "darwin":
-                tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
-                tmp.close()
+            exclude = [] if settings.get("let_model_see") else ["ai.mydive.app"]
+            for pref in ("auto", "mss"):
                 try:
-                    cmd_sc = ["/usr/sbin/screencapture", "-x", "-D", str(max(1, disp_idx)), "-t", "jpg", tmp.name]
-                    r = subprocess.run(cmd_sc, capture_output=True, timeout=4)
-                    if r.returncode != 0:
-                        r = subprocess.run(["/usr/sbin/screencapture", "-x", "-t", "jpg", tmp.name], capture_output=True, timeout=4)
-                    if r.returncode == 0:
-                        loaded = Image.open(tmp.name)
-                        loaded.load()
-                        img = downscale(loaded.convert("RGB"), 1280)
-                finally:
-                    Path(tmp.name).unlink(missing_ok=True)
+                    backend = make_backend(pref, exclude if pref == "auto" else None)
+                    try:
+                        img = backend.grab(display, 1280)
+                    finally:
+                        close = getattr(backend, "close", None)
+                        if callable(close):
+                            close()
+                    if img is not None:
+                        break
+                except Exception:
+                    continue
             if img is None:
-                backend = make_backend("mss")
-                try:
-                    img = backend.grab(display, 1280)
-                finally:
-                    close = getattr(backend, "close", None)
-                    if callable(close):
-                        close()
+                raise RuntimeError("屏幕截图失败，请检查系统屏幕录制权限后重试")
             w, h = img.size
             buf = io.BytesIO()
             img.convert("RGB").save(buf, format="JPEG", quality=70)
