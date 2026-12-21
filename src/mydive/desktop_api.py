@@ -968,30 +968,35 @@ class DesktopRuntime:
             include_shot = bool(args.get("include_screenshot", False))
             replace = bool(args.get("replace", False))
             disp_idx = int(args.get("display") or settings.get("display") or 1)
-            # If a previous task is winding down (or caller wants to replace it), wait briefly.
-            prev_worker = self._worker
-            if prev_worker is not None and prev_worker is not self._draining and prev_worker.is_alive():
-                if replace:
-                    self.stop_task()
-                prev_worker.join(timeout=2.5)
+            if replace:
+                with self.lock:
+                    prev_workers = [
+                        c["worker"]
+                        for tid, c in self._controls.items()
+                        if c.get("worker") is not None and (str(mode) != "drive" or self.active_tasks.get(tid, {}).get("mode") == "drive")
+                    ]
+                self.stop_task()
+                for pw in prev_workers:
+                    pw.join(timeout=2.5)
             # Capture this task’s result, not a later request’s global answer.
             result = queue.Queue(maxsize=1)
             with self.lock:
                 task = self.start_task(text, mode=str(mode), display=disp_idx,
                                        delegated=True, reply=result)
-                worker = self._worker
+                worker = (self._controls.get(task["id"]) or {}).get("worker")
             timed_out = False
             try:
                 summary, failed, turns = result.get(timeout=timeout_s)
             except queue.Empty:
                 timed_out = True
                 with self.lock:
-                    if self.current and self.current["id"] == task["id"]:
-                        self.stop_task()
+                    worker = (self._controls.get(task["id"]) or {}).get("worker") or worker
+                    self.stop_task(task["id"])
                     summary, failed, turns = "", True, len(self.session_context)
-                worker.join(timeout=3)
+                if worker is not None:
+                    worker.join(timeout=3)
             else:
-                if task["route"] != "realtime":
+                if task["route"] != "realtime" and worker is not None:
                     worker.join(timeout=1)
             with self.lock:
                 done_task = next((r for r in self.recent if r["id"] == task["id"]), None)
