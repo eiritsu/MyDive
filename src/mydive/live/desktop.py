@@ -13,6 +13,12 @@ from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent
 
 
+_AUTO_OCR_APP_HINTS = (
+    "wechat", "微信", "lark", "feishu", "飞书", "dingtalk", "钉钉",
+    "slack", "telegram", "qq", "mail", "邮件", "outlook", "discord",
+    "teams", "notes", "备忘录", "notion", "obsidian",
+)
+
 ACT = ToolSpec(
     "act",
     "Execute one batch of 1-8 desktop GUI commands in order. Set done_if_ok=true with summary ONLY when this single deterministic batch completes the user's goal with no further verification needed.",
@@ -110,10 +116,11 @@ CRITICAL split-pane messaging/mail app rules (WeChat, Feishu/Lark, DingTalk, Sla
 - NEVER read messages from a different open chat and attribute them to the requested target chat! If the right-hand header does not match (or was clipped out of your inspect crop), check the header or click the matching search result first.
 - **Check earlier messages from today by scrolling UP the right-hand chat pane**: Inside a chat when checking today's messages, look at the timestamps in the right-hand pane. If the topmost visible message is still from today (no `昨天` / earlier date divider visible above it) and the chat is active, scroll UP (`scroll X Y 0 -8`, with X,Y inside the right message pane) 1–2 times to read earlier messages from today before moving on!
 - **Today's multi-chat overview (unless caller explicitly forbids iterating chats)**:
-  1. Inspect the left conversation list once to identify chats updated today (`HH:MM` or `刚刚`, excluding `昨天` / older dates).
-  2. Skip trivial chats whose sidebar preview is already complete (e.g. single emoji, "没事", "[图片]"). Click only the key active/unread/truncated today chats (typically 2–5 chats).
-  3. **ONE chat click per `act` batch + record in `note`**: NEVER click multiple different chats in one batch, NEVER add redundant `wait 700` after a simple click (the harness waits automatically for the screen to update), call `note(item, finding)` right after reading each chat so `checked_items` tracks your progress, and NEVER click a chat you already inspected!
-  4. When done (or when `urgent_wrap_up` appears), call `finish(status="done", summary="...")` with a crisp per-chat briefing (`今日聊天要点（截至 HH:MM）`: sender/group, core takeaway, key times, action items).
+  1. Read the automatically attached `OCR text` of the left conversation list (with timestamps & `@x,y` coords) to find **ALL** conversations updated today (`HH:MM` or `刚刚`, excluding `昨天` / older dates).
+  2. Walk through **ALL** today's real contacts and group chats **strictly top-to-bottom** (deprioritize/skip promotional official accounts like `公众号` / `服务号` / `订阅号` / `微信支付` unless the user specifically asked for them). If the bottom visible chat on the left sidebar is still from today (`HH:MM`), scroll DOWN the left sidebar (`scroll X Y 0 8`) once to inspect the rest of today's chats!
+  3. **Fast 1-turn-per-chat pipeline**: Because full-window `OCR text` is already attached automatically after every `click` / `scroll`, you usually do NOT need an extra `inspect` call—read the attached `OCR text` directly! Call `note(item, finding)` for the chat you just read AND `act(click ...)` for the next unvisited chat in the **SAME turn** (ONE chat click per `act` batch, no redundant `wait 700`, NEVER revisit an already-checked chat).
+  4. **Concrete details, not vague filler**: In `note` and `finish`, extract **specific facts**—who said what, key topics/decisions/numbers/links, timestamps, and pending questions/action items (NEVER write vague filler like "包含聊天内容" or "有消息"). If the topmost visible message in the right pane is still from today (no `昨天` / older date divider above it), scroll UP the right pane (`scroll X Y 0 -8`) 1–2 times first so earlier today messages are captured!
+  5. Only call `finish(status="done", summary="...")` AFTER all today's personal and group chats have been thoroughly checked (never stop halfway through today's list unless explicitly limited), returning a crisp, thorough per-chat briefing (`今日聊天要点（截至 HH:MM）`: one detailed bullet per contact/group).
 After submitting (press return, clicking a button, or open), NEVER repeat the same click/submit/navigation while the page is loading or already showing results; call finish immediately once the goal is visibly achieved.
 For read-only observation, chat/email inspection, web search, or Q&A tasks: understand the user's real goal (follow any `Semantic intent` / `Deliverable` notes in context), read the actual visible content via screenshot + `inspect`/OCR or `browser("read")`, and call `finish(status="done", summary="...")` with concrete extracted findings—NEVER end with a bare "已打开/已查看/已搜索".
 For a deterministic single-batch GUI task, you MAY set done_if_ok=true and summary="..." inside act to complete immediately without an extra round trip.
@@ -182,16 +189,13 @@ class DesktopSession:
             return {}
         elapsed = max(0.0, self.brain.clock.now() - self._started_at)
         remaining = max(0.0, max_s - elapsed)
-        out: dict = {"elapsed_s": round(elapsed, 1)}
-        if max_s <= 180.0:
-            out["remaining_s"] = round(remaining, 1)
-            wrap_threshold = max(10.0, min(14.0, max_s * 0.28))
-            if remaining <= wrap_threshold:
-                out["urgent_wrap_up"] = (
-                    f"TIME BUDGET ALMOST UP ({round(remaining, 1)}s left before timeout). "
-                    "STOP clicking or scrolling further and call finish(status='done', summary='...') IMMEDIATELY "
-                    "with all concrete findings you have already observed!"
-                )
+        out: dict = {"elapsed_s": round(elapsed, 1), "remaining_s": round(remaining, 1)}
+        wrap_threshold = max(10.0, min(14.0, max_s * 0.28))
+        if remaining <= wrap_threshold:
+            out["urgent_wrap_up"] = (
+                f"Caller time limit almost up ({round(remaining, 1)}s left). "
+                "Call finish(status='done', summary='...') now with all concrete findings collected so far."
+            )
         return out
 
     def check(self):
@@ -215,9 +219,13 @@ class DesktopSession:
         if ax_lines:
             note += "\nElements (#N, @ in 0-1000 grid):\n" + "\n".join(ax_lines)
         # Realtime APIs cap full-screen vision tokens (~323 tokens on OpenAI Realtime),
-        # making 11-13pt CJK UI text unreadable when an app (e.g. WeChat) exposes sparse AX.
-        # Automatically supplement with fast on-device OCR of the frontmost window.
-        if len(ax_lines) < 8:
+        # making 11-13pt CJK UI text unreadable in chat/Electron apps (WeChat, Feishu, DingTalk,
+        # Slack, Mail) even when the window frame exposes 10-20 generic toolbar AX buttons.
+        # Automatically attach fast on-device OCR of the frontmost window so the model can read
+        # BOTH the left chat list and right message pane immediately without extra `inspect` turns.
+        front_low = str(front or "").lower()
+        force_ocr = any(h in front_low for h in _AUTO_OCR_APP_HINTS)
+        if force_ocr or len(ax_lines) < 16:
             ocr_lines: list[str] = []
             ocr_scope = "frontmost window"
             if self._ocr_cache and self._ocr_cache[0] == frame.seq:
@@ -228,7 +236,7 @@ class DesktopSession:
 
                     async with asyncio.timeout(2.8):
                         ocr_lines, _, ocr_scope = await asyncio.to_thread(
-                            ocr_region_norm1000, frame, None, frontmost_only=True, limit=95
+                            ocr_region_norm1000, frame, None, frontmost_only=True, limit=135
                         )
                     self._ocr_cache = (frame.seq, ocr_lines, ocr_scope)
             if ocr_lines:
@@ -575,7 +583,7 @@ class DesktopSession:
                     self.ids.add(ev.call_id)
                     if ev.name == "note":
                         item = str(ev.args.get("item") or "").strip()[:80]
-                        finding = str(ev.args.get("finding") or "").strip()[:300]
+                        finding = str(ev.args.get("finding") or "").strip()[:500]
                         if item and finding:
                             # Upsert by item name so re-reads don't duplicate
                             self._notes = [(k, v) for k, v in self._notes if k != item]

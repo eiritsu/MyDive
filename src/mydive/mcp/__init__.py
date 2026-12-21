@@ -116,7 +116,11 @@ class Bridge:
 
         port = int(os.getenv("MYDIVE_BRIDGE_PORT", "8766"))
         url = f"http://127.0.0.1:{port}/api/mcp/rpc"
-        req_timeout = float(args.get("timeout_s") or 120) + 15.0 if op == "execute_task" else 30.0
+        if op == "execute_task":
+            raw_to = int(args.get("timeout_s") or 0)
+            req_timeout: float | None = (float(raw_to) + 15.0) if raw_to > 0 else None
+        else:
+            req_timeout = 30.0
         try:
             async with httpx.AsyncClient(timeout=req_timeout) as client:
                 resp = await client.post(
@@ -217,14 +221,14 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
         async def mydive_execute(
             task: str,
             mode: Literal["guide", "background", "drive"] | None = None,
-            timeout_s: int = 45,
+            timeout_s: int = 0,
             include_screenshot: bool = False,
             replace: bool = False,
             display: int = 1,
             return_focus: bool = True,
         ):
-            """Delegate a desktop task to MyDive's semantic agent to understand intent, execute autonomously, and return grounded visual/OCR findings.
-            Default timeout_s=45 stays safely below 60s MCP client timeouts. display=1 targets the main display (matching mydive_observe).
+            """Delegate a desktop task to MyDive's semantic agent to understand intent, execute autonomously until the goal is achieved, and return grounded visual/OCR findings.
+            Default timeout_s=0 runs to goal completion with no artificial time cutoff (guarded by loop/stall detection and user stop); pass a positive timeout_s only if you explicitly want a hard time cap. display=1 targets the main display (matching mydive_observe).
             return_focus=True automatically restores focus back to the caller app (e.g. DSH) after the task completes.
             For a single known click/key/type step, prefer mydive_act (~20ms, no LLM); for read-only screen checks, prefer mydive_observe (~250ms, no LLM)."""
             try:

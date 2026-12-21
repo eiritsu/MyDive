@@ -1283,7 +1283,8 @@ class DesktopRuntime:
         if op == "execute_task":
             text = str(args.get("text") or "").strip()
             mode = args.get("mode") or settings.get("mode") or "drive"
-            timeout_s = max(10, min(300, int(args.get("timeout_s") or 45)))
+            raw_to = int(args.get("timeout_s") or 0)
+            timeout_s = max(10, min(3600, raw_to)) if raw_to > 0 else 0
             include_shot = bool(args.get("include_screenshot", False))
             replace = bool(args.get("replace", False))
             return_focus = bool(args.get("return_focus", True))
@@ -1303,11 +1304,12 @@ class DesktopRuntime:
             result = queue.Queue(maxsize=1)
             with self.lock:
                 task = self.start_task(text, mode=str(mode), display=disp_idx,
-                                       delegated=True, reply=result, timeout_s=timeout_s)
+                                       delegated=True, reply=result,
+                                       timeout_s=(timeout_s if timeout_s > 0 else None))
                 worker = (self._controls.get(task["id"]) or {}).get("worker")
             timed_out = False
             try:
-                summary, failed, turns = result.get(timeout=timeout_s)
+                summary, failed, turns = result.get(timeout=timeout_s) if timeout_s > 0 else result.get()
             except queue.Empty:
                 timed_out = True
                 with self.lock:
@@ -2102,10 +2104,8 @@ class DesktopRuntime:
             batch_limit = 50
         effective_turns = 999 if batch_limit <= 0 else max(5, batch_limit)
         task_timeout_s = float(task.get("timeout_s") or 0.0)
-        if task_timeout_s > 0:
-            effective_seconds = task_timeout_s
-        else:
-            effective_seconds = 600.0 if batch_limit <= 0 else max(180.0, float(effective_turns) * 12.0)
+        # Goal-driven completion by default (0 = no artificial time cutoff; guarded by loop detection & user stop).
+        effective_seconds = task_timeout_s if task_timeout_s > 0 else 0.0
 
         from .model_meta import resolve_max_tokens
 

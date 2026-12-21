@@ -1448,7 +1448,7 @@ function renderMcpCli() {
             <span class="row-title">MCP 暴露模式</span>
             <span class="row-sub">${
               mcpMode === "agent"
-                ? "任务代理模式：暴露 mydive_execute（语义理解 + 自主执行 + 截屏/OCR 结果摘要，45s 内返回）、mydive_observe（250ms 零模型看屏）、mydive_act 与重置会话。"
+                ? "任务代理模式：暴露 mydive_execute（语义理解 + 目标驱动执行 + 截屏/OCR 结果摘要）、mydive_observe（250ms 零模型看屏）、mydive_act 与重置会话。"
                 : "工具模式：暴露截屏与键鼠等纯原子工具（零大模型干预），由 DSH / Cursor 等宿主自己的大脑逐步控屏。"
             }</span>
           </div>
