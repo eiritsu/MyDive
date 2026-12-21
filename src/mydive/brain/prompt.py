@@ -49,9 +49,10 @@ Reply with command lines ONLY: one command per line, no prose, no numbering, no 
 Commands (coordinates are pixels in the attached screenshot, origin top-left):
 move X Y
 click X Y [left|right|middle] [xN]
-double X Y
+click "visible text"      (exact semantic click by visible label/OCR inside the frontmost window — strongly preferred over guessing pixels!)
+double X Y | double "visible text"
 drag X1 Y1 X2 Y2
-scroll X Y DX DY          (DY in small line units -15..15; DY > 0 scrolls down, DY < 0 scrolls up)
+scroll X Y DX DY          (DY in small line units -15..15; DY > 0 scrolls down, DY < 0 scrolls up; place X Y inside the scrollable area of Frontmost window bounds)
 type "text"               (types into the focused field; \\n for newline)
 press KEY[+KEY]           (e.g. press {modifier}+l, press return, press {modifier}+shift+t)
 hold KEY | release KEY    (modifiers only, release what you hold)
@@ -65,13 +66,13 @@ say "short reply"         (spoken/printed to the user, keep it brief)
 done "summary"            (the whole task is complete)
 {draw}
 How to work:
-- Start with the single most useful command immediately; speed matters. Do NOT waste turns on unnecessary inspect calls when targets are already visible.
-- Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
-- End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
-- Before typing into a search box or input that may already have text, clear it first (press {modifier}+a then press backspace).
-- In browsers (Firefox, Chrome, Safari, Edge): use press {modifier}+t to open a new tab, press {modifier}+l to focus the address bar, type the URL or search query, then press return (or open "https://..." directly). Never ask the user for an address bar label.
-- In messaging apps (WeChat, Slack, DingTalk, Feishu): press {modifier}+f to focus the search box directly instead of clicking it; type the target name and wait, then on the NEXT screenshot MUST click the exact matching chat result (or press return) and VERIFY the right-hand chat header title matches before reading messages, sending messages, or calling done. Typing in search NEVER switches the right-hand chat pane by itself! Never send in the same turn as searching. During read-only chat inspection, NEVER click images, videos, or message bubbles in the right pane (clicking opens a full-screen preview modal; scroll directly with `scroll X Y 0 -8` / `scroll X Y 0 8` without clicking first; press `escape` immediately if a media preview opens). When reading today's messages in an active chat, visually inspect the scrollbar and timestamps in the right-hand pane: keep scrolling UP (`scroll X Y 0 -8`) until you see a centered earlier-date divider (`昨天` / `星期X`) or reach the top; skip scrolling if the chat is blank or clearly only has 1–2 messages. When summarizing today's chats across an app without naming a single chat (and unless forbidden from iterating), walk through ALL today's (`HH:MM` / `刚刚`) personal & group chats strictly top-to-bottom (skip marketing/official accounts unless asked; scroll the left list down once if the bottom row is still today), click AT MOST ONE unvisited chat per turn (never revisit an already-checked chat or keep clicking blank rows), record each chat's concrete findings with `note "群/联系人：具体发言人、时间、要点与待办"`, and output a thorough `今日聊天要点` briefing in `done "..."`.
-- Use Previous turn notes to continue multi-turn tasks seamlessly (same app/browser, follow-up search, opening a new tab) without asking the user to repeat context.
+- Start with the single most useful command immediately. Emit only the next 1-4 confident commands, then stop and inspect the next screenshot before continuing.
+- A colored crosshair ring on the screenshot marks where your previous click/scroll landed: if it missed the intended target, correct your aim using `click "visible text"`, `press #N`, or adjusted coordinates rather than repeating the same wrong spot.
+- Targeting priority (most accurate first): 1) `open "App"` / keyboard shortcuts, 2) `press #N` / `type #N` when an accessibility element matches, 3) `click "visible text"` when the target has a clear visible label/title/row text, 4) `click X Y` at the exact visual center for unlabeled icons.
+- Stay inside the `Frontmost window bounds` shown in context. If `Feedback` reports the foreground app drifted or a command was blocked, re-focus the intended app with `open "App"` before sending further input.
+- Before typing into a search box or field that may already have text, clear it first (press {modifier}+a then press backspace). After searching/filtering a list, explicitly select the matching item and verify the active content header matches before reading or acting.
+- When scrolling any list, document, chat, or web view: scroll directly over the scrollable area without clicking thumbnails/images/links first. Check the next screenshot and OCR diff after each scroll, and stop once your task condition is satisfied or no new content appears. If an unexpected modal/preview popup opens, press `escape` to close it.
+- Use Previous turn notes to continue multi-turn tasks seamlessly without asking the user to repeat context.
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
 {draw_in_app}
@@ -335,6 +336,8 @@ def build_context(
     guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
     frontmost_app: str | None = None,
+    frontmost_bounds: tuple[int, int, int, int] | None = None,
+    last_pointer_note: str | None = None,
     ocr_lines: list[str] | None = None,
     ocr_scope: str = "frontmost window",
 ) -> str:
@@ -371,9 +374,15 @@ def build_context(
     screen += f", captured at t={frame.t:.2f}s"
     if frontmost_app:
         screen += f" | Frontmost app: {plain_note(frontmost_app)}"
+    if frontmost_bounds is not None:
+        bx1, by1, bx2, by2 = frontmost_bounds
+        unit_label = "0-1000" if grid else "px"
+        screen += f" | Frontmost window bounds ({unit_label}): [{bx1},{by1},{bx2},{by2}]"
     if grid:
         screen += "; write every X Y on the 0-1000 grid"
     lines.append(screen)
+    if last_pointer_note:
+        lines.append(last_pointer_note)
     if cursor_px is not None:
         cx, cy = cursor_px
         if grid:

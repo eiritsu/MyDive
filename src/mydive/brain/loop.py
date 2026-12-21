@@ -494,8 +494,12 @@ class Brain:
         self._turn_progress = False  # a command other than inspection or narration succeeded
         self.task_notes: list[tuple[str, str]] = []
         self._ocr_cache: tuple[int, list[str], str] | None = None
-        self._prev_right_texts: frozenset[str] | None = None
+        self._prev_ocr_lines: list[str] | None = None
         self._prev_turn_verbs: set[str] = set()
+        self._locked_app: str | None = None
+        self._last_pointer_px: tuple[int, int] | None = None
+        self._last_pointer_action: str = ""
+        self._last_resolved_target: str | None = None
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
         # Mouse drawing this turn (commands.MAX_STROKES_PER_TURN, MAX_STROKE_POINTS):
@@ -1300,6 +1304,113 @@ class Brain:
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
+        # Universal safety guard: block unauthorized process-quit shortcuts (Cmd+Q / Alt+F4)
+        from ..desktop_engine import _norm_owner_key, is_quit_shortcut
+        if is_quit_shortcut(cmd, self.task):
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            self.confirmed.append(f"{cmd.as_written} (blocked: unauthorized app quit shortcut)")
+            self.feedback.append(
+                f"Blocked {cmd.as_written}: quitting apps is disabled unless the user explicitly asks to quit/close an app."
+            )
+            self._finish_timing(timing)
+            self._stop_on_refused(cmd, "quit shortcut blocked")
+            return
+        # SkyDive-style target-window focus-drift guard (for Planner mode; CheckedActions handles Realtime)
+        if (
+            not self.cfg.dry_run
+            and not self.cfg.guide
+            and not self.cfg.background
+            and cmd.verb in MUTATING
+            and cmd.verb != "open"
+            and self._locked_app
+        ):
+            from ..local_vision import frontmost_window_info
+
+            latest_f = self.ring.newest() or frame
+            winfo = frontmost_window_info(latest_f)
+            actual_owner = (winfo or {}).get("owner") or self.frontmost_app()
+            ek = _norm_owner_key(self._locked_app)
+            ak = _norm_owner_key(actual_owner)
+            if ek and ak and ek != ak and ek not in ak and ak not in ek:
+                if assessment is not None:
+                    assessment.cancel()
+                self.executor.release_all()
+                expected_app = self._locked_app
+                self._locked_app = None
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                self.confirmed.append(f"{cmd.as_written} (blocked: focus drifted to {actual_owner})")
+                self.feedback.append(
+                    f"Blocked {cmd.as_written}: foreground app drifted from '{expected_app}' to '{actual_owner}'. "
+                    f"Released holds and skipped remaining lines. Call open \"{expected_app}\" first if you want to return."
+                )
+                self.print(f"已拦截焦点漂移：{expected_app} -> {actual_owner}，停止投递 {cmd.verb}")
+                self._finish_timing(timing)
+                self._stop_on_refused(cmd, "focus drifted")
+                return
+        # Universal semantic `click "visible text"` resolution inside frontmost window
+        if cmd.verb == "click_text":
+            from ..local_vision import find_text_target, frontmost_window_info
+
+            latest_f = self.ring.newest() or frame
+            winfo = frontmost_window_info(latest_f)
+            cached_lines = self._ocr_cache[1] if (self._ocr_cache and self._ocr_cache[0] == latest_f.seq) else None
+            found = await asyncio.to_thread(
+                find_text_target,
+                latest_f,
+                str(cmd.args.get("text") or ""),
+                elements=self.table,
+                ocr_lines=cached_lines,
+                space=self.space,
+                win_bounds_px=(winfo or {}).get("bounds_px"),
+            )
+            if not found.get("ok"):
+                if assessment is not None:
+                    assessment.cancel()
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                cands = ", ".join(list(found.get("candidates") or [])[:8])
+                self.confirmed.append(f"{cmd.as_written} (not found)")
+                self.feedback.append(
+                    f"{cmd.as_written} failed: visible text not found in frontmost window. "
+                    + (f"Visible OCR candidates: {cands}" if cands else "Use coordinates or inspect.")
+                )
+                self._finish_timing(timing)
+                self._stop_on_refused(cmd, "click_text not found")
+                return
+            tx, ty = int(found["x_px"]), int(found["y_px"])
+            matched = str(found.get("matched") or cmd.args.get("text") or "")
+            src = str(found.get("source") or "ocr")
+            self._last_resolved_target = f'"{matched}" ({src})'
+            cnt = int(cmd.args.get("count") or 1)
+            btn = str(cmd.args.get("button") or "left")
+            raw_desc = f'click {tx} {ty}  # "{matched}"'
+            if cnt == 2 and btn == "left":
+                cmd = Command("double", {"x": tx, "y": ty}, raw_desc, cmd.index, source=cmd.as_written)
+            else:
+                cmd = Command("click", {"x": tx, "y": ty, "button": btn, "count": cnt}, raw_desc, cmd.index, source=cmd.as_written)
+        # Universal out-of-window scroll clamp (keeps wheel inside active frontmost window)
+        if cmd.verb == "scroll" and not self.cfg.dry_run:
+            from ..local_vision import frontmost_window_info
+
+            latest_f = self.ring.newest() or frame
+            winfo = frontmost_window_info(latest_f)
+            if winfo is not None:
+                wx1, wy1, wx2, wy2 = winfo["bounds_px"]
+                ww, wh = max(1, wx2 - wx1), max(1, wy2 - wy1)
+                sx, sy = int(cmd.args["x"]), int(cmd.args["y"])
+                mx = min(40, max(12, ww // 12))
+                my = min(48, max(16, wh // 12))
+                if sx < wx1 + 6 or sx > wx2 - 6 or sy < wy1 + 6 or sy > wy2 - 6:
+                    nx = max(wx1 + mx, min(wx2 - mx, sx))
+                    ny = max(wy1 + my, min(wy2 - my, sy))
+                    cmd.args["x"], cmd.args["y"] = nx, ny
+                    self.feedback.append(
+                        f"Adjusted out-of-window scroll ({sx},{sy}) -> ({nx},{ny}) px to stay inside frontmost window."
+                    )
         if "draw_checked" not in timing.extra and self.refuses_draw(cmd, timing, assessment):
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
@@ -1461,6 +1572,27 @@ class Brain:
         if res.error is None:
             if cmd.verb not in ("inspect", "wait", "note", "say"):
                 self._turn_progress = True
+            if cmd.verb in ("click", "double", "move", "scroll") and "x" in cmd.args and "y" in cmd.args:
+                self._last_pointer_px = (int(cmd.args["x"]), int(cmd.args["y"]))
+                self._last_pointer_action = cmd.verb
+            elif cmd.verb == "drag" and "x2" in cmd.args and "y2" in cmd.args:
+                self._last_pointer_px = (int(cmd.args["x2"]), int(cmd.args["y2"]))
+                self._last_pointer_action = "drag"
+            elif cmd.verb in ("el_press", "el_type", "el_focus"):
+                el = cmd.args.get("element")
+                if isinstance(el, dict):
+                    self._last_pointer_px = (int(el["x"] + el["w"] // 2), int(el["y"] + el["h"] // 2))
+                    self._last_pointer_action = "click"
+            elif cmd.verb == "open":
+                self._last_pointer_px = None
+                self._last_pointer_action = ""
+                self._last_resolved_target = None
+                new_owner = self.frontmost_app()
+                self._locked_app = new_owner or (str(cmd.args.get("text") or "").strip() or None)
+            elif cmd.verb in MUTATING and not self._locked_app:
+                cur_owner = self.frontmost_app()
+                if cur_owner:
+                    self._locked_app = cur_owner
             await self._retarget(cmd)
         if mouse and res.error is None:
             self._held_at = hold_at if cmd.verb == "hold" else None
@@ -1715,16 +1847,15 @@ class Brain:
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
         self.draw_budget.new_turn()
-        front_app = self.frontmost_app()
+        from ..local_vision import annotate_pointer_on_frame, diff_ocr_content, frontmost_window_info, ocr_hit_at
+
+        win_info = frontmost_window_info(frame)
+        front_app = (win_info or {}).get("owner") or self.frontmost_app()
+        front_bounds = None
+        if win_info is not None:
+            front_bounds = win_info["bounds_norm1000"] if self.space == NORM1000 else win_info["bounds_px"]
         ocr_lines: list[str] = []
         ocr_scope = "frontmost window"
-        _ocr_hints = (
-            "wechat", "微信", "lark", "feishu", "飞书", "dingtalk", "钉钉",
-            "slack", "telegram", "qq", "mail", "邮件", "outlook", "discord",
-            "teams", "notes", "备忘录", "notion", "obsidian",
-        )
-        front_low = str(front_app or "").lower()
-        is_chat_app = any(h in front_low for h in _ocr_hints)
 
         async def _run_ocr() -> tuple[list[str], str]:
             if self._ocr_cache and self._ocr_cache[0] == frame.seq:
@@ -1732,13 +1863,13 @@ class Brain:
             try:
                 from ..local_vision import ocr_region_norm1000
 
-                async with asyncio.timeout(1.5):
+                async with asyncio.timeout(1.8):
                     lines, _, scope = await asyncio.to_thread(
                         ocr_region_norm1000,
                         frame,
                         None,
                         frontmost_only=True,
-                        limit=100,
+                        limit=110,
                         space=self.space,
                     )
                 self._ocr_cache = (frame.seq, lines, scope)
@@ -1749,13 +1880,12 @@ class Brain:
         async def _wait_elements():
             return await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
 
-        # Run AX element wait and local OCR concurrently for chat/mail apps instead of serially.
-        if is_chat_app:
-            self.table, (ocr_lines, ocr_scope) = await asyncio.gather(_wait_elements(), _run_ocr())
-        else:
-            self.table = await _wait_elements()
-            if not self.table:
-                ocr_lines, ocr_scope = await _run_ocr()
+        # App-agnostic perception: run AX element scan; automatically attach frontmost-window OCR
+        # whenever AX elements are sparse (< 24 elements) so every app (WeChat, Feishu, DingTalk,
+        # Slack, Electron, Qt, webviews, games) gets crisp text & @x,y coordinates.
+        self.table = await _wait_elements()
+        if not self.table or len(self.table) < 24:
+            ocr_lines, ocr_scope = await _run_ocr()
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -1782,32 +1912,55 @@ class Brain:
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
         cursor_px = self._cursor_px(frame)
-        if is_chat_app and ocr_lines:
+        # Generic app-agnostic OCR content diff (works on any list, chat, email, document, or page)
+        if ocr_lines:
             try:
-                from ..local_vision import analyze_right_pane_ocr
-
-                pane = analyze_right_pane_ocr(ocr_lines, space=self.space, frame_w=frame.width, frame_h=frame.height)
-                cur_right: frozenset[str] = pane["right_texts"]
-                if self._prev_right_texts is not None:
-                    if "scroll" in self._prev_turn_verbs and not (cur_right - self._prev_right_texts):
+                if self._prev_ocr_lines is not None:
+                    odiff = diff_ocr_content(self._prev_ocr_lines, ocr_lines)
+                    if "scroll" in self._prev_turn_verbs and not odiff["changed"]:
                         self.feedback.append(
-                            "Right pane OCR text did NOT change after scrolling (reached top/bottom or non-scrollable area). "
-                            "Stop scrolling this chat—record your note and move to the next item or finish with done."
+                            "OCR text did NOT change after scrolling (likely reached top/bottom edge of scrollable area). "
+                            "Stop scrolling in this direction."
                         )
                     elif (
-                        "click" in self._prev_turn_verbs
+                        ("click" in self._prev_turn_verbs or "click_text" in self._prev_turn_verbs)
                         and "scroll" not in self._prev_turn_verbs
-                        and cur_right == self._prev_right_texts
+                        and not odiff["changed"]
                     ):
                         self.feedback.append(
-                            "Right chat pane did NOT change after that click (may have clicked a blank row or the same chat). "
-                            "Do NOT repeat the same click coordinate; click a different row or finish."
+                            "Visible window OCR text did NOT change after that click. "
+                            "Check the crosshair ring on the screenshot and adjust your target (or use click \"visible text\")."
                         )
-                self._prev_right_texts = cur_right
+                self._prev_ocr_lines = list(ocr_lines)
             except Exception:
                 pass
         else:
-            self._prev_right_texts = None
+            self._prev_ocr_lines = None
+
+        last_pointer_note = None
+        annotated_frames = list(frames)
+        if self._last_pointer_px is not None and frame.width > 0 and frame.height > 0:
+            lpx, lpy = self._last_pointer_px
+            if self.space == NORM1000:
+                disp_x = max(0, min(1000, round(lpx * 1000.0 / frame.width)))
+                disp_y = max(0, min(1000, round(lpy * 1000.0 / frame.height)))
+            else:
+                disp_x, disp_y = lpx, lpy
+            hit = ocr_hit_at(ocr_lines, disp_x, disp_y, space=self.space, frame_w=frame.width, frame_h=frame.height)
+            hit_str = f" (nearest text: {hit!r})" if hit else ""
+            res_str = f" via {self._last_resolved_target}" if self._last_resolved_target else ""
+            last_pointer_note = (
+                f"Last {self._last_pointer_action or 'pointer'} landed at ({disp_x}, {disp_y}){res_str}{hit_str} "
+                "(marked with crosshair ring on the latest screenshot)."
+            )
+            annotated_frames[-1] = await asyncio.to_thread(
+                annotate_pointer_on_frame,
+                frame,
+                lpx,
+                lpy,
+                action=self._last_pointer_action or "click",
+                space=self.space,
+            )
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         confirmed_view = self.confirmed
         if len(confirmed_view) > 24:
@@ -1833,6 +1986,8 @@ class Brain:
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
             frontmost_app=front_app,
+            frontmost_bounds=front_bounds,
+            last_pointer_note=last_pointer_note,
             ocr_lines=ocr_lines or None,
             ocr_scope=ocr_scope,
         )
@@ -1842,7 +1997,7 @@ class Brain:
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        images = annotated_frames + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
             self.space,
@@ -2537,8 +2692,12 @@ class Brain:
         self.task = task
         self._done_summary = None
         self.extra_images = []  # zooms belong to the run that requested them
-        self._prev_right_texts = None
+        self._prev_ocr_lines = None
         self._prev_turn_verbs = set()
+        self._locked_app = None
+        self._last_pointer_px = None
+        self._last_pointer_action = ""
+        self._last_resolved_target = None
         inspect_streak = 0
         start = self.clock.now()
         if self.tasks.active() is None:

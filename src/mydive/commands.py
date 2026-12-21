@@ -47,6 +47,7 @@ INK_VERBS = draw.DRAW_VERBS
 VERBS = {
     "move",
     "click",
+    "click_text",
     "double",
     "drag",
     "scroll",
@@ -75,6 +76,8 @@ VERB_ALIASES = {
     "dblclick": "double",
     "rightclick": "click",
     "right_click": "click",
+    "clicktext": "click_text",
+    "click_label": "click_text",
     "mouse_move": "move",
     "hover": "move",
     "key": "press",
@@ -88,7 +91,7 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+MUTATING = {"click", "click_text", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -480,6 +483,23 @@ def parse_line(
             if error := link_error(text):
                 return bad(error)
         return Command(verb, {"text": text}, raw, index)
+
+    if verb == "click_text" or (
+        verb in {"click", "double"}
+        and rest
+        and (rest[0] in "\"'" or (len(rest) >= 2 and rest.startswith(":\"") or rest.startswith(":'")))
+    ):
+        target_raw = rest[1:].strip() if rest.startswith(":") else rest
+        if _unterminated_quote(target_raw):
+            return bad("unterminated quoted string")
+        target_text = _unquote(target_raw).strip()
+        if not target_text:
+            return bad(f"{verb} needs visible text to click")
+        if len(target_text) > MAX_LABEL_CHARS:
+            return bad(f"click target text longer than {MAX_LABEL_CHARS} chars")
+        button = "right" if verb_raw in {"rightclick", "right_click"} else "left"
+        count = 2 if verb == "double" else 1
+        return Command("click_text", {"text": target_text, "button": button, "count": count}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
 

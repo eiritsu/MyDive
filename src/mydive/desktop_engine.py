@@ -33,19 +33,116 @@ class CommandFailure(RuntimeError):
     """A rejected or failed batch is terminal: never replay a partial action."""
 
 
+class FocusDriftError(RuntimeError):
+    """Recoverable delivery guard: foreground app drifted before an input command landed."""
+
+    def __init__(self, expected: str, actual: str, verb: str):
+        self.expected = expected
+        self.actual = actual
+        self.verb = verb
+        super().__init__(f"foreground app drifted from {expected!r} to {actual!r} before {verb}")
+
+
+class TargetNotFoundError(RuntimeError):
+    """Recoverable grounding miss: `click "text"` did not match visible text in the frontmost window."""
+
+    def __init__(self, query: str, candidates: list[str]):
+        self.query = query
+        self.candidates = candidates
+        super().__init__(f"visible text {query!r} not found in frontmost window")
+
+
+def _norm_owner_key(name: str | None) -> str:
+    s = "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+    if s.endswith("exe") and len(s) > 3:
+        s = s[:-3]
+    aliases = {
+        "微信": "wechat",
+        "飞书": "lark",
+        "feishu": "lark",
+        "钉钉": "dingtalk",
+        "访达": "finder",
+        "终端": "terminal",
+        "备忘录": "notes",
+        "邮件": "mail",
+        "msedge": "microsoftedge",
+        "chrome": "googlechrome",
+    }
+    return aliases.get(s, s)
+
+
+def is_quit_shortcut(cmd: Command, task_text: str = "") -> bool:
+    """Block accidental process-termination shortcuts (Cmd+Q / Alt+F4) unless task asks to quit."""
+    if cmd.verb != "press":
+        return False
+    keys = {str(k).lower() for k in (cmd.args.get("keys") or [])}
+    is_quit = (
+        ({"cmd", "q"}.issubset(keys) and len(keys) == 2)
+        or ({"alt", "f4"}.issubset(keys) and len(keys) == 2)
+        or ({"option", "f4"}.issubset(keys) and len(keys) == 2)
+    )
+    if not is_quit:
+        return False
+    low = str(task_text or "").lower()
+    allow_words = ("退出", "关闭应用", "关闭软件", "关闭程序", "关掉", "quit ", "exit ", "close app", "kill ")
+    return not any(w in low for w in allow_words)
+
+
 class CheckedActions:
     """The caller holds Brain.acting() across the whole task, not just one batch."""
 
-    allowed = {"move", "click", "double", "scroll", "press", "type", "open", "drag", "wait", "el_press", "el_type", "el_focus"}
+    allowed = {
+        "move",
+        "click",
+        "click_text",
+        "double",
+        "scroll",
+        "press",
+        "type",
+        "open",
+        "drag",
+        "wait",
+        "el_press",
+        "el_type",
+        "el_focus",
+    }
 
     def __init__(self, brain: Brain):
         self.brain = brain
         self.batch = 0
         self.count = 0
+        self.locked_app: str | None = None
+        self.last_pointer_px: tuple[int, int] | None = None
+        self.last_pointer_action: str = ""
+        self.last_resolved_target: str | None = None
+        self.last_clamped_note: str | None = None
 
-    async def post(self, lines: list[str], frame: Frame, *, before_send=None, target=None, browser=None,
-                   stop_after=None, space: str = NORM1000) -> None:
+    def _matches_locked_app(self, actual: str | None) -> bool:
+        if not self.locked_app or not actual:
+            return True
+        a = _norm_owner_key(actual)
+        e = _norm_owner_key(self.locked_app)
+        if not a or not e:
+            return True
+        return a == e or a in e or e in a
+
+    async def post(
+        self,
+        lines: list[str],
+        frame: Frame,
+        *,
+        before_send=None,
+        target=None,
+        browser=None,
+        stop_after=None,
+        space: str = NORM1000,
+        ocr_lines: list[str] | None = None,
+    ) -> None:
+        from .local_vision import find_text_target, frontmost_window_info
+
         b = self.brain
+        self.last_resolved_target = None
+        self.last_clamped_note = None
         if b.cfg.guide or b.cfg.dry_run:
             raise CommandFailure("当前模式只读。")
         if not isinstance(lines, list) or not 1 <= len(lines) <= 8:
@@ -68,6 +165,8 @@ class CheckedActions:
                 cmd.args["browser"] = browser
             if b.refuses(cmd):
                 raise CommandFailure("指令无效或不适合当前模式。")
+            if is_quit_shortcut(cmd, getattr(b, "task", "")):
+                raise CommandFailure("已拦截未授权的退出应用快捷键（Cmd+Q / Alt+F4），避免误关正在运行的应用。")
             if cmd.verb == "wait" and cmd.args["ms"] > 5000:
                 cmd.args["ms"] = 5000
             if cmd.verb == "scroll":
@@ -84,14 +183,89 @@ class CheckedActions:
                 raise CommandFailure("桌面操作已停止。")
             if Mapping.for_frame(latest) != Mapping.for_frame(frame):
                 raise CommandFailure("显示区域已变化，请重新定位。")
+            # SkyDive-style PointerDeliveryMonitor: verify foreground window lock before every input command
+            win_info = frontmost_window_info(latest)
+            actual_owner = (win_info or {}).get("owner") or b.frontmost_app()
+            if cmd.verb == "open":
+                pass
+            elif cmd.verb != "wait":
+                if self.locked_app and actual_owner and not self._matches_locked_app(actual_owner):
+                    b.executor.release_all()
+                    b.print(f"已拦截焦点漂移：{self.locked_app} -> {actual_owner}，停止投递 {cmd.verb}")
+                    raise FocusDriftError(self.locked_app, actual_owner, cmd.verb)
+                if not self.locked_app and actual_owner:
+                    self.locked_app = actual_owner
+            # Universal semantic click_text grounding inside frontmost window
+            if cmd.verb == "click_text":
+                win_px = (win_info or {}).get("bounds_px")
+                found = await asyncio.to_thread(
+                    find_text_target,
+                    latest,
+                    str(cmd.args.get("text") or ""),
+                    elements=b.table,
+                    ocr_lines=ocr_lines if idx == 0 else None,
+                    space=space,
+                    win_bounds_px=win_px,
+                )
+                if not found.get("ok"):
+                    b.executor.release_all()
+                    raise TargetNotFoundError(str(cmd.args.get("text") or ""), list(found.get("candidates") or []))
+                tx, ty = int(found["x_px"]), int(found["y_px"])
+                matched = str(found.get("matched") or cmd.args.get("text") or "")
+                src = str(found.get("source") or "ocr")
+                self.last_resolved_target = f'"{matched}" ({src})'
+                cnt = int(cmd.args.get("count") or 1)
+                btn = str(cmd.args.get("button") or "left")
+                raw_desc = f'click {tx} {ty}  # "{matched}"'
+                if cnt == 2 and btn == "left":
+                    cmd = Command("double", {"x": tx, "y": ty}, raw_desc, cmd.index, source=cmd.as_written)
+                else:
+                    cmd = Command("click", {"x": tx, "y": ty, "button": btn, "count": cnt}, raw_desc, cmd.index, source=cmd.as_written)
+            # Universal window-bounds clamp for scroll (app-agnostic: keeps wheel inside active window)
+            if cmd.verb == "scroll" and win_info is not None:
+                wx1, wy1, wx2, wy2 = win_info["bounds_px"]
+                ww, wh = max(1, wx2 - wx1), max(1, wy2 - wy1)
+                sx, sy = int(cmd.args["x"]), int(cmd.args["y"])
+                mx = min(40, max(12, ww // 12))
+                my = min(48, max(16, wh // 12))
+                if sx < wx1 + 6 or sx > wx2 - 6 or sy < wy1 + 6 or sy > wy2 - 6:
+                    nx = max(wx1 + mx, min(wx2 - mx, sx))
+                    ny = max(wy1 + my, min(wy2 - my, sy))
+                    cmd.args["x"], cmd.args["y"] = nx, ny
+                    self.last_clamped_note = (
+                        f"Adjusted out-of-window scroll ({sx},{sy}) -> ({nx},{ny}) px "
+                        f"to stay inside frontmost window [{wx1},{wy1},{wx2},{wy2}] px."
+                    )
             now = b.clock.now()
             timing = ActionTiming(self.batch, cmd.index, cmd.raw, latest.t, now, now, now, now)
             b.print(f"执行：{cmd.raw}")
             await b._dispatch(cmd, timing, latest, before_send=before_send, local_target=target)
             if b._stopping() or timing.extra.get("verdict") not in ("allow", "confirm") or timing.extra.get("error"):
+                b.executor.release_all()
                 err = timing.extra.get("error")
                 raise CommandFailure(f"{cmd.verb} 未完成：{err}" if err else f"{cmd.verb} 未完成，已停止后续操作。")
             self.count += 1
+            if cmd.verb in ("click", "double", "move", "scroll") and "x" in cmd.args and "y" in cmd.args:
+                self.last_pointer_px = (int(cmd.args["x"]), int(cmd.args["y"]))
+                self.last_pointer_action = cmd.verb
+            elif cmd.verb == "drag" and "x2" in cmd.args and "y2" in cmd.args:
+                self.last_pointer_px = (int(cmd.args["x2"]), int(cmd.args["y2"]))
+                self.last_pointer_action = "drag"
+            elif cmd.verb in ("el_press", "el_type", "el_focus"):
+                el = cmd.args.get("element")
+                if isinstance(el, dict):
+                    self.last_pointer_px = (int(el["x"] + el["w"] // 2), int(el["y"] + el["h"] // 2))
+                    self.last_pointer_action = "click"
+            elif cmd.verb == "open":
+                self.last_pointer_px = None
+                self.last_pointer_action = ""
+                # Refresh window lock to the newly activated app
+                await asyncio.sleep(0.15)
+                new_owner = b.frontmost_app()
+                if new_owner:
+                    self.locked_app = new_owner
+                else:
+                    self.locked_app = str(cmd.args.get("text") or "").strip() or None
             b._log("desktop_action", batch=self.batch, verb=cmd.verb, dispatch_ms=timing.clocks()["dispatch"])
             if stop_after and stop_after(cmd, timing):
                 break

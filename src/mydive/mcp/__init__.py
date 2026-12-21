@@ -287,10 +287,10 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
             return res
 
         @m.tool()
-        async def mydive_observe(display: int = 1):
-            """Fast (~250ms, no LLM) screenshot + active mode + AX elements + recent task status on display (1=main, 2=secondary)."""
+        async def mydive_observe(display: int = 1, include_ocr: bool = False):
+            """Fast (~250ms, no LLM) screenshot + frontmost_app + frontmost_window_bounds + active mode + AX elements (all coordinates in exact `pixels` matching width x height). Set include_ocr=True to attach frontmost-window OCR lines."""
             try:
-                data = await bridge.call("observe", display=display)
+                data = await bridge.call("observe", display=display, include_ocr=include_ocr)
             except Exception as exc:
                 return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))]
             jpeg = data.pop("jpeg")
@@ -318,10 +318,10 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
         return m
 
     @m.tool()
-    async def mydive_observe(display: int = 1):
-        """Return the latest JPEG screenshot, mode, AX elements and task states on display (1=main, 2=secondary)."""
+    async def mydive_observe(display: int = 1, include_ocr: bool = False):
+        """Return the latest JPEG screenshot, frontmost_app, frontmost_window_bounds, mode, AX elements and task states on display (1=main, 2=secondary). Coordinates are in exact `pixels` (width x height)."""
         try:
-            data = await bridge.call("observe", display=display)
+            data = await bridge.call("observe", display=display, include_ocr=include_ocr)
         except Exception as exc:
             return [TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))]
         jpeg = data.pop("jpeg")
@@ -331,10 +331,14 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
         ]
 
     @m.tool()
-    async def mydive_act(lines: list[str], display: int = 1):
-        """Run validated command lines in order (click, type, press, open, etc.). Coordinates match mydive_observe pixels on display."""
+    async def mydive_act(
+        lines: list[str],
+        display: int = 1,
+        space: Literal["pixels", "norm1000"] = "pixels",
+    ):
+        """Run validated command lines in order (click, click "visible text", double, scroll, type, press, open, etc.). Default space='pixels' matches mydive_observe width x height; pass space='norm1000' if using 0-1000 normalized coordinates. Strongly prefer click "visible text" when clicking labeled UI items."""
         try:
-            return await bridge.call("act", lines=lines, display=display)
+            return await bridge.call("act", lines=lines, display=display, space=space)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -374,7 +378,53 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
     return m
 
 
+def _start_parent_watchdog() -> None:
+    """Exit cleanly if the spawning MyDive desktop bridge exits (prevents orphaned MCP daemons)."""
+    raw_ppid = os.environ.get("MYDIVE_PARENT_PID", "").strip()
+    if not raw_ppid.isdigit():
+        return
+    ppid = int(raw_ppid)
+    if ppid <= 1:
+        return
+    import threading
+    import time
+
+    def _watch() -> None:
+        while True:
+            time.sleep(2.0)
+            alive = True
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+
+                    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                    STILL_ACTIVE = 259
+                    h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, ppid)
+                    if not h:
+                        alive = False
+                    else:
+                        code = ctypes.c_ulong(0)
+                        ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+                        ctypes.windll.kernel32.CloseHandle(h)
+                        if not ok or code.value != STILL_ACTIVE:
+                            alive = False
+                except Exception:
+                    alive = True
+            else:
+                try:
+                    os.kill(ppid, 0)
+                    if os.getppid() == 1:
+                        alive = False
+                except OSError:
+                    alive = False
+            if not alive:
+                os._exit(0)
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
 def run(http, *, mode: str | None = None):
+    _start_parent_watchdog()
     if not http:
         return build(mode=mode).run()
     host, port = http.rsplit(":", 1)

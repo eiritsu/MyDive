@@ -57,17 +57,25 @@ def foreground() -> Window:
     raise PlanError("未找到可核对的前台窗口。")
 
 
-def frontmost_window_norm1000(frame: Frame | None) -> tuple[int, int, int, int] | None:
-    """Return the active frontmost window bounds (x1, y1, x2, y2) in 0-1000 normalized screen grid.
+def frontmost_window_info(frame: Frame | None) -> dict | None:
+    """Return live active frontmost window metadata across macOS & Windows.
 
-    Uses live WindowServer / Win32 queries (never stale NSWorkspace cache) so agents always
-    know exact window boundaries and never send scrolls outside a centered app window.
+    Returns:
+      {
+        "owner": str,                       # app/process name
+        "pid": int,
+        "bounds_pt": (x1, y1, x2, y2),      # display points (macOS) or screen px (Windows)
+        "bounds_px": (x1, y1, x2, y2),      # screenshot pixels on `frame`
+        "bounds_norm1000": (x1, y1, x2, y2) # 0-1000 normalized grid on `frame`
+      }
     """
     if frame is None or frame.display is None:
         return None
     disp = frame.display
-    if disp.width_pt <= 0 or disp.height_pt <= 0:
+    if disp.width_pt <= 0 or disp.height_pt <= 0 or frame.width <= 0 or frame.height <= 0:
         return None
+    owner = ""
+    pid = 0
     bounds: tuple[float, float, float, float] | None = None
     try:
         if sys.platform == "darwin":
@@ -84,33 +92,113 @@ def frontmost_window_norm1000(frame: Frame | None) -> tuple[int, int, int, int] 
             for w in wins:
                 if int(w.get("kCGWindowLayer", 0) or 0) != 0:
                     continue
-                owner = str(w.get("kCGWindowOwnerName") or "").strip()
-                if not owner or owner in skip:
+                name = str(w.get("kCGWindowOwnerName") or "").strip()
+                if not name or name in skip:
                     continue
                 r = w.get("kCGWindowBounds") or {}
                 bx, by = float(r.get("X", 0) or 0), float(r.get("Y", 0) or 0)
                 bw, bh = float(r.get("Width", 0) or 0), float(r.get("Height", 0) or 0)
                 if bw < 120 or bh < 100:
                     continue
-                # Must overlap this frame's display
                 if bx + bw <= disp.x or bx >= disp.x + disp.width_pt or by + bh <= disp.y or by >= disp.y + disp.height_pt:
                     continue
+                owner = name
+                pid = int(w.get("kCGWindowOwnerPID", 0) or 0)
                 bounds = (bx, by, bx + bw, by + bh)
                 break
         elif sys.platform == "win32":
             win = foreground()
+            pid = int(win.pid)
             bounds = tuple(float(v) for v in win.bounds)  # type: ignore[assignment]
+            try:
+                import psutil  # type: ignore[import-not-found]
+
+                owner = str(psutil.Process(pid).name() or "")
+            except Exception:
+                try:
+                    import win32gui
+
+                    owner = str(win32gui.GetWindowText(win.handle) or "")
+                except Exception:
+                    owner = ""
     except Exception:
         return None
     if bounds is None:
         return None
-    x1 = max(0, min(1000, round((bounds[0] - disp.x) * 1000.0 / disp.width_pt)))
-    y1 = max(0, min(1000, round((bounds[1] - disp.y) * 1000.0 / disp.height_pt)))
-    x2 = max(0, min(1000, round((bounds[2] - disp.x) * 1000.0 / disp.width_pt)))
-    y2 = max(0, min(1000, round((bounds[3] - disp.y) * 1000.0 / disp.height_pt)))
-    if x2 - x1 < 80 or y2 - y1 < 80:
+    nx1 = max(0, min(1000, round((bounds[0] - disp.x) * 1000.0 / disp.width_pt)))
+    ny1 = max(0, min(1000, round((bounds[1] - disp.y) * 1000.0 / disp.height_pt)))
+    nx2 = max(0, min(1000, round((bounds[2] - disp.x) * 1000.0 / disp.width_pt)))
+    ny2 = max(0, min(1000, round((bounds[3] - disp.y) * 1000.0 / disp.height_pt)))
+    if nx2 - nx1 < 60 or ny2 - ny1 < 60:
         return None
-    return (x1, y1, x2, y2)
+    px1 = max(0, min(frame.width - 1, round((bounds[0] - disp.x) * frame.width / disp.width_pt)))
+    py1 = max(0, min(frame.height - 1, round((bounds[1] - disp.y) * frame.height / disp.height_pt)))
+    px2 = max(px1 + 1, min(frame.width, round((bounds[2] - disp.x) * frame.width / disp.width_pt)))
+    py2 = max(py1 + 1, min(frame.height, round((bounds[3] - disp.y) * frame.height / disp.height_pt)))
+    return {
+        "owner": owner,
+        "pid": pid,
+        "bounds_pt": (round(bounds[0], 1), round(bounds[1], 1), round(bounds[2], 1), round(bounds[3], 1)),
+        "bounds_px": (px1, py1, px2, py2),
+        "bounds_norm1000": (nx1, ny1, nx2, ny2),
+    }
+
+
+def frontmost_window_norm1000(frame: Frame | None) -> tuple[int, int, int, int] | None:
+    """Return the active frontmost window bounds (x1, y1, x2, y2) in 0-1000 normalized screen grid."""
+    info = frontmost_window_info(frame)
+    return info["bounds_norm1000"] if info else None
+
+
+def annotate_pointer_on_frame(
+    frame: Frame,
+    x_px: int,
+    y_px: int,
+    *,
+    action: str = "click",
+    space: str = "norm1000",
+) -> Frame:
+    """Return a copy of `frame` with a crisp visual crosshair at `(x_px, y_px)`.
+
+    Inspired by SkyDive's pointer-visible feedback loop: the model sees exactly where
+    its previous click/scroll/move landed on the updated screenshot and can immediately
+    self-correct any offset. Original `frame` bytes are never mutated (safe for OCR/diff).
+    """
+    if not frame.jpeg or frame.width <= 0 or frame.height <= 0:
+        return frame
+    try:
+        import io
+        from PIL import Image, ImageDraw
+        from .capture.gate import encode_jpeg
+
+        cx = max(0, min(frame.width - 1, int(x_px)))
+        cy = max(0, min(frame.height - 1, int(y_px)))
+        with Image.open(io.BytesIO(frame.jpeg)) as im:
+            canvas = im.convert("RGB")
+        draw = ImageDraw.Draw(canvas)
+        r_outer = max(14, min(22, round(min(frame.width, frame.height) * 0.018)))
+        r_inner = max(3, r_outer // 4)
+        # High-contrast dual ring (dark halo + bright cyan/orange) visible on both light & dark UIs
+        accent = (255, 92, 51) if action in ("click", "double", "click_text") else (38, 214, 200)
+        draw.ellipse((cx - r_outer - 1, cy - r_outer - 1, cx + r_outer + 1, cy + r_outer + 1), outline=(15, 18, 24), width=4)
+        draw.ellipse((cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer), outline=accent, width=2)
+        draw.line((cx - r_outer - 6, cy, cx - r_inner - 2, cy), fill=accent, width=2)
+        draw.line((cx + r_inner + 2, cy, cx + r_outer + 6, cy), fill=accent, width=2)
+        draw.line((cx, cy - r_outer - 6, cx, cy - r_inner - 2), fill=accent, width=2)
+        draw.line((cx, cy + r_inner + 2, cx, cy + r_outer + 6), fill=accent, width=2)
+        draw.ellipse((cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner), fill=accent, outline=(15, 18, 24), width=1)
+        return Frame(
+            jpeg=encode_jpeg(canvas, 86),
+            width=frame.width,
+            height=frame.height,
+            t=frame.t,
+            seq=frame.seq,
+            changed=frame.changed,
+            display=frame.display,
+            meta=dict(frame.meta),
+        )
+    except Exception:
+        return frame
 
 
 def browser_matches(window: Window, browser: str) -> bool:
@@ -280,106 +368,178 @@ def ocr_region_norm1000(
     return lines, cropped_frame, scope
 
 
-def analyze_right_pane_ocr(
-    ocr_lines: list[str] | None,
-    *,
-    space: str = "norm1000",
-    frame_w: int = 1000,
-    frame_h: int = 1000,
-) -> dict:
-    """Analyze frontmost-window OCR lines for split-pane messaging apps (WeChat/Feishu/DingTalk/Mail).
-
-    Computes right-pane text set (for true content-diff immune to scrollbar pixel flicker),
-    blank/minimal-chat detection, today-aware earlier-date divider detection (ONLY in right pane),
-    and an accurate right-pane scroll coordinate in the requested coordinate space.
-    """
-    import datetime as _dt
+def parse_ocr_lines(ocr_lines: list[str] | None) -> list[tuple[int, int, str]]:
+    """Parse formatted `@x,y text | @x,y text` OCR rows into `(x, y, text)` tuples."""
     import re as _re
 
-    use_px = space == "pixels" and frame_w > 0 and frame_h > 0
-    default_pt = (round(frame_w * 0.68), round(frame_h * 0.48)) if use_px else (680, 480)
     if not ocr_lines:
-        return {
-            "has_older_divider": False,
-            "is_blank_or_minimal": True,
-            "right_texts": frozenset(),
-            "scroll_pt": default_pt,
-            "right_x_cut": round(frame_w * 0.42) if use_px else 420,
-        }
-
-    tokens: list[tuple[int, int, str]] = []
+        return []
+    out: list[tuple[int, int, str]] = []
     for line in ocr_lines:
         for seg in line.split(" | "):
             m = _re.match(r"@(\d+),(\d+)\s+(.+)$", seg.strip())
             if m:
-                tokens.append((int(m.group(1)), int(m.group(2)), m.group(3).strip()))
+                txt = " ".join(m.group(3).split())
+                if txt:
+                    out.append((int(m.group(1)), int(m.group(2)), txt))
+    return out
+
+
+def ocr_hit_at(
+    ocr_lines: list[str] | None,
+    x: int,
+    y: int,
+    *,
+    space: str = "norm1000",
+    frame_w: int = 1000,
+    frame_h: int = 1000,
+) -> str | None:
+    """Return the nearest visible OCR label under `(x, y)` (generic across all desktop apps)."""
+    tokens = parse_ocr_lines(ocr_lines)
     if not tokens:
-        return {
-            "has_older_divider": False,
-            "is_blank_or_minimal": True,
-            "right_texts": frozenset(),
-            "scroll_pt": default_pt,
-            "right_x_cut": round(frame_w * 0.42) if use_px else 420,
-        }
+        return None
+    max_dx = round(frame_w * 0.045) if space == "pixels" else 45
+    max_dy = round(frame_h * 0.032) if space == "pixels" else 32
+    best_dist = float("inf")
+    best_txt: str | None = None
+    for tx, ty, txt in tokens:
+        dx = abs(tx - x)
+        dy = abs(ty - y)
+        if dx <= max_dx and dy <= max_dy:
+            d = (dx / max(1, max_dx)) ** 2 + (dy / max(1, max_dy)) ** 2
+            if d < best_dist:
+                best_dist = d
+                best_txt = txt
+    return best_txt
 
-    xs = [t[0] for t in tokens]
-    ys = [t[1] for t in tokens]
-    min_x, max_x = min(xs), max(xs)
-    min_y, max_y = min(ys), max(ys)
-    span_x = max(1, max_x - min_x)
-    span_y = max(1, max_y - min_y)
-    right_x_cut = min_x + int(span_x * 0.40)
-    top_msg_y_cut = min_y + int(span_y * 0.78)
-    max_bound_x = (frame_w - 20) if use_px else 920
-    max_bound_y = (frame_h - 40) if use_px else 820
-    scroll_x = max(40, min(max_bound_x, min_x + int(span_x * 0.70)))
-    scroll_y = max(60, min(max_bound_y, min_y + int(span_y * 0.48)))
 
-    now = _dt.datetime.now()
-    today_tokens = (
-        f"{now.month}月{now.day}日",
-        f"{now.month:02d}月{now.day:02d}日",
-        f"{now.month}/{now.day}",
-        f"{now.month:02d}/{now.day:02d}",
-        f"{now.month:02d}-{now.day:02d}",
-    )
-    older_re = _re.compile(
-        r"^(?:昨天|前天|昨日|yesterday|星期[一二三四五六日天]|周[一二三四五六日天]|查看更多消息|以上是历史消息|\d{4}[年/\-.]\d{1,2}[月/\-.]\d{1,2}日?|\d{1,2}月\d{1,2}日)(?:\s+\d{1,2}:\d{2})?$",
-        _re.I,
-    )
-    # True chat date dividers in WeChat/Feishu/DingTalk are horizontally centered in the right pane;
-    # dates printed inside right-aligned video thumbnails or message bubbles (e.g. "2026年12月20日") are off-center.
-    right_span = max(1, max_x - right_x_cut)
-    divider_x_min = right_x_cut + int(right_span * 0.25)
-    divider_x_max = right_x_cut + int(right_span * 0.75)
-    has_older = False
-    right_texts: set[str] = set()
-    # Skip top title header bar (top ~9% of window) when counting body messages
-    body_y_min = min_y + int(span_y * 0.09)
-    body_msg_count = 0
-    for cx, cy, txt in tokens:
-        if cx < right_x_cut or cy > top_msg_y_cut:
-            continue
-        norm_t = " ".join(txt.split())
-        if norm_t:
-            right_texts.add(norm_t)
-            if cy >= body_y_min and len(norm_t) >= 2:
-                body_msg_count += 1
-        if (
-            divider_x_min <= cx <= divider_x_max
-            and len(norm_t) <= 22
-            and not any(td in norm_t for td in today_tokens)
-            and older_re.match(norm_t)
-        ):
-            has_older = True
+def diff_ocr_content(prev_lines: list[str] | None, cur_lines: list[str] | None) -> dict:
+    """App-agnostic OCR content diff across the entire frontmost window.
 
+    Works identically for split-pane IMs, single-column feeds, emails, browsers, tables,
+    documents, and settings without any hardcoded layout splits or date regexes.
+    """
+    prev_set = frozenset(t for _, _, t in parse_ocr_lines(prev_lines))
+    cur_tokens = parse_ocr_lines(cur_lines)
+    cur_set = frozenset(t for _, _, t in cur_tokens)
+    added = [t for _, _, t in cur_tokens if t not in prev_set]
+    # Deduplicate preserving top-to-bottom order
+    seen: set[str] = set()
+    uniq_added: list[str] = []
+    for t in added:
+        if t not in seen:
+            seen.add(t)
+            uniq_added.append(t)
+    removed = sorted(prev_set - cur_set)
     return {
-        "has_older_divider": has_older,
-        "is_blank_or_minimal": body_msg_count <= 2,
-        "right_texts": frozenset(right_texts),
-        "scroll_pt": (scroll_x, scroll_y),
-        "right_x_cut": right_x_cut,
+        "changed": bool(uniq_added or removed),
+        "added": uniq_added[:18],
+        "removed_count": len(removed),
+        "total_cur": len(cur_set),
     }
+
+
+def find_text_target(
+    frame: Frame,
+    query: str,
+    *,
+    elements=None,
+    ocr_lines: list[str] | None = None,
+    space: str = "norm1000",
+    win_bounds_px: tuple[int, int, int, int] | None = None,
+) -> dict:
+    """Resolve visible text `query` inside the frontmost window to exact screenshot pixels.
+
+    Search order (universal across all apps):
+    1. Live AX element table (`elements`) — exact match, then substring match.
+    2. Pre-computed or fresh frontmost-window OCR — exact match, then substring match.
+    Returns:
+      {"ok": True, "x_px": int, "y_px": int, "matched": str, "source": "ax"|"ocr", "matches": int}
+      or {"ok": False, "error": str, "candidates": list[str]}
+    """
+    q = normalized(query)
+    if not q:
+        return {"ok": False, "error": "empty click_text target", "candidates": []}
+
+    fw, fh = max(1, frame.width), max(1, frame.height)
+    if win_bounds_px is None:
+        info = frontmost_window_info(frame)
+        if info:
+            win_bounds_px = info["bounds_px"]
+
+    def _inside_win(px: int, py: int) -> bool:
+        if win_bounds_px is None:
+            return True
+        wx1, wy1, wx2, wy2 = win_bounds_px
+        return wx1 - 4 <= px <= wx2 + 4 and wy1 - 4 <= py <= wy2 + 4
+
+    # 1) AX table (fastest, zero visual ambiguity when exposed)
+    if elements is not None:
+        raw_els = getattr(elements, "elements", None)
+        if isinstance(raw_els, dict):
+            exact_ax: list[tuple[int, int, str]] = []
+            sub_ax: list[tuple[int, int, str]] = []
+            for el in raw_els.values():
+                if not isinstance(el, dict) or el.get("enabled") is False:
+                    continue
+                label = " ".join(str(el.get("label") or el.get("title") or el.get("value") or "").split())
+                if not label:
+                    continue
+                nl = normalized(label)
+                cx = int(el.get("x", 0) + el.get("w", 0) // 2)
+                cy = int(el.get("y", 0) + el.get("h", 0) // 2)
+                if not (0 <= cx < fw and 0 <= cy < fh and _inside_win(cx, cy)):
+                    continue
+                if nl == q:
+                    exact_ax.append((cx, cy, label))
+                elif q in nl:
+                    sub_ax.append((cx, cy, label))
+            picks = exact_ax or sub_ax
+            if picks:
+                # Prefer top-most / left-most match deterministically
+                picks.sort(key=lambda item: (item[1], item[0]))
+                cx, cy, label = picks[0]
+                return {"ok": True, "x_px": cx, "y_px": cy, "matched": label, "source": "ax", "matches": len(picks)}
+
+    # 2) Frontmost-window OCR (works on WeChat, Feishu, DingTalk, Electron, Qt, games, webviews)
+    tokens = parse_ocr_lines(ocr_lines)
+    tok_space = space
+    if not tokens:
+        fresh_lines, _, _ = ocr_region_norm1000(frame, None, frontmost_only=True, limit=150, space="pixels")
+        tokens = parse_ocr_lines(fresh_lines)
+        tok_space = "pixels"
+
+    def _to_px(tx: int, ty: int) -> tuple[int, int]:
+        if tok_space == "pixels":
+            return max(0, min(fw - 1, tx)), max(0, min(fh - 1, ty))
+        return (
+            max(0, min(fw - 1, round(tx * fw / 1000.0))),
+            max(0, min(fh - 1, round(ty * fh / 1000.0))),
+        )
+
+    exact_ocr: list[tuple[int, int, str]] = []
+    sub_ocr: list[tuple[int, int, str]] = []
+    compact_q = q.replace(" ", "")
+    for tx, ty, txt in tokens:
+        cx, cy = _to_px(tx, ty)
+        if not _inside_win(cx, cy):
+            continue
+        nt = normalized(txt)
+        if nt == q or nt.replace(" ", "") == compact_q:
+            exact_ocr.append((cx, cy, txt))
+        elif q in nt or (len(compact_q) >= 2 and compact_q in nt.replace(" ", "")):
+            sub_ocr.append((cx, cy, txt))
+
+    picks = exact_ocr or sub_ocr
+    if picks:
+        # Prefer shortest label (closest match to query, avoiding clicking a long message bubble that happens to mention the name)
+        picks.sort(key=lambda item: (len(item[2]), item[1], item[0]))
+        cx, cy, label = picks[0]
+        return {"ok": True, "x_px": cx, "y_px": cy, "matched": label, "source": "ocr", "matches": len(picks)}
+
+    # Collect helpful nearby candidates
+    cands = [f"@{tx},{ty} {txt}" for tx, ty, txt in tokens[:15]]
+    return {"ok": False, "error": f"visible text {query!r} not found in frontmost window", "candidates": cands}
 
 
 def normalized(text):

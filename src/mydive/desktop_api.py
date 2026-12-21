@@ -1043,6 +1043,7 @@ class DesktopRuntime:
         env = dict(os.environ)
         env["MYDIVE_MCP_TOKEN"] = tok
         env["MYDIVE_MCP_MODE"] = mode
+        env["MYDIVE_PARENT_PID"] = str(os.getpid())
         bundled = os.environ.get("MYDIVE_BUNDLED") == "1"
         if bundled:
             for k in list(env):
@@ -1345,18 +1346,35 @@ class DesktopRuntime:
             with self.lock:
                 tasks = ([deepcopy(self.current)] if self.current else []) + deepcopy(self.recent[:5])
                 label = self.status
-            return {
+            from .local_vision import frontmost_window_info, ocr_region_norm1000
+            from .types import Frame as _ObsFrame
+
+            obs_frame = _ObsFrame(jpeg=jpeg_bytes, width=w, height=h, t=0.0, seq=1, display=display)
+            win_info = frontmost_window_info(obs_frame)
+            ocr_lines: list[str] = []
+            if bool(args.get("include_ocr")):
+                try:
+                    ocr_lines, _, _ = ocr_region_norm1000(obs_frame, None, frontmost_only=True, limit=120, space="pixels")
+                except Exception:
+                    ocr_lines = []
+            out_obs: dict[str, Any] = {
                 "seq": int(time.time()),
                 "label": label,
                 "mode": settings.get("mode", "guide"),
                 "drive_consent": bool(settings.get("drive_consent", False)),
                 "display": disp_idx,
+                "coordinate_space": "pixels",
                 "width": w,
                 "height": h,
+                "frontmost_app": (win_info or {}).get("owner") or "",
+                "frontmost_window_bounds": list(win_info["bounds_px"]) if win_info else None,
                 "elements": elements,
                 "tasks": tasks,
                 "jpeg": base64.b64encode(jpeg_bytes).decode("ascii"),
             }
+            if ocr_lines:
+                out_obs["ocr"] = ocr_lines
+            return out_obs
 
         if op == "execute_task":
             text = str(args.get("text") or "").strip()
@@ -1662,19 +1680,44 @@ class DesktopRuntime:
             _preflight(live)
             from .act.backend import make_input_backend
             from .act.executor import Executor
-            from .capture.backends import adaptive_max_edge, fit_size
+            from .capture.backends import adaptive_max_edge, fit_size, make_backend
             from .capture.displays import pick_display
             from .clock import SessionClock
-            from .commands import Command, parse_line
+            from .commands import GRID, NORM1000, Command, grid_to_frame, parse_line
+            from .desktop_engine import is_quit_shortcut
+            from .local_vision import find_text_target, frontmost_window_info
             from .types import Frame
 
             disp_idx = int(args.get("display") or settings.get("display") or 1)
+            space_arg = str(args.get("space") or "pixels").strip().lower()
+            use_norm = space_arg == NORM1000
             display = pick_display(disp_idx)
             spd = float(settings.get("speed") if settings.get("speed") is not None else 0.5)
             obs_edge, _ = adaptive_max_edge(display, spd)
             w, h = fit_size(int(display.width_pt * display.scale), int(display.height_pt * display.scale), obs_edge)
             frame = Frame(seq=1, t=0.0, width=w, height=h, jpeg=b"", display=display)
             use_virtual_cursor = bool(settings.get("virtual_cursor", True))
+
+            def _capture_live_frame() -> Frame:
+                import io
+
+                exclude = [] if (sys.platform != "darwin" or settings.get("let_model_see")) else ["ai.mydive.app"]
+                for pref in ("auto", "mss"):
+                    try:
+                        bk = make_backend(pref, exclude if pref == "auto" else None)
+                        try:
+                            im = bk.grab(display, obs_edge)
+                        finally:
+                            cl = getattr(bk, "close", None)
+                            if callable(cl):
+                                cl()
+                        if im is not None:
+                            buf = io.BytesIO()
+                            im.convert("RGB").save(buf, format="JPEG", quality=88)
+                            return Frame(seq=1, t=0.0, width=im.size[0], height=im.size[1], jpeg=buf.getvalue(), display=display)
+                    except Exception:
+                        continue
+                return frame
 
             def on_act_pointer(px: float, py: float, action: str, label: str = "") -> None:
                 with self.lock:
@@ -1701,13 +1744,51 @@ class DesktopRuntime:
 
             async def _run_lines() -> list[str]:
                 out_lines: list[str] = []
+                cur_frame = frame
                 for raw in lines:
-                    cmd = parse_line(str(raw), width=frame.width, height=frame.height)
+                    if use_norm:
+                        cmd = parse_line(str(raw), width=GRID + 1, height=GRID + 1)
+                        if isinstance(cmd, Command):
+                            cmd = grid_to_frame(cmd, cur_frame.width, cur_frame.height)
+                    else:
+                        cmd = parse_line(str(raw), width=cur_frame.width, height=cur_frame.height)
                     if not isinstance(cmd, Command):
                         out_lines.append(f"rejected: {raw}")
                         continue
-                    res = await executor.execute(cmd, frame)
+                    if is_quit_shortcut(cmd, ""):
+                        out_lines.append(f"blocked: unauthorized quit shortcut ({cmd.raw})")
+                        break
+                    if cmd.verb == "click_text":
+                        if not cur_frame.jpeg:
+                            cur_frame = _capture_live_frame()
+                        found = find_text_target(cur_frame, str(cmd.args.get("text") or ""), space="pixels")
+                        if not found.get("ok"):
+                            cands = ", ".join(list(found.get("candidates") or [])[:6])
+                            out_lines.append(f"not_found: {raw}" + (f" (visible: {cands})" if cands else ""))
+                            break
+                        tx, ty = int(found["x_px"]), int(found["y_px"])
+                        cnt = int(cmd.args.get("count") or 1)
+                        btn = str(cmd.args.get("button") or "left")
+                        raw_desc = f'click {tx} {ty}  # "{found.get("matched")}"'
+                        cmd = (
+                            Command("double", {"x": tx, "y": ty}, raw_desc, cmd.index)
+                            if cnt == 2 and btn == "left"
+                            else Command("click", {"x": tx, "y": ty, "button": btn, "count": cnt}, raw_desc, cmd.index)
+                        )
+                    elif cmd.verb == "scroll":
+                        winfo = frontmost_window_info(cur_frame)
+                        if winfo is not None:
+                            wx1, wy1, wx2, wy2 = winfo["bounds_px"]
+                            ww, wh = max(1, wx2 - wx1), max(1, wy2 - wy1)
+                            sx, sy = int(cmd.args["x"]), int(cmd.args["y"])
+                            mx, my = min(40, max(12, ww // 12)), min(48, max(16, wh // 12))
+                            if sx < wx1 + 6 or sx > wx2 - 6 or sy < wy1 + 6 or sy > wy2 - 6:
+                                cmd.args["x"] = max(wx1 + mx, min(wx2 - mx, sx))
+                                cmd.args["y"] = max(wy1 + my, min(wy2 - my, sy))
+                    res = await executor.execute(cmd, cur_frame)
                     out_lines.append(f"error: {res.error}" if res.error else f"ok: {cmd.raw}")
+                    if res.error:
+                        break
                 return out_lines
 
             from contextlib import nullcontext
@@ -3025,8 +3106,28 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
 
 
 def serve_desktop(host: str = "127.0.0.1", port: int = 8766) -> int:
+    import atexit
+    import signal
+
     runtime = DesktopRuntime()
     server = _BridgeHTTPServer((host, port), make_handler(runtime))
+    atexit.register(runtime.stop_mcp_http)
+
+    def _on_signal(_signum, _frame):
+        try:
+            runtime.stop_mcp_http()
+        except Exception:
+            pass
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except Exception:
+                pass
+
     print(f"mydive desktop bridge listening on http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
