@@ -57,6 +57,62 @@ def foreground() -> Window:
     raise PlanError("未找到可核对的前台窗口。")
 
 
+def frontmost_window_norm1000(frame: Frame | None) -> tuple[int, int, int, int] | None:
+    """Return the active frontmost window bounds (x1, y1, x2, y2) in 0-1000 normalized screen grid.
+
+    Uses live WindowServer / Win32 queries (never stale NSWorkspace cache) so agents always
+    know exact window boundaries and never send scrolls outside a centered app window.
+    """
+    if frame is None or frame.display is None:
+        return None
+    disp = frame.display
+    if disp.width_pt <= 0 or disp.height_pt <= 0:
+        return None
+    bounds: tuple[float, float, float, float] | None = None
+    try:
+        if sys.platform == "darwin":
+            import Quartz as Q
+
+            wins = (
+                Q.CGWindowListCopyWindowInfo(
+                    Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements,
+                    Q.kCGNullWindowID,
+                )
+                or []
+            )
+            skip = {"MyDive", "Window Server", "Dock", "Control Center", "Notification Center", "Spotlight"}
+            for w in wins:
+                if int(w.get("kCGWindowLayer", 0) or 0) != 0:
+                    continue
+                owner = str(w.get("kCGWindowOwnerName") or "").strip()
+                if not owner or owner in skip:
+                    continue
+                r = w.get("kCGWindowBounds") or {}
+                bx, by = float(r.get("X", 0) or 0), float(r.get("Y", 0) or 0)
+                bw, bh = float(r.get("Width", 0) or 0), float(r.get("Height", 0) or 0)
+                if bw < 120 or bh < 100:
+                    continue
+                # Must overlap this frame's display
+                if bx + bw <= disp.x or bx >= disp.x + disp.width_pt or by + bh <= disp.y or by >= disp.y + disp.height_pt:
+                    continue
+                bounds = (bx, by, bx + bw, by + bh)
+                break
+        elif sys.platform == "win32":
+            win = foreground()
+            bounds = tuple(float(v) for v in win.bounds)  # type: ignore[assignment]
+    except Exception:
+        return None
+    if bounds is None:
+        return None
+    x1 = max(0, min(1000, round((bounds[0] - disp.x) * 1000.0 / disp.width_pt)))
+    y1 = max(0, min(1000, round((bounds[1] - disp.y) * 1000.0 / disp.height_pt)))
+    x2 = max(0, min(1000, round((bounds[2] - disp.x) * 1000.0 / disp.width_pt)))
+    y2 = max(0, min(1000, round((bounds[3] - disp.y) * 1000.0 / disp.height_pt)))
+    if x2 - x1 < 80 or y2 - y1 < 80:
+        return None
+    return (x1, y1, x2, y2)
+
+
 def browser_matches(window: Window, browser: str) -> bool:
     """Verify the OS owner of the focused window, not its page title."""
     try:

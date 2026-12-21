@@ -119,6 +119,7 @@ CRITICAL split-pane messaging/mail app rules (WeChat, Feishu/Lark, DingTalk, Sla
 - Always check the `Current local date/time` provided below so you know today's exact date and time (`HH:MM`).
 - Typing a contact/group name into the search box ONLY filters the left search dropdown—it NEVER switches the right-hand message pane by itself! After typing in search, you MUST click the exact matching chat item in the search results list (or press `return` when highlighted), wait for the right pane to switch, and VERIFY the chat header title at the top of the right-hand message pane matches the target name BEFORE reading messages, sending messages, or calling `finish`.
 - NEVER read messages from a different open chat and attribute them to the requested target chat! If the right-hand header does not match (or was clipped out of your inspect crop), check the header or click the matching search result first.
+- **NEVER click images, videos, or message bubbles in the right chat pane during read-only inspection**: Clicking an image or video thumbnail opens a full-screen preview modal that blocks the entire chat window! You do NOT need to click the right pane to focus it before scrolling—call `scroll X Y 0 -8` (up) or `scroll X Y 0 8` (down) directly inside the `Frontmost window bounds`. If a media preview window ever accidentally opens, press `escape` immediately to close it.
 - **Check ALL earlier messages from today by scrolling UP the right-hand chat pane (capture BOTH latest bottom messages AND earliest morning messages!)**: Inside a chat when checking today's messages, first read the latest today messages visible at the bottom of the right pane and record them with `note(item, finding)`. Keep calling `act(lines=['scroll X Y 0 -8'])` (and saving newly revealed today messages via `note(item, ...)`) until you see a centered earlier-date divider (`昨天` / `星期X` / earlier date) above today's messages OR reach the top (no new messages appear)—do NOT stop after just 1–2 scrolls if the topmost visible timestamp is still today (e.g. `08:49`)! Repeated `note` calls for the same chat automatically MERGE instead of overwriting, so morning, midday, and afternoon messages are all preserved in your final `finish` briefing.
 - **Do NOT spam `inspect`**: Full-window `OCR text` is ALREADY attached automatically after every `click` and `scroll`. Call `inspect` AT MOST ONCE per view only if a specific small text is truly missing; never call `inspect` back-to-back across multiple regions of the same screen!
 - **Today's multi-chat overview (unless caller explicitly forbids iterating chats)**:
@@ -190,6 +191,32 @@ class DesktopSession:
         self._chat_switched_once: bool = False
         self._chat_prev_right_texts: frozenset[str] | None = None
         self._inspect_streak: int = 0
+        self._front_win_norm: tuple[int, int, int, int] | None = None
+
+    def _is_readonly_chat_inspection(self, front_app: str | None = None) -> bool:
+        if not self._is_chat_inspection_active(front_app):
+            return False
+        goal = str(getattr(self.brain, "task", "") or "").lower()
+        # Allow clicking inside messages only if the user explicitly asked to open a link/image/video/file or send/reply
+        mutating_or_media = (
+            "打开链接", "点开链接", "点击链接", "点开图片", "打开图片", "查看大图", "放大图片",
+            "播放视频", "打开视频", "下载文件", "打开文件", "发送", "回复", "发消息", "发给",
+            "open link", "click link", "open image", "play video", "send message", "reply",
+        )
+        # Note: prompts like "只读，不要发送消息" contain "发送" negated—detect explicit read-only guard first!
+        explicit_readonly = any(k in goal for k in ("只读", "只查看", "不要发送", "不发送", "read-only", "do not send"))
+        if explicit_readonly:
+            return not any(k in goal for k in ("点开图片", "打开图片", "查看大图", "打开链接", "播放视频", "open link", "open image"))
+        return not any(k in goal for k in mutating_or_media)
+
+    def _safe_right_pane_pt(self) -> tuple[int, int]:
+        if self._front_win_norm is not None:
+            wx1, wy1, wx2, wy2 = self._front_win_norm
+            sx = wx1 + int((wx2 - wx1) * 0.68)
+            sy = wy1 + int((wy2 - wy1) * 0.48)
+            return max(wx1 + 20, min(wx2 - 20, sx)), max(wy1 + 40, min(wy2 - 40, sy))
+        pane = self._right_pane_ocr_analysis()
+        return pane["scroll_pt"]
 
     def _is_chat_inspection_active(self, front_app: str | None = None) -> bool:
         front_low = str(front_app or "").lower()
@@ -206,15 +233,23 @@ class DesktopSession:
         lines = self._ocr_cache[1] if self._ocr_cache else []
         return analyze_right_pane_ocr(lines, space="norm1000")
 
-    def _chat_scroll_check_hint(self, front_app: str | None, *, action_kind: str = "") -> tuple[str | None, str | None]:
+    def _chat_scroll_check_hint(
+        self,
+        front_app: str | None,
+        *,
+        action_kind: str = "",
+        scroll_dy: int = 0,
+    ) -> tuple[str | None, str | None]:
         """Returns (scroll_check_hint, click_no_change_warning) using true right-pane OCR content diff."""
-        if not self._chat_switched_once or not self._is_chat_inspection_active(front_app):
+        if not self._is_chat_inspection_active(front_app):
+            return None, None
+        if not self._chat_switched_once and action_kind != "scroll":
             return None, None
         pane = self._right_pane_ocr_analysis()
         has_older = bool(pane["has_older_divider"])
         is_blank = bool(pane["is_blank_or_minimal"])
         cur_right: frozenset[str] = pane["right_texts"]
-        sx, sy = pane["scroll_pt"]
+        sx, sy = self._safe_right_pane_pt()
         prev_right = self._chat_prev_right_texts
         self._chat_prev_right_texts = cur_right
 
@@ -228,6 +263,20 @@ class DesktopSession:
         if action_kind == "scroll" and prev_right is not None and not (cur_right - prev_right):
             # True content-diff: zero new text lines appeared after scrolling (even if macOS scrollbar flickered).
             self._chat_reached_top = True
+            edge_label = "BOTTOM (latest messages)" if scroll_dy > 0 else "TOP (no earlier messages above)"
+            return (
+                f"Right chat pane OCR text did NOT change after scrolling—already at the {edge_label}! "
+                "Do NOT scroll further in this direction; record your findings with note(item, finding), move to the next item, or finish.",
+                click_warn,
+            )
+
+        if scroll_dy > 0:
+            # Scrolling DOWN toward latest messages: report live progress without overriding direction to UP
+            return (
+                f"Scrolled DOWN inside the right pane ({sx} {sy}) and new messages appeared below. "
+                f"Continue scrolling DOWN (`scroll {sx} {sy} 0 8`) if more recent messages remain below, or note/finish once at the latest message.",
+                click_warn,
+            )
 
         if is_blank:
             self._chat_reached_top = True
@@ -302,6 +351,15 @@ class DesktopSession:
         note = f"Screen {frame.seq}: {frame.width}x{frame.height} (coordinates in 0-1000 grid)"
         if front:
             note += f" | Frontmost app: {front}"
+        win_norm = None
+        with suppress(Exception):
+            from ..local_vision import frontmost_window_norm1000
+
+            win_norm = frontmost_window_norm1000(frame)
+        self._front_win_norm = win_norm
+        if win_norm is not None:
+            wx1, wy1, wx2, wy2 = win_norm
+            note += f" | Frontmost window bounds (0-1000): [{wx1},{wy1},{wx2},{wy2}]"
         ax_lines = table.lines("norm1000", limit=50) if table else []
         if ax_lines:
             note += "\nElements (#N, @ in 0-1000 grid):\n" + "\n".join(ax_lines)
@@ -358,6 +416,83 @@ class DesktopSession:
         self._inspect_streak = 0
         truncated_multi_click = False
         revisited_click_pt: tuple[int, int] | None = None
+        clamped_scroll_note: str | None = None
+        front_now = None
+        with suppress(Exception):
+            front_now = self.brain.frontmost_app()
+        win_norm = self._front_win_norm
+        if win_norm is None and frame is not None:
+            with suppress(Exception):
+                from ..local_vision import frontmost_window_norm1000
+
+                win_norm = frontmost_window_norm1000(frame)
+                self._front_win_norm = win_norm
+
+        if isinstance(lines, list) and win_norm is not None:
+            wx1, wy1, wx2, wy2 = win_norm
+            ww, wh = max(1, wx2 - wx1), max(1, wy2 - wy1)
+            readonly_chat = self._is_readonly_chat_inspection(front_now)
+            # 1) Guard against accidental clicks on images/videos/bubbles inside the right chat pane
+            #    during read-only chat inspection (prevents full-screen media preview popups).
+            if readonly_chat:
+                right_x_cut = wx1 + int(ww * 0.42)
+                body_y_min = wy1 + int(wh * 0.12)
+                body_y_max = wy1 + int(wh * 0.78)
+                for raw_l in lines:
+                    if not isinstance(raw_l, str):
+                        continue
+                    parts = raw_l.strip().split()
+                    if len(parts) >= 3 and parts[0].lower() in ("click", "double"):
+                        try:
+                            cx, cy = int(float(parts[1])), int(float(parts[2]))
+                        except ValueError:
+                            continue
+                        if right_x_cut <= cx <= wx2 and body_y_min <= cy <= body_y_max:
+                            sx, sy = self._safe_right_pane_pt()
+                            payload = {
+                                "posted": 0,
+                                "changed_after_post": False,
+                                "screen": self.sent.seq if self.sent else 0,
+                                "blocked_media_click": (
+                                    f"Blocked click at ({cx}, {cy}) inside the right chat message area during read-only inspection "
+                                    f"to prevent accidentally opening/zooming an image or video popup! "
+                                    f"You do NOT need to click the right pane before scrolling—call act(lines=['scroll {sx} {sy} 0 -8']) "
+                                    f"or act(lines=['scroll {sx} {sy} 0 8']) directly, or click the LEFT chat list (x < {right_x_cut})."
+                                ),
+                                **self._scratchpad_fields(),
+                                **self._time_budget_fields(),
+                            }
+                            self.brain.print(f"已拦截误点右侧消息区 ({cx},{cy})，防图片放大弹窗")
+                            await self._finish_tool_result(ev.call_id, ev.name, payload)
+                            return
+            # 2) Clamp out-of-window scroll coordinates back inside the frontmost window safe area
+            #    so wheels never fire on desktop wallpaper / background apps outside WeChat.
+            sanitized_lines: list[str] = []
+            for raw_l in lines:
+                if isinstance(raw_l, str) and raw_l.strip().lower().startswith("scroll "):
+                    parts = raw_l.strip().split()
+                    if len(parts) >= 4:
+                        try:
+                            sx_raw, sy_raw = int(float(parts[1])), int(float(parts[2]))
+                            margin_x = min(30, max(12, ww // 12))
+                            margin_y = min(40, max(16, wh // 12))
+                            outside = sx_raw < wx1 + 6 or sx_raw > wx2 - 6 or sy_raw < wy1 + 6 or sy_raw > wy2 - 6
+                            if outside:
+                                if sx_raw > wx2 - 6:
+                                    new_x = wx1 + int(ww * 0.68)
+                                else:
+                                    new_x = max(wx1 + margin_x, min(wx2 - margin_x, sx_raw))
+                                new_y = max(wy1 + margin_y, min(wy2 - margin_y, sy_raw))
+                                parts[1], parts[2] = str(new_x), str(new_y)
+                                raw_l = " ".join(parts)
+                                clamped_scroll_note = (
+                                    f"Adjusted out-of-window scroll ({sx_raw},{sy_raw}) -> ({new_x},{new_y}) "
+                                    f"to stay inside frontmost window [{wx1},{wy1},{wx2},{wy2}]."
+                                )
+                        except ValueError:
+                            pass
+                sanitized_lines.append(raw_l)
+            lines = sanitized_lines
         if isinstance(lines, list) and len(lines) > 1:
             # Harness guard: prevent blind multi-chat switching in a single batch
             # (e.g. `click A -> wait 700 -> click B -> wait 700 -> click C`), which skips
@@ -560,7 +695,19 @@ class DesktopSession:
                 "click the matching search result (or press return) and verify the right-hand chat header matches before reading or finishing."
             )
         act_kind = "scroll" if is_pure_scroll else ("click" if any(x.startswith("click ") for x in low_lines) else "")
-        scroll_hint, click_warn = self._chat_scroll_check_hint(front_after, action_kind=act_kind)
+        last_scroll_dy = 0
+        if is_pure_scroll:
+            for x in low_lines:
+                sp = x.split()
+                if len(sp) >= 5:
+                    with suppress(ValueError):
+                        last_scroll_dy = int(float(sp[4]))
+                elif len(sp) == 4:
+                    with suppress(ValueError):
+                        last_scroll_dy = int(float(sp[3]))
+        scroll_hint, click_warn = self._chat_scroll_check_hint(front_after, action_kind=act_kind, scroll_dy=last_scroll_dy)
+        if clamped_scroll_note:
+            payload["scroll_clamped"] = clamped_scroll_note
         if scroll_hint:
             payload["scroll_check"] = scroll_hint
         if click_warn:
