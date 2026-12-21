@@ -224,8 +224,8 @@ class WinFrontApp:
 
     def open_app(self, pid: int) -> bool:
         try:
-            self._user32.keybd_event(0x12, 0, 0, 0)
-            self._user32.keybd_event(0x12, 0, 2, 0)
+            self._user32.keybd_event(0x85, 0, 0, 0)
+            self._user32.keybd_event(0x85, 0, 2, 0)
         except Exception:
             pass
         return self.activate(pid)

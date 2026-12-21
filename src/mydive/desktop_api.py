@@ -1054,18 +1054,48 @@ class DesktopRuntime:
             return ""
 
     @staticmethod
-    def _win_is_own_window(hwnd: int, pid: int) -> bool:
-        """Return True if a Win32 window belongs to this bridge or its parent MyDive Electron app."""
-        if pid <= 0 or pid == os.getpid() or pid == os.getppid():
-            return True
+    def _win_process_basename(pid: int) -> str:
+        """Return lower-cased executable basename (e.g. 'mydive.exe', 'msedge.exe') for a Win32 PID."""
+        if pid <= 0:
+            return ""
         try:
-            import win32gui
+            import ctypes
+            from ctypes import wintypes
 
-            title = (win32gui.GetWindowText(hwnd) or "").strip()
-            if title in ("MyDive", "MyDive 控制台", "欢迎使用 MyDive") or title.startswith("MyDive "):
-                return True
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            kernel32 = ctypes.windll.kernel32
+            h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(512)
+                size = wintypes.DWORD(len(buf))
+                if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                    return os.path.basename(buf.value).lower()
+            finally:
+                kernel32.CloseHandle(h)
         except Exception:
             pass
+        return ""
+
+    @classmethod
+    def _win_is_own_window(cls, hwnd: int, pid: int) -> bool:
+        """Return True only if a Win32 window actually belongs to MyDive (never match browser tabs by title prefix)."""
+        if pid <= 0 or pid == os.getpid() or pid == os.getppid():
+            return True
+        exe = cls._win_process_basename(pid)
+        if exe == "mydive.exe":
+            return True
+        # Unpacked Electron dev mode runs as electron.exe with exact MyDive window titles.
+        if exe == "electron.exe":
+            try:
+                import win32gui
+
+                title = (win32gui.GetWindowText(hwnd) or "").strip()
+                if title in ("MyDive", "MyDive 控制台", "欢迎使用 MyDive"):
+                    return True
+            except Exception:
+                pass
         return False
 
     @classmethod
@@ -1136,32 +1166,33 @@ class DesktopRuntime:
                 try:
                     # Attach *this* calling thread to both the current foreground thread (e.g. MyDive.exe)
                     # and the target window's thread (e.g. msedge.exe) so SetForegroundWindow bypasses
-                    # Windows' Foreground Lock Timeout reliably.
+                    # Windows' Foreground Lock Timeout reliably without sending Alt (which focuses menu bars).
                     for other_tid in (fg_tid, tgt_tid):
                         if other_tid and other_tid != my_tid and (my_tid, other_tid) not in attached:
                             if user32.AttachThreadInput(my_tid, other_tid, True):
                                 attached.append((my_tid, other_tid))
                     try:
                         win32gui.BringWindowToTop(hwnd)
+                        user32.SetActiveWindow(hwnd)
                     except Exception:
                         pass
                     try:
                         win32gui.SetForegroundWindow(hwnd)
                     except Exception:
                         pass
-                    for _ in range(8):
+                    for _ in range(10):
                         if win32gui.GetForegroundWindow() == hwnd:
                             return True
                         time.sleep(0.02)
-                    # Fallback for strict foreground lock: tap ALT (VK_MENU=0x12) then retry SetForegroundWindow.
+                    # Neutral key fallback (VK_F22=0x85, never triggers browser Alt menu bar / input blur).
                     try:
-                        user32.keybd_event(0x12, 0, 0, 0)
-                        user32.keybd_event(0x12, 0, 2, 0)
+                        user32.keybd_event(0x85, 0, 0, 0)
+                        user32.keybd_event(0x85, 0, 2, 0)
                         win32gui.BringWindowToTop(hwnd)
                         win32gui.SetForegroundWindow(hwnd)
                     except Exception:
                         pass
-                    for _ in range(8):
+                    for _ in range(10):
                         if win32gui.GetForegroundWindow() == hwnd:
                             return True
                         time.sleep(0.02)
