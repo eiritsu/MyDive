@@ -17,17 +17,20 @@ from .base import Answer, MalformedDecision
 from .jev import systemone_answers, systemone_questions
 from .structured import levels, validate
 
-DEFAULT_MODEL = "multilingual"
+DEFAULT_MODEL = ""
 DEFAULT_URL = "http://127.0.0.1:8000/v1"
 
 
 class LayaDecider:
     text_only = True
 
-    def __init__(self, model: str = DEFAULT_MODEL, *, base_url: str = DEFAULT_URL):
-        self.model = model or DEFAULT_MODEL
+    def __init__(self, model: str = DEFAULT_MODEL, *, base_url: str = DEFAULT_URL, api_key: str | None = None):
+        # An empty model means server-side auto-routing; preserve that choice instead of
+        # silently pinning every request to the multilingual checkpoint.
+        self.model = str(model or "").strip()
+        self.api_key = str(api_key or "").strip() or None
         self.base_url = (base_url or DEFAULT_URL).strip().rstrip("/")
-        self.name = f"laya:{self.model}"
+        self.name = f"laya:{self.model or 'auto'}"
         self._router = None
 
     def _get_router(self):
@@ -40,28 +43,12 @@ class LayaDecider:
     def _predict_local(self, questions, text: str, start: float) -> list[Answer]:
         router = self._get_router()
         q_map = systemone_questions(questions)
-        raw = router.predict(text or "", q_map)
+        raw = router.predict(text or "", q_map, model=self.model or None)
         reply = raw if isinstance(raw, dict) and "answers" in raw else {"answers": raw}
         try:
             return systemone_answers(questions, reply, self.name, start)
-        except Exception:
-            out: list[Answer] = []
-            ms = (perf_counter() - start) * 1000
-            table = reply.get("answers") if isinstance(reply, dict) else {}
-            for q in questions:
-                row = table.get(q.name) if isinstance(table, dict) else None
-                a = Answer(q.name, q.kind, backend=self.name, latency_ms=ms)
-                if isinstance(row, dict):
-                    if q.kind == "predicate":
-                        a.probability = float(row.get("noul", row.get("probability", 0.5)))
-                    elif q.kind == "choice":
-                        probs = row.get("probabilities") or {}
-                        a.probabilities = {str(k): float(v) for k, v in probs.items()}
-                        a.choice = row.get("choice") or (max(a.probabilities, key=a.probabilities.get) if a.probabilities else None)
-                    else:
-                        a.score = float(row.get("score", 0.0))
-                out.append(a)
-            return out
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise MalformedDecision("Laya returned no usable answers") from None
 
     async def decide(self, questions, *, text="", images=(), state=None):
         if not questions:
@@ -71,16 +58,18 @@ class LayaDecider:
         if self.base_url in ("local", "inprocess"):
             return await asyncio.to_thread(self._predict_local, questions, text, start)
         body = {
-            "model": self.model,
             "state": {"text": text, "context": state or {}},
             "questions": systemone_questions(questions),
         }
-        response = await client(self.base_url).post(f"{self.base_url}/systemone", json=body, timeout=6)
+        if self.model:
+            body["model"] = self.model
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
+        response = await client(self.base_url).post(f"{self.base_url}/systemone", json=body, headers=headers, timeout=6)
         if response.status_code >= 400:
             raise MalformedDecision(f"Laya server answered HTTP {response.status_code}")
         try:
             return systemone_answers(questions, response.json(), self.name, start)
-        except (ValueError, RecursionError):
+        except (ValueError, TypeError, KeyError, RecursionError):
             raise MalformedDecision("Laya server sent no usable answers") from None
 
 
@@ -88,4 +77,5 @@ def create(model: str, config) -> LayaDecider:
     return LayaDecider(
         model or DEFAULT_MODEL,
         base_url=config.base_url("laya") or DEFAULT_URL,
+        api_key=config.api_key("laya"),
     )

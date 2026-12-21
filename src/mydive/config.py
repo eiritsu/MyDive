@@ -39,6 +39,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
+    "laya": ["MYDIVE_LAYA_API_KEY", "LAYA_API_KEY"],
     "dexter": ["MYDIVE_DEXTER_KEY"],
 }
 

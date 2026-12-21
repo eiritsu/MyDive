@@ -102,7 +102,7 @@ def default_settings() -> dict[str, Any]:
         "tts_custom_voice": "alloy",
         "decider_mode": "local",  # local | laya | systemone | same | provider | custom
         "laya_url": "http://127.0.0.1:8000/v1",
-        "laya_model": "multilingual",
+        "laya_model": "",
         "systemone_url": "http://127.0.0.1:8000",
         "systemone_model": "omlab/VLX-Decide-1.0-2B",
         "systemone_api_key": "",
@@ -301,6 +301,8 @@ class DesktopRuntime:
         self.laya_install: dict[str, Any] = {"status": "idle", "note": "", "error": ""}
         self._laya_proc: Any = None
         self._mcp_proc: Any = None
+        self._mcp_lock = threading.Lock()
+        self._confirm_lock = threading.Lock()
         self.session_context: list[dict[str, Any]] = []
         self.last_interrupted: dict[str, Any] | None = None
 
@@ -698,7 +700,7 @@ class DesktopRuntime:
             "running": running,
             "managed": managed,
             "url": url,
-            "model": str(settings.get("laya_model") or "multilingual"),
+            "model": str(settings.get("laya_model") or ""),
             "install": inst,
         }
 
@@ -750,8 +752,9 @@ class DesktopRuntime:
         env = dict(os.environ)
         env["LAYA_HOST"] = host
         env["LAYA_PORT"] = port
-        env["LAYA_MODELS"] = "multilingual"
-        env["LAYA_DEFAULT_MODEL"] = "multilingual"
+        selected_model = str(settings.get("laya_model") or "").strip()
+        env["LAYA_MODELS"] = selected_model or "multilingual"
+        env["LAYA_DEFAULT_MODEL"] = selected_model or "multilingual"
         env["LAYA_PRELOAD"] = "1"
         if settings.get("hf_endpoint"):
             env["HF_ENDPOINT"] = str(settings["hf_endpoint"])
@@ -940,7 +943,12 @@ class DesktopRuntime:
         }
 
     def start_mcp_http(self) -> dict[str, Any]:
+        with self._mcp_lock:
+            return self._start_mcp_http_locked()
+
+    def _start_mcp_http_locked(self) -> dict[str, Any]:
         import subprocess
+        import socket
 
         with self.lock:
             if self._mcp_proc is not None and self._mcp_proc.poll() is None:
@@ -972,19 +980,42 @@ class DesktopRuntime:
         )
         with self.lock:
             self._mcp_proc = proc
-        time.sleep(0.6)
-        return self.mcp_status()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                with self.lock:
+                    if self._mcp_proc is proc:
+                        self._mcp_proc = None
+                return {**self.mcp_status(), "error": f"HTTP MCP 进程已退出（{proc.returncode}）"}
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    return self.mcp_status()
+            except OSError:
+                time.sleep(0.05)
+        return {**self.mcp_status(), "error": "HTTP MCP 启动超时，端口未监听"}
 
     def stop_mcp_http(self) -> dict[str, Any]:
-        with self.lock:
-            proc = self._mcp_proc
-            self._mcp_proc = None
-        if proc is not None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-        return self.mcp_status()
+        with self._mcp_lock:
+            with self.lock:
+                proc = self._mcp_proc
+                self._mcp_proc = None
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            return self.mcp_status()
 
     def regen_mcp_token(self) -> dict[str, Any]:
         import secrets
@@ -1709,8 +1740,9 @@ class DesktopRuntime:
             from .decide.laya import LayaDecider
 
             return LayaDecider(
-                model=str(settings.get("laya_model") or "multilingual").strip(),
+                model=str(settings.get("laya_model") or "").strip(),
                 base_url=str(settings.get("laya_url") or "http://127.0.0.1:8000/v1").strip(),
+                api_key=cfg.api_key("laya"),
             )
         if mode == "systemone":
             from .decide.systemone import SystemOneDecider
@@ -1891,49 +1923,65 @@ class DesktopRuntime:
                     return False
                 if c.get("skip_confirm"):
                     return True
-            # Snapshot the active target window BEFORE the user clicks "Allow" in MyDive's popover,
-            # which steals foreground focus on Windows & macOS and would otherwise swallow the
-            # confirmed Return/click/type right after confirmation.
-            captured_target = await asyncio.to_thread(self._capture_caller_focus)
-            if captured_target:
-                last_confirm_target = captured_target
-            target_focus = captured_target or last_confirm_target
             timeout_s = max(5, min(30, int(settings.get("countdown") or 8)))
             cid = uuid.uuid4().hex[:8]
             ev = threading.Event()
-            with self.lock:
-                c = self._controls.get(tid)
-                if c is None or c["cancel"].is_set() or self.active_tasks.get(tid) is not task:
-                    return False
-                self._confirm_event = ev
-                self._confirm_allow = False
-                self.pending_confirm = {
-                    "id": cid,
-                    "task_id": tid,
-                    "command": describe_command(cmd),
-                    "reason": str(getattr(verdict, "reason", "") or "高风险操作"),
-                    "expires_at": time.time() + timeout_s,
-                    "timeout_s": timeout_s,
-                }
-                self.status = "confirm"
-                self.status_note = f"等待确认：{describe_command(cmd)}"
-            self.broadcast()
+            # Acquire confirmation lock off the asyncio event loop so concurrent tasks
+            # never freeze the loop, and guard the entire section with try/finally.
+            await asyncio.to_thread(self._confirm_lock.acquire)
             allowed = False
+            target_focus: dict[str, Any] | None = None
+            registered = False
             try:
+                # Snapshot the active target window after acquiring the confirm lock (so sequential
+                # confirmations always read the live foreground app) and before showing the card.
+                captured_target = await asyncio.to_thread(self._capture_caller_focus)
+                if captured_target:
+                    last_confirm_target = captured_target
+                target_focus = captured_target or last_confirm_target
+                with self.lock:
+                    c = self._controls.get(tid)
+                    if c is None or c["cancel"].is_set() or self.active_tasks.get(tid) is not task:
+                        return False
+                    if c.get("skip_confirm"):
+                        return True
+                    self._confirm_event = ev
+                    self._confirm_allow = False
+                    self.pending_confirm = {
+                        "id": cid,
+                        "task_id": tid,
+                        "command": describe_command(cmd),
+                        "reason": str(getattr(verdict, "reason", "") or "高风险操作"),
+                        "expires_at": time.time() + timeout_s,
+                        "timeout_s": timeout_s,
+                    }
+                    self.status = "confirm"
+                    self.status_note = f"等待确认：{describe_command(cmd)}"
+                    registered = True
+                self.broadcast()
                 await asyncio.to_thread(ev.wait, timeout_s)
                 with self.lock:
                     c = self._controls.get(tid)
                     allowed = bool(self._confirm_allow) and c is not None and not c["cancel"].is_set()
             finally:
-                with self.lock:
-                    if self.pending_confirm and self.pending_confirm.get("id") == cid:
-                        self.pending_confirm = None
-                    self._confirm_event = None
-                    self._sync_primary_locked()
-                self.broadcast()
+                if registered:
+                    with self.lock:
+                        if self.pending_confirm and self.pending_confirm.get("id") == cid:
+                            self.pending_confirm = None
+                        if self._confirm_event is ev:
+                            self._confirm_event = None
+                        self._sync_primary_locked()
+                    try:
+                        self.broadcast()
+                    except Exception:
+                        pass
+                self._confirm_lock.release()
             if allowed and target_focus:
                 restored = await asyncio.to_thread(self._restore_caller_focus, target_focus)
-                if restored:
+                if not restored:
+                    allowed = False
+                    self._append_step(task, "确认已收到，但目标窗口未恢复到前台，已暂停此步")
+                else:
                     await asyncio.sleep(0.12)
             return allowed
 
@@ -2514,5 +2562,6 @@ def serve_desktop(host: str = "127.0.0.1", port: int = 8766) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        runtime.stop_mcp_http()
         server.server_close()
     return 0

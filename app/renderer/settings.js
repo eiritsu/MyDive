@@ -556,7 +556,7 @@ function renderControl() {
       </div>
       <div class="row">
         <div class="row-info"><span class="row-title">Laya 模型名</span><span class="row-sub">中文推荐 multilingual，纯英文可用 english，留空自动路由</span></div>
-        <input type="text" id="inpLayaModel" class="mono" style="width:285px" value="${esc(s.laya_model || "multilingual")}" />
+        <input type="text" id="inpLayaModel" class="mono" style="width:285px" value="${esc(s.laya_model || "")}" />
       </div>`;
   }
 
@@ -646,12 +646,12 @@ function renderControl() {
             <span class="row-sub">推荐「本地规则」或本地部署的「Laya 决策模型」，避免远程模型超时拖慢每一步操作。</span>
           </div>
           <select id="selDeciderMode" style="width:230px">
-            <option value="local" ${dMode === "local" ? "selected" : ""}>本地规则 (local · 零延迟)</option>
-            <option value="laya" ${dMode === "laya" ? "selected" : ""}>Laya 本地决策模型 (~30ms)</option>
-            <option value="systemone" ${dMode === "systemone" ? "selected" : ""}>SystemOne / VLX 视觉核验 (DeskDive 兼容)</option>
+            <option value="local" ${dMode === "local" ? "selected" : ""}>本地规则</option>
+            <option value="laya" ${dMode === "laya" ? "selected" : ""}>Laya 本地决策模型</option>
+            <option value="systemone" ${dMode === "systemone" ? "selected" : ""}>SystemOne / VLX 视觉核验</option>
             <option value="custom" ${dMode === "custom" ? "selected" : ""}>自定义 URL + API / Ollama</option>
             <option value="provider" ${dMode === "provider" ? "selected" : ""}>已配置提供商 / 渠道</option>
-            <option value="same" ${dMode === "same" ? "selected" : ""}>跟随当前主规划模型（较慢）</option>
+            <option value="same" ${dMode === "same" ? "selected" : ""}>跟随当前主规划模型</option>
           </select>
         </div>
         ${layaBlock}

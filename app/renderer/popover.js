@@ -1,5 +1,5 @@
 const input = $("askInput");
-let state, pending = false, connected = false, lastSpoken = "", lastConfirmId = "", confirmTick = null, wasRunning = false;
+let state, pending = false, connected = false, lastSpoken = "", lastConfirmId = "", confirmTick = null, wasRunning = false, confirmResolving = false;
 let recording = false, transcribing = false;
 let mediaStream = null, audioCtx = null, audioProc = null, pcmChunks = [], recTimer = null, recStart = 0;
 let specId = 0, specPromise = null, specResult = "", specValid = false, specChunkCount = 0;
@@ -293,6 +293,7 @@ function render(st) {
 function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is_error, recent, pending_confirm, last_interrupted, session_turns, session_context }) {
   clearInterval(confirmTick);
   confirmTick = null;
+  if (!pending_confirm) confirmResolving = false;
   const area = $("activityArea");
   const blocks = [];
   const actives = (active_tasks && active_tasks.length) ? active_tasks : (current ? [current] : []);
@@ -360,12 +361,27 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
   area.innerHTML = blocks.join("");
   if (pending_confirm) {
     const resolveConfirmClick = async (payload) => {
+      if (confirmResolving) return;
+      confirmResolving = true;
+      ["btnConfirmAllow", "btnConfirmSkip", "btnConfirmDeny"].forEach((id) => { if ($(id)) $(id).disabled = true; });
       const activeMode = state?.current?.mode || state?.settings?.mode || "drive";
-      if (payload.allow && activeMode === "drive") {
-        window.mydive.hidePopover();
-        await new Promise((r) => setTimeout(r, 80));
+      const hideFirst = Boolean(payload.allow && activeMode === "drive");
+      try {
+        if (hideFirst) {
+          // Release OS foreground focus BEFORE waking the backend confirm handler so
+          // _restore_caller_focus() never races against a still-focused MyDive popover.
+          window.mydive.hidePopover();
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        const result = await post("/api/task/confirm", payload);
+        if (!result || result.ok !== true) throw new Error("确认请求未被接受");
+      } catch (err) {
+        confirmResolving = false;
+        if (hideFirst) window.mydive.showPopover();
+        ["btnConfirmAllow", "btnConfirmSkip", "btnConfirmDeny"].forEach((id) => { if ($(id)) $(id).disabled = false; });
+        const allow = $("btnConfirmAllow");
+        if (allow) { allow.textContent = "重试确认"; allow.title = String(err?.message || err); }
       }
-      await post("/api/task/confirm", payload).catch(() => {});
     };
     $("btnConfirmAllow").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: true });
     $("btnConfirmSkip").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: true, skip_rest: true });
