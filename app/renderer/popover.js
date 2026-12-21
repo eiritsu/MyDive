@@ -64,8 +64,8 @@ function notice(text = "", tab) {
 }
 
 function syncRun() {
-  $("btnRun").disabled = pending || transcribing || !connected || !input.value.trim() || Boolean(state?.current);
-  $("btnVoice").disabled = pending || transcribing || !connected || Boolean(state?.current);
+  $("btnRun").disabled = pending || transcribing || !connected || !input.value.trim();
+  $("btnVoice").disabled = pending || transcribing || !connected;
   $("btnVoice").classList.toggle("recording", recording);
   $("btnVoice").innerHTML = icon("microphone", 14);
   $("btnVoice").title = recording ? "点击停止并转写" : "点击语音输入";
@@ -252,9 +252,15 @@ function render(st) {
   const labels = { idle: "就绪", thinking: "思考中", working: "执行中", confirm: "待确认", done: "已完成", error: "异常",
     asked: "待补充", max_turns: "未完成", unverified: "待核实" };
   const incomplete = ["asked", "max_turns", "unverified"].includes(st.status);
+  const activeCount = (st.active_tasks || []).length || (st.current ? 1 : 0);
+  const queuedCount = (st.queued_tasks || []).length;
   if (!recording && !transcribing) {
-    $("statusLabel").textContent = labels[st.status] || "就绪";
-    $("statusDot").className = `dot ${st.pending_confirm || incomplete ? "hold" : st.current ? "working" : st.answer_is_error ? "error" : "ready"}`;
+    $("statusLabel").textContent = activeCount > 1
+      ? `并发中 (${activeCount})`
+      : queuedCount > 0 && activeCount > 0
+        ? `执行中 · 排队 ${queuedCount}`
+        : (labels[st.status] || "就绪");
+    $("statusDot").className = `dot ${st.pending_confirm || incomplete ? "hold" : activeCount ? "working" : st.answer_is_error ? "error" : "ready"}`;
   }
   if (st.pending_confirm && st.pending_confirm.id !== lastConfirmId) {
     lastConfirmId = st.pending_confirm.id;
@@ -270,10 +276,10 @@ function render(st) {
   $("modeSegments").innerHTML = Object.entries(modes)
     .map(([key, label]) => {
       const locked = controlsInput(key) && !drive_consent;
-      return `<button data-mode="${key}" class="${key === mode ? "active" : ""}" ${st.current ? "disabled" : ""}>${locked ? icon("lock", 11) : ""}${label}</button>`;
+      return `<button data-mode="${key}" class="${key === mode ? "active" : ""}">${locked ? icon("lock", 11) : ""}${label}</button>`;
     })
     .join("");
-  const nowRunning = Boolean(st.current);
+  const nowRunning = activeCount > 0;
   if (wasRunning && !nowRunning && (st.status === "done" || st.status === "error" || incomplete)) {
     window.mydive.showPopover();
   }
@@ -284,11 +290,13 @@ function render(st) {
   renderActivity(st);
 }
 
-function renderActivity({ current, answer, answer_is_error, recent, pending_confirm, last_interrupted, session_turns, session_context }) {
+function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is_error, recent, pending_confirm, last_interrupted, session_turns, session_context }) {
   clearInterval(confirmTick);
   confirmTick = null;
   const area = $("activityArea");
   const blocks = [];
+  const actives = (active_tasks && active_tasks.length) ? active_tasks : (current ? [current] : []);
+  const queued = queued_tasks || [];
   if (pending_confirm) {
     const rem = Math.max(0, Math.ceil((pending_confirm.expires_at || 0) - Date.now() / 1000));
     blocks.push(`
@@ -303,11 +311,24 @@ function renderActivity({ current, answer, answer_is_error, recent, pending_conf
         </div>
       </div>`);
   }
-  if (current) {
-    const steps = current.steps.slice(-4).map((s) => `<div class="step">${s.status === "done" ? icon("check", 14) : `<span class="dot working"></span>`}${esc(s.text)}</div>`);
-    blocks.push(`<div class="block"><div class="toolbar"><span class="truncate spacer">${esc(current.title)}</span><button id="stop" class="btn btn-sm btn-danger">停止</button></div>${steps.join("")}</div>`);
+  if (actives.length || queued.length) {
+    const total = actives.length + queued.length;
+    const header = total > 1
+      ? `<div class="toolbar"><span class="dot working"></span><span>并发任务（${actives.length} 运行${queued.length ? ` · ${queued.length} 排队` : ""}）</span><span class="spacer"></span><button id="stop" class="btn btn-sm btn-danger">全部停止</button></div>`
+      : "";
+    const activeCards = actives.map((t) => {
+      const steps = (t.steps || []).slice(-(actives.length > 1 ? 2 : 4))
+        .map((s) => `<div class="step">${s.status === "done" ? icon("check", 13) : `<span class="dot working"></span>`}${esc(s.text)}</div>`)
+        .join("");
+      return `<div class="task-lane"><div class="toolbar"><span class="mode-pill">${esc(modes[t.mode] || t.mode)}</span><span class="truncate spacer">${esc(t.title)}</span><button class="btn btn-sm btn-danger" data-stop-id="${esc(t.id)}">停止</button></div>${steps}</div>`;
+    });
+    const queuedCards = queued.map((t) =>
+      `<div class="task-lane queued"><div class="toolbar"><span class="mode-pill">排队</span><span class="truncate spacer">${esc(t.title)}</span><button class="btn btn-sm" data-stop-id="${esc(t.id)}">取消</button></div></div>`
+    );
+    blocks.push(`<div class="block">${header}${activeCards.join("")}${queuedCards.join("")}</div>`);
   }
-  if (!current && last_interrupted && last_interrupted.task) {
+  const hasRunning = actives.length > 0;
+  if (!hasRunning && last_interrupted && last_interrupted.task) {
     const doneCnt = (last_interrupted.steps || []).length;
     blocks.push(`
       <div class="block">
@@ -319,7 +340,7 @@ function renderActivity({ current, answer, answer_is_error, recent, pending_conf
         <div class="subtle">${esc(last_interrupted.reason || "已暂停")}${doneCnt ? ` · 已保留 ${doneCnt} 步进度` : ""}</div>
       </div>`);
   }
-  if (!current && session_turns > 0 && (session_context || []).length) {
+  if (!hasRunning && session_turns > 0 && (session_context || []).length) {
     const turns = session_context
       .slice(-3)
       .map(
@@ -327,10 +348,10 @@ function renderActivity({ current, answer, answer_is_error, recent, pending_conf
       )
       .join("");
     blocks.push(`<div class="block"><div class="toolbar"><span class="dot ready"></span><span>会话上下文（${session_turns} 轮）</span><span class="spacer"></span><button id="btnNewSession" class="btn btn-sm">新会话</button></div>${turns}</div>`);
-  } else if (answer && !current) {
+  } else if (answer && !hasRunning) {
     blocks.push(`<div class="block"><div class="toolbar">${answer_is_error ? "执行异常" : "执行回复"}</div><div class="answer ${answer_is_error ? "error" : ""}">${esc(answer)}</div></div>`);
   }
-  if (recent.length && !current && !session_turns) {
+  if (recent.length && !hasRunning && !session_turns) {
     const items = recent.slice(0, 4).map((r) => `<button class="recent" data-replay="${esc(r.title)}">
       <span class="dot ${r.state === "done" ? "ready" : "hold"}"></span><span class="truncate spacer">${esc(r.title)}</span>
       <span class="subtle">${modes[r.mode] || ""}</span></button>`);
@@ -366,7 +387,10 @@ function renderActivity({ current, answer, answer_is_error, recent, pending_conf
   if ($("btnNewSession")) {
     $("btnNewSession").onclick = () => post("/api/session/reset", {}).catch(() => {});
   }
-  if ($("stop")) $("stop").onclick = stop;
+  if ($("stop")) $("stop").onclick = () => stop();
+  area.querySelectorAll("[data-stop-id]").forEach((btn) => {
+    btn.onclick = () => stop(btn.dataset.stopId);
+  });
   area.querySelectorAll("[data-replay]").forEach((btn) => {
     btn.onclick = () => { input.value = btn.dataset.replay; input.focus(); syncRun(); };
   });
@@ -374,7 +398,7 @@ function renderActivity({ current, answer, answer_is_error, recent, pending_conf
 
 async function runTask() {
   const text = input.value.trim();
-  if (!text || pending || transcribing || !connected || Boolean(state?.current)) return;
+  if (!text || pending || transcribing || !connected) return;
   const { provider, mode } = state.settings;
   const model = state.builtin_providers.find((p) => p.id === provider);
   if (model?.key_env && !state.saved_key_envs.includes(model.key_env)) {
@@ -384,7 +408,8 @@ async function runTask() {
   notice();
   syncRun();
   try {
-    if (mode === "drive") {
+    const hasActiveDrive = (state?.active_tasks || []).some((t) => t.mode === "drive");
+    if (mode === "drive" && !hasActiveDrive) {
       window.mydive.hidePopover();
       await new Promise((r) => setTimeout(r, 80));
     }
@@ -399,9 +424,9 @@ async function runTask() {
   }
 }
 
-async function stop() {
+async function stop(taskId = "") {
   post("/api/voice/stop-speak", {}).catch(() => {});
-  try { await post("/api/task/stop", {}); }
+  try { await post("/api/task/stop", taskId ? { id: taskId } : {}); }
   catch { notice("停止请求失败，请重试。"); }
 }
 

@@ -1,0 +1,859 @@
+"""Lightweight multi-browser direct control lane (zero extra dependencies).
+
+Supports:
+- Chromium (Chrome / Edge / Brave / Arc) on macOS & Windows via CDP (`9222`)
+- Firefox on macOS & Windows via built-in WebDriver BiDi (`9229`, over `websockets`)
+- Safari on macOS via native AppleScript (`osascript` + `do JavaScript`)
+
+All operations run without moving the physical cursor or waiting on screenshot loops.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CDP_PORTS = (9222, 9223, 9333)
+DEFAULT_FIREFOX_PORT = 9229
+
+
+def _cdp_ports(preferred: int | None = None) -> list[int]:
+    out: list[int] = []
+    for p in (preferred, os.environ.get("MYDIVE_CDP_PORT"), *DEFAULT_CDP_PORTS):
+        try:
+            n = int(p)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if 1024 <= n <= 65535 and n not in out:
+            out.append(n)
+    return out or [9222]
+
+
+def _http_json(port: int, path: str, *, method: str = "GET", timeout: float = 1.2) -> Any:
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="ignore").strip()
+    return json.loads(raw) if raw else {}
+
+
+def discover_cdp_port(preferred: int | None = None) -> tuple[int | None, dict[str, Any]]:
+    for port in _cdp_ports(preferred):
+        try:
+            info = _http_json(port, "/json/version", timeout=0.4)
+            if isinstance(info, dict) and info.get("webSocketDebuggerUrl"):
+                return port, info
+        except Exception:
+            continue
+    return None, {}
+
+
+def _find_chromium_binary(prefer: str = "") -> str | None:
+    pref = prefer.lower()
+    if sys.platform == "darwin":
+        candidates = [
+            ("chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ("edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ("brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            ("arc", "/Applications/Arc.app/Contents/MacOS/Arc"),
+            ("chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ]
+        if pref:
+            candidates.sort(key=lambda kv: 0 if pref in kv[0] else 1)
+        for _, c in candidates:
+            if os.path.isfile(c):
+                return c
+    elif sys.platform == "win32":
+        roots = [
+            os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+            os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+            os.environ.get("LOCALAPPDATA", ""),
+        ]
+        rels = [
+            ("chrome", r"Google\Chrome\Application\chrome.exe"),
+            ("edge", r"Microsoft\Edge\Application\msedge.exe"),
+            ("brave", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ]
+        if pref:
+            rels.sort(key=lambda kv: 0 if pref in kv[0] else 1)
+        for _, rel in rels:
+            for r in roots:
+                if not r:
+                    continue
+                p = os.path.join(r, rel)
+                if os.path.isfile(p):
+                    return p
+    for name in ("google-chrome", "chromium", "msedge"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _find_firefox_binary() -> str | None:
+    if sys.platform == "darwin":
+        for c in (
+            "/Applications/Firefox.app/Contents/MacOS/firefox",
+            "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox",
+            "/Applications/Firefox Nightly.app/Contents/MacOS/firefox",
+        ):
+            if os.path.isfile(c):
+                return c
+    elif sys.platform == "win32":
+        for r in (
+            os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+            os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+            os.environ.get("LOCALAPPDATA", ""),
+        ):
+            if not r:
+                continue
+            for rel in (r"Mozilla Firefox\firefox.exe", r"Firefox Developer Edition\firefox.exe"):
+                p = os.path.join(r, rel)
+                if os.path.isfile(p):
+                    return p
+    return shutil.which("firefox")
+
+
+def _spawn_detached(cmd: list[str]) -> None:
+    kw: dict[str, Any] = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen(cmd, **kw)
+
+
+# Shared DOM extraction & action JS snippets used across CDP, Firefox BiDi & Safari.
+_READ_JS = r"""(() => {
+  const txt = (document.body?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
+  const els = [];
+  const seen = new Set();
+  const nodes = document.querySelectorAll("a[href],button,input,textarea,select,[role=button],[role=link],[role=textbox],[contenteditable=true]");
+  for (const el of nodes) {
+    if (els.length >= 45) break;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > window.innerHeight * 2) continue;
+    const st = getComputedStyle(el);
+    if (st.visibility === "hidden" || st.display === "none") continue;
+    const tag = el.tagName.toLowerCase();
+    const label = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("title") || el.value || "").trim().replace(/\s+/g, " ").slice(0, 60);
+    if (!label && tag !== "input" && tag !== "textarea") continue;
+    let sel = "";
+    if (el.id) sel = "#" + CSS.escape(el.id);
+    else if (el.getAttribute("name")) sel = `${tag}[name="${el.getAttribute("name").replace(/"/g, '\\"')}"]`;
+    else if (el.getAttribute("aria-label")) sel = `${tag}[aria-label="${el.getAttribute("aria-label").replace(/"/g, '\\"')}"]`;
+    else if (el.getAttribute("placeholder")) sel = `${tag}[placeholder="${el.getAttribute("placeholder").replace(/"/g, '\\"')}"]`;
+    else {
+      const idx = els.length;
+      el.setAttribute("data-mydive-id", String(idx));
+      sel = `[data-mydive-id="${idx}"]`;
+    }
+    if (seen.has(sel)) continue;
+    seen.add(sel);
+    const item = { tag, label, selector: sel };
+    if (tag === "a" && el.href) item.href = el.href.slice(0, 140);
+    if (tag === "input" || tag === "textarea") item.type = el.type || tag;
+    els.push(item);
+  }
+  return JSON.stringify({ url: location.href, title: document.title, text: txt, elements: els });
+})()"""
+
+
+def _click_js(selector: str, text: str) -> str:
+    return f"""(() => {{
+      const sel = {json.dumps(selector.strip())}, txt = {json.dumps(text.strip().lower())};
+      let el = sel ? document.querySelector(sel) : null;
+      if (!el && txt) {{
+        const nodes = document.querySelectorAll("a,button,[role=button],[role=link],input[type=submit],label,span,div");
+        for (const n of nodes) {{
+          const t = (n.innerText || n.getAttribute("aria-label") || n.value || "").trim().toLowerCase();
+          if (t && (t === txt || t.includes(txt))) {{
+            const r = n.getBoundingClientRect();
+            if (r.width >= 4 && r.height >= 4) {{ el = n; break; }}
+          }}
+        }}
+      }}
+      if (!el) return JSON.stringify({{ok: false, error: "未找到匹配元素"}});
+      el.scrollIntoView({{block: "center", behavior: "instant"}});
+      el.click();
+      return JSON.stringify({{ok: true, tag: el.tagName.toLowerCase(), label: (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 80)}});
+    }})()"""
+
+
+def _fill_js(selector: str, value: str, submit: bool) -> str:
+    return f"""(() => {{
+      const sel = {json.dumps(selector.strip())}, val = {json.dumps(value)}, sub = {json.dumps(bool(submit))};
+      let el = sel ? document.querySelector(sel) : document.querySelector("input:not([type=hidden]),textarea,[contenteditable=true]");
+      if (!el) return JSON.stringify({{ok: false, error: "未找到输入框"}});
+      el.focus();
+      if (el.isContentEditable) {{
+        el.textContent = val;
+      }} else {{
+        const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter) setter.call(el, val);
+        else el.value = val;
+      }}
+      el.dispatchEvent(new Event("input", {{bubbles: true}}));
+      el.dispatchEvent(new Event("change", {{bubbles: true}}));
+      if (sub) {{
+        el.dispatchEvent(new KeyboardEvent("keydown", {{key: "Enter", code: "Enter", keyCode: 13, bubbles: true}}));
+        el.dispatchEvent(new KeyboardEvent("keyup", {{key: "Enter", code: "Enter", keyCode: 13, bubbles: true}}));
+        if (el.form && typeof el.form.requestSubmit === "function") el.form.requestSubmit();
+        else if (el.form) el.form.submit();
+      }}
+      return JSON.stringify({{ok: true, tag: el.tagName.toLowerCase(), submitted: sub}});
+    }})()"""
+
+
+def _norm_url(url: str) -> str:
+    u = (url or "").strip() or "about:blank"
+    if "://" not in u and u != "about:blank":
+        u = "https://" + u
+    return u
+
+
+# ------------------------------------------------------------------ Chromium CDP
+
+def launch_cdp_browser(port: int = 9222, *, url: str = "about:blank", prefer: str = "") -> dict[str, Any]:
+    existing, info = discover_cdp_port(port)
+    if existing:
+        return {"ok": True, "browser_kind": "chromium", "port": existing, "browser": info.get("Browser", ""), "launched": False}
+    exe = _find_chromium_binary(prefer)
+    if not exe:
+        return {"ok": False, "error": "未找到 Chrome / Edge / Brave 浏览器"}
+    profile = Path.home() / ".config" / "mydive" / "cdp-profile"
+    profile.mkdir(parents=True, exist_ok=True)
+    _spawn_detached([
+        exe,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        _norm_url(url),
+    ])
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        found, ver = discover_cdp_port(port)
+        if found:
+            return {"ok": True, "browser_kind": "chromium", "port": found, "browser": ver.get("Browser", ""), "launched": True}
+        time.sleep(0.2)
+    return {"ok": False, "error": f"已启动浏览器但 CDP 端口 {port} 未就绪"}
+
+
+async def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, timeout: float = 8.0) -> Any:
+    import websockets
+
+    async with asyncio.timeout(timeout):
+        async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, open_timeout=3.0) as ws:
+            await ws.send(json.dumps({"id": 1, "method": method, "params": params or {}}))
+            while True:
+                msg = json.loads(await ws.recv())
+                if msg.get("id") == 1:
+                    if "error" in msg:
+                        raise RuntimeError(str(msg["error"].get("message") or msg["error"]))
+                    return msg.get("result") or {}
+
+
+def _list_tabs_sync(port: int) -> list[dict[str, Any]]:
+    raw = _http_json(port, "/json/list", timeout=1.5)
+    tabs: list[dict[str, Any]] = []
+    for item in raw if isinstance(raw, list) else []:
+        if item.get("type") != "page":
+            continue
+        url = str(item.get("url") or "")
+        if url.startswith(("devtools://", "chrome-extension://")):
+            continue
+        tabs.append({
+            "id": str(item.get("id") or ""),
+            "title": str(item.get("title") or "")[:120],
+            "url": url[:300],
+            "ws": str(item.get("webSocketDebuggerUrl") or ""),
+        })
+    return tabs
+
+
+def _pick_tab(tabs: list[dict[str, Any]], tab_id: str | None = None) -> dict[str, Any]:
+    if not tabs:
+        raise RuntimeError("浏览器当前没有打开的页面标签")
+    if tab_id:
+        for t in tabs:
+            if t["id"] == tab_id or t["id"].startswith(tab_id):
+                return t
+    return tabs[0]
+
+
+async def _ensure_cdp_port(preferred: int | None = None, *, auto_launch: bool = True, prefer_bin: str = "") -> int:
+    port, _ = await asyncio.to_thread(discover_cdp_port, preferred)
+    if port:
+        return port
+    if not auto_launch:
+        raise RuntimeError("未检测到已开启 CDP 的 Chrome/Edge（可先启动或加 --remote-debugging-port=9222）")
+    res = await asyncio.to_thread(launch_cdp_browser, preferred or 9222, prefer=prefer_bin)
+    if not res.get("ok"):
+        raise RuntimeError(str(res.get("error") or "无法启动 Chrome/Edge CDP"))
+    return int(res["port"])
+
+
+# ------------------------------------------------------------------ Firefox BiDi (macOS & Windows)
+
+def _firefox_port(preferred: int | None = None) -> int:
+    for p in (preferred, os.environ.get("MYDIVE_FIREFOX_PORT"), DEFAULT_FIREFOX_PORT):
+        try:
+            n = int(p)  # type: ignore[arg-type]
+            if 1024 <= n <= 65535:
+                return n
+        except (TypeError, ValueError):
+            continue
+    return DEFAULT_FIREFOX_PORT
+
+
+def _tcp_open(port: int, timeout: float = 0.25) -> bool:
+    import socket
+
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def launch_firefox_bidi(port: int | None = None, *, url: str = "about:blank") -> dict[str, Any]:
+    p = _firefox_port(port)
+    if _tcp_open(p):
+        return {"ok": True, "browser_kind": "firefox", "port": p, "browser": "Firefox (BiDi)", "launched": False}
+    exe = _find_firefox_binary()
+    if not exe:
+        return {"ok": False, "error": "未找到 Firefox 浏览器"}
+    profile = Path.home() / ".config" / "mydive" / "firefox-bidi-profile"
+    profile.mkdir(parents=True, exist_ok=True)
+    _spawn_detached([exe, f"--remote-debugging-port={p}", "-profile", str(profile), "-no-remote", _norm_url(url)])
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline:
+        if _tcp_open(p):
+            return {"ok": True, "browser_kind": "firefox", "port": p, "browser": "Firefox (BiDi)", "launched": True}
+        time.sleep(0.25)
+    return {"ok": False, "error": f"已启动 Firefox 但 BiDi 端口 {p} 未就绪"}
+
+
+async def _bidi_session(port: int, fn, timeout: float = 12.0) -> Any:
+    """Open one WebDriver BiDi session to Firefox, run `await fn(send)`, then cleanly end session."""
+    import websockets
+
+    ws_url = f"ws://127.0.0.1:{port}/session"
+    async with asyncio.timeout(timeout):
+        async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, open_timeout=3.0) as ws:
+            seq = 0
+
+            async def send(method: str, params: dict[str, Any]) -> Any:
+                nonlocal seq
+                seq += 1
+                my_id = seq
+                await ws.send(json.dumps({"id": my_id, "method": method, "params": params}))
+                while True:
+                    msg = json.loads(await ws.recv())
+                    if msg.get("id") == my_id:
+                        if msg.get("type") == "error":
+                            raise RuntimeError(str(msg.get("message") or msg.get("error") or "BiDi error"))
+                        return msg.get("result") or {}
+
+            await send("session.new", {"capabilities": {}})
+            try:
+                return await fn(send)
+            finally:
+                try:
+                    await send("session.end", {})
+                except Exception:
+                    pass
+
+
+def _bidi_unwrap(res: dict[str, Any]) -> Any:
+    if res.get("type") == "exception":
+        det = res.get("exceptionDetails") or {}
+        raise RuntimeError(str(det.get("text") or "Firefox JS exception"))
+    val = res.get("result") or {}
+    return val.get("value")
+
+
+async def _firefox_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
+    port = _firefox_port(args.get("port"))
+    if action == "status":
+        up = await asyncio.to_thread(_tcp_open, port)
+        if not up:
+            return {"available": False, "browser_kind": "firefox", "port": None, "browser": "", "tabs": [], "installed": bool(_find_firefox_binary())}
+        try:
+            tree = await _bidi_session(port, lambda s: s("browsingContext.getTree", {}), timeout=4.0)
+            tabs = [{"id": str(i), "url": str(c.get("url") or "")[:300], "title": ""} for i, c in enumerate(tree.get("contexts", []))]
+            return {"available": True, "browser_kind": "firefox", "port": port, "browser": "Firefox (BiDi)", "tabs": tabs}
+        except Exception:
+            return {"available": False, "browser_kind": "firefox", "port": None, "browser": "", "tabs": []}
+    if action == "launch":
+        return await asyncio.to_thread(launch_firefox_bidi, port, url=str(args.get("url") or "about:blank"))
+    if not await asyncio.to_thread(_tcp_open, port):
+        if action in ("open", "navigate"):
+            res = await asyncio.to_thread(launch_firefox_bidi, port, url=str(args.get("url") or "about:blank"))
+            if not res.get("ok"):
+                return res
+            await asyncio.sleep(0.8)
+            return {"ok": True, "browser_kind": "firefox", "tab_id": "0", "url": _norm_url(str(args.get("url") or "")), "title": ""}
+        return {"ok": False, "error": f"Firefox BiDi 未运行（端口 {port}），请先执行 browser(action='open', browser='firefox', url=...) 启动"}
+
+    tab_id = str(args.get("tab_id") or "").strip()
+
+    async def _run(send):
+        if action == "tabs":
+            tree = await send("browsingContext.getTree", {})
+            tabs = [{"id": str(i), "url": str(c.get("url") or "")[:300], "title": ""} for i, c in enumerate(tree.get("contexts", []))]
+            return {"ok": True, "browser_kind": "firefox", "port": port, "tabs": tabs}
+        if action == "open":
+            target_url = _norm_url(str(args.get("url") or "about:blank"))
+            created = await send("browsingContext.create", {"type": "tab"})
+            cid = str(created.get("context") or "")
+            if target_url != "about:blank" and cid:
+                await send("browsingContext.navigate", {"context": cid, "url": target_url, "wait": "interactive"})
+            tree = await send("browsingContext.getTree", {})
+            ctxs = tree.get("contexts") or []
+            idx = next((i for i, c in enumerate(ctxs) if c.get("context") == cid), max(0, len(ctxs) - 1))
+            return {"ok": True, "browser_kind": "firefox", "tab_id": str(idx), "url": target_url, "title": ""}
+
+        tree = await send("browsingContext.getTree", {})
+        ctxs = tree.get("contexts") or []
+        if not ctxs:
+            return {"ok": False, "error": "Firefox 当前没有打开的标签页"}
+        chosen_idx = int(tab_id) if tab_id.isdigit() and 0 <= int(tab_id) < len(ctxs) else 0
+        chosen = ctxs[chosen_idx]
+        cid = str(chosen["context"])
+
+        if action == "navigate":
+            target_url = _norm_url(str(args.get("url") or ""))
+            await send("browsingContext.navigate", {"context": cid, "url": target_url, "wait": "interactive"})
+            return {"ok": True, "browser_kind": "firefox", "tab_id": str(chosen_idx), "url": target_url, "title": ""}
+        if action == "close":
+            await send("browsingContext.close", {"context": cid})
+            return {"ok": True, "browser_kind": "firefox", "closed": str(chosen_idx)}
+
+        if action == "read":
+            expr = _READ_JS
+        elif action == "click":
+            expr = _click_js(str(args.get("selector") or ""), str(args.get("text") or ""))
+        elif action == "fill":
+            expr = _fill_js(str(args.get("selector") or ""), str(args.get("text") or args.get("value") or ""), bool(args.get("submit", False)))
+        elif action == "eval":
+            expr = str(args.get("js") or args.get("expression") or "")
+        else:
+            return {"ok": False, "error": f"unknown firefox action: {action}"}
+
+        eval_res = await send(
+            "script.evaluate",
+            {"expression": expr, "target": {"context": cid}, "awaitPromise": True, "resultOwnership": "none"},
+        )
+        val = _bidi_unwrap(eval_res)
+        if action == "eval":
+            return {"ok": True, "browser_kind": "firefox", "tab_id": str(chosen_idx), "value": val}
+        data = json.loads(val) if isinstance(val, str) else {}
+        if action == "read":
+            text = str(data.get("text") or "")
+            max_chars = int(args.get("max_chars") or 3200)
+            if len(text) > max_chars:
+                text = text[:max_chars] + "…"
+            return {
+                "ok": True,
+                "browser_kind": "firefox",
+                "tab_id": str(chosen_idx),
+                "url": str(data.get("url") or chosen.get("url") or ""),
+                "title": str(data.get("title") or ""),
+                "text": text,
+                "elements": data.get("elements") or [],
+            }
+        return {"browser_kind": "firefox", "tab_id": str(chosen_idx), **(data if isinstance(data, dict) else {"ok": False})}
+
+    return await _bidi_session(port, _run)
+
+
+# ------------------------------------------------------------------ macOS Safari (AppleScript)
+
+def _osascript_sync(script: str, args: list[str] | None = None, timeout: float = 8.0) -> str:
+    cmd = ["/usr/bin/osascript", "-"] + [str(a) for a in (args or [])]
+    r = subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "osascript failed").strip()[:240])
+    return r.stdout.strip()
+
+
+def _parse_safari_tab_id(tab_id: str | None) -> tuple[int, int]:
+    if tab_id and ":" in tab_id:
+        a, b = tab_id.split(":", 1)
+        if a.isdigit() and b.isdigit():
+            return max(1, int(a)), max(1, int(b))
+    return 1, 0
+
+
+async def _safari_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
+    if sys.platform != "darwin":
+        return {"ok": False, "error": "Safari 仅支持 macOS"}
+    if action == "status":
+        script = r'''
+if application "Safari" is running then
+  tell application "Safari"
+    set out to ""
+    repeat with wIdx from 1 to count of windows
+      try
+        repeat with tIdx from 1 to count of tabs of window wIdx
+          set t to tab tIdx of window wIdx
+          set out to out & wIdx & ":" & tIdx & tab & (name of t) & tab & (URL of t) & linefeed
+        end repeat
+      end try
+    end repeat
+    return out
+  end tell
+else
+  return "__NOT_RUNNING__"
+end if
+'''
+        try:
+            raw = await asyncio.to_thread(_osascript_sync, script)
+        except Exception as exc:
+            return {"available": False, "browser_kind": "safari", "browser": "Safari", "tabs": [], "error": str(exc)}
+        if raw == "__NOT_RUNNING__":
+            return {"available": True, "running": False, "browser_kind": "safari", "browser": "Safari", "tabs": []}
+        tabs = []
+        for line in raw.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                tabs.append({"id": parts[0], "title": parts[1][:120], "url": parts[2][:300]})
+        return {"available": True, "running": True, "browser_kind": "safari", "browser": "Safari", "tabs": tabs[:20]}
+
+    if action == "tabs":
+        st = await _safari_action("status", args)
+        return {"ok": bool(st.get("available")), "browser_kind": "safari", "tabs": st.get("tabs") or []}
+
+    if action in ("launch", "open"):
+        url = _norm_url(str(args.get("url") or "about:blank"))
+        script = r'''
+on run argv
+  set targetUrl to item 1 of argv
+  tell application "Safari"
+    if (count of windows) = 0 then
+      make new document with properties {URL:targetUrl}
+      set tIdx to 1
+    else
+      tell window 1
+        set newTab to make new tab with properties {URL:targetUrl}
+        set current tab to newTab
+        set tIdx to index of newTab
+      end tell
+    end if
+    return "1:" & tIdx
+  end tell
+end run
+'''
+        tid = await asyncio.to_thread(_osascript_sync, script, [url])
+        await asyncio.sleep(0.5)
+        return {"ok": True, "browser_kind": "safari", "tab_id": tid, "url": url, "title": ""}
+
+    w_idx, t_idx = _parse_safari_tab_id(args.get("tab_id"))
+    if action == "navigate":
+        url = _norm_url(str(args.get("url") or ""))
+        script = r'''
+on run argv
+  set targetUrl to item 1 of argv
+  set wIdx to (item 2 of argv) as integer
+  set tIdx to (item 3 of argv) as integer
+  tell application "Safari"
+    if (count of windows) = 0 then
+      make new document with properties {URL:targetUrl}
+      return "1:1"
+    end if
+    if tIdx > 0 then
+      set URL of tab tIdx of window wIdx to targetUrl
+      return (wIdx as text) & ":" & (tIdx as text)
+    else
+      set URL of current tab of window wIdx to targetUrl
+      return (wIdx as text) & ":" & (index of current tab of window wIdx as text)
+    end if
+  end tell
+end run
+'''
+        tid = await asyncio.to_thread(_osascript_sync, script, [url, str(w_idx), str(t_idx)])
+        await asyncio.sleep(0.5)
+        return {"ok": True, "browser_kind": "safari", "tab_id": tid, "url": url, "title": ""}
+
+    if action == "close":
+        script = r'''
+on run argv
+  set wIdx to (item 1 of argv) as integer
+  set tIdx to (item 2 of argv) as integer
+  tell application "Safari"
+    if tIdx > 0 then
+      close tab tIdx of window wIdx
+    else
+      close current tab of window wIdx
+    end if
+  end tell
+  return "ok"
+end run
+'''
+        await asyncio.to_thread(_osascript_sync, script, [str(w_idx), str(t_idx)])
+        return {"ok": True, "browser_kind": "safari", "closed": f"{w_idx}:{t_idx}"}
+
+    if action == "read":
+        expr = _READ_JS
+    elif action == "click":
+        expr = _click_js(str(args.get("selector") or ""), str(args.get("text") or ""))
+    elif action == "fill":
+        expr = _fill_js(str(args.get("selector") or ""), str(args.get("text") or args.get("value") or ""), bool(args.get("submit", False)))
+    elif action == "eval":
+        expr = str(args.get("js") or args.get("expression") or "")
+    else:
+        return {"ok": False, "error": f"unknown safari action: {action}"}
+
+    js_script = r'''
+on run argv
+  set jsCode to item 1 of argv
+  set wIdx to (item 2 of argv) as integer
+  set tIdx to (item 3 of argv) as integer
+  tell application "Safari"
+    if (count of windows) = 0 then error "Safari 没有打开的窗口"
+    if tIdx > 0 then
+      set targetTab to tab tIdx of window wIdx
+    else
+      set targetTab to current tab of window wIdx
+    end if
+    return do JavaScript jsCode in targetTab
+  end tell
+end run
+'''
+    try:
+        raw = await asyncio.to_thread(_osascript_sync, js_script, [expr, str(w_idx), str(t_idx)])
+    except Exception as exc:
+        msg = str(exc)
+        if "Allow JavaScript from Apple Events" in msg or "JavaScript" in msg:
+            return {
+                "ok": False,
+                "browser_kind": "safari",
+                "error": "Safari 未开启「允许来自 Apple 事件的 JavaScript」（请在 Safari 菜单栏：开发 → 勾选「允许来自 Apple 事件的 JavaScript」），或改用 Chrome/Edge/Firefox。",
+            }
+        return {"ok": False, "browser_kind": "safari", "error": msg}
+
+    if action == "eval":
+        return {"ok": True, "browser_kind": "safari", "value": raw}
+    data = json.loads(raw) if raw.startswith("{") else {}
+    if action == "read":
+        text = str(data.get("text") or "")
+        max_chars = int(args.get("max_chars") or 3200)
+        if len(text) > max_chars:
+            text = text[:max_chars] + "…"
+        return {
+            "ok": True,
+            "browser_kind": "safari",
+            "tab_id": f"{w_idx}:{t_idx}" if t_idx else "1:0",
+            "url": str(data.get("url") or ""),
+            "title": str(data.get("title") or ""),
+            "text": text,
+            "elements": data.get("elements") or [],
+        }
+    return {"browser_kind": "safari", **(data if isinstance(data, dict) else {"ok": False})}
+
+
+# ------------------------------------------------------------------ Unified Multi-Browser API
+
+async def cdp_status(preferred: int | None = None, *, browser: str = "auto") -> dict[str, Any]:
+    b = (browser or "auto").strip().lower()
+    if b == "safari":
+        return await _safari_action("status", {})
+    if b == "firefox":
+        return await _firefox_action("status", {"port": preferred})
+    port, info = await asyncio.to_thread(discover_cdp_port, preferred)
+    chromium = {"available": False, "port": None, "browser": "", "tabs": []}
+    if port:
+        try:
+            tabs = await asyncio.to_thread(_list_tabs_sync, port)
+        except Exception:
+            tabs = []
+        chromium = {
+            "available": True,
+            "browser_kind": "chromium",
+            "port": port,
+            "browser": str(info.get("Browser") or ""),
+            "tabs": [{k: v for k, v in t.items() if k != "ws"} for t in tabs[:20]],
+        }
+    if b in ("chrome", "edge", "chromium", "brave", "arc"):
+        return chromium
+    # auto: aggregate Chromium CDP + Firefox BiDi + macOS Safari
+    ff = await _firefox_action("status", {})
+    saf = await _safari_action("status", {}) if sys.platform == "darwin" else {"available": False, "tabs": []}
+    if chromium["available"]:
+        return {**chromium, "firefox": ff.get("available", False), "safari": bool(saf.get("running"))}
+    if ff.get("available"):
+        return {**ff, "chromium": False, "safari": bool(saf.get("running"))}
+    if saf.get("running"):
+        return {**saf, "chromium": False, "firefox": False}
+    return {
+        "available": False,
+        "port": None,
+        "browser": "",
+        "tabs": [],
+        "installed": {
+            "chromium": bool(_find_chromium_binary()),
+            "firefox": bool(_find_firefox_binary()),
+            "safari": sys.platform == "darwin",
+        },
+    }
+
+
+async def _pick_auto_browser(args: dict[str, Any]) -> str:
+    explicit = str(args.get("browser") or "auto").strip().lower()
+    if explicit in ("chrome", "edge", "chromium", "brave", "arc"):
+        return explicit
+    if explicit == "firefox":
+        return "firefox"
+    if explicit == "safari":
+        return "safari"
+    # Auto-select whichever browser engine is already live, else Chromium -> Firefox -> Safari.
+    port, _ = await asyncio.to_thread(discover_cdp_port, args.get("port"))
+    if port:
+        return "chromium"
+    if await asyncio.to_thread(_tcp_open, _firefox_port(None)):
+        return "firefox"
+    if sys.platform == "darwin":
+        st = await _safari_action("status", {})
+        if st.get("running") and st.get("tabs"):
+            return "safari"
+    if _find_chromium_binary():
+        return "chromium"
+    if _find_firefox_binary():
+        return "firefox"
+    if sys.platform == "darwin":
+        return "safari"
+    return "chromium"
+
+
+async def browser_dispatch(args: dict[str, Any]) -> dict[str, Any]:
+    action = str(args.get("action") or "status").strip().lower()
+    if action == "status":
+        return await cdp_status(args.get("port"), browser=str(args.get("browser") or "auto"))
+    target = await _pick_auto_browser(args)
+    if target == "safari":
+        return await _safari_action(action, args)
+    if target == "firefox":
+        return await _firefox_action(action, args)
+
+    # Chromium (Chrome / Edge / Brave / Arc) via CDP
+    port = args.get("port")
+    tab_id = args.get("tab_id") or None
+    prefer_bin = target if target in ("chrome", "edge", "brave", "arc") else ""
+    if action == "launch":
+        return await asyncio.to_thread(launch_cdp_browser, int(port or 9222), url=str(args.get("url") or "about:blank"), prefer=prefer_bin)
+    if action == "tabs":
+        st = await cdp_status(port, browser="chromium")
+        return {"ok": st["available"], "browser_kind": "chromium", "tabs": st["tabs"], "port": st["port"]}
+    if action == "open":
+        p = await _ensure_cdp_port(port, auto_launch=True, prefer_bin=prefer_bin)
+        target_url = _norm_url(str(args.get("url") or "about:blank"))
+        q = urllib.parse.quote(target_url, safe=":/?&=%#+-_.")
+        created = None
+        for meth in ("PUT", "GET"):
+            try:
+                created = await asyncio.to_thread(_http_json, p, f"/json/new?{q}", method=meth, timeout=2.5)
+                if isinstance(created, dict) and created.get("id"):
+                    break
+            except Exception:
+                continue
+        if not isinstance(created, dict) or not created.get("id"):
+            _, info = await asyncio.to_thread(discover_cdp_port, p)
+            bws = str(info.get("webSocketDebuggerUrl") or "")
+            res = await _cdp_call(bws, "Target.createTarget", {"url": target_url})
+            tid = str(res.get("targetId") or "")
+            await asyncio.sleep(0.5)
+            tabs = await asyncio.to_thread(_list_tabs_sync, p)
+            tab = _pick_tab(tabs, tid)
+            return {"ok": True, "browser_kind": "chromium", "tab_id": tab["id"], "url": tab["url"], "title": tab["title"]}
+        await asyncio.sleep(0.5)
+        return {
+            "ok": True,
+            "browser_kind": "chromium",
+            "tab_id": str(created.get("id") or ""),
+            "url": str(created.get("url") or target_url),
+            "title": str(created.get("title") or ""),
+        }
+    if action == "navigate":
+        p = await _ensure_cdp_port(port, auto_launch=True, prefer_bin=prefer_bin)
+        tabs = await asyncio.to_thread(_list_tabs_sync, p)
+        if not tabs:
+            return await browser_dispatch({**args, "action": "open", "browser": target})
+        tab = _pick_tab(tabs, tab_id)
+        target_url = _norm_url(str(args.get("url") or ""))
+        await _cdp_call(tab["ws"], "Page.navigate", {"url": target_url})
+        for _ in range(8):
+            await asyncio.sleep(0.2)
+            try:
+                st = await _cdp_call(
+                    tab["ws"],
+                    "Runtime.evaluate",
+                    {"expression": "JSON.stringify({ready: document.readyState, url: location.href, title: document.title})", "returnByValue": True},
+                    timeout=3.0,
+                )
+                val = json.loads((st.get("result") or {}).get("value") or "{}")
+                if val.get("ready") in ("interactive", "complete"):
+                    return {"ok": True, "browser_kind": "chromium", "tab_id": tab["id"], "url": val.get("url", target_url), "title": val.get("title", "")}
+            except Exception:
+                continue
+        return {"ok": True, "browser_kind": "chromium", "tab_id": tab["id"], "url": target_url, "title": tab["title"]}
+    if action == "close":
+        p = await _ensure_cdp_port(port, auto_launch=False)
+        url_close = f"http://127.0.0.1:{p}/json/close/{urllib.parse.quote(str(tab_id or ''))}"
+        await asyncio.to_thread(lambda: urllib.request.urlopen(url_close, timeout=1.5).read())
+        return {"ok": True, "browser_kind": "chromium", "closed": str(tab_id or "")}
+
+    p = await _ensure_cdp_port(port, auto_launch=False)
+    tabs = await asyncio.to_thread(_list_tabs_sync, p)
+    tab = _pick_tab(tabs, tab_id)
+    if action == "read":
+        res = await _cdp_call(tab["ws"], "Runtime.evaluate", {"expression": _READ_JS, "returnByValue": True})
+        raw = (res.get("result") or {}).get("value") or "{}"
+        data = json.loads(raw) if isinstance(raw, str) else {}
+        text = str(data.get("text") or "")
+        max_chars = int(args.get("max_chars") or 3200)
+        if len(text) > max_chars:
+            text = text[:max_chars] + "…"
+        return {
+            "ok": True,
+            "browser_kind": "chromium",
+            "tab_id": tab["id"],
+            "url": str(data.get("url") or tab["url"]),
+            "title": str(data.get("title") or tab["title"]),
+            "text": text,
+            "elements": data.get("elements") or [],
+        }
+    if action == "click":
+        res = await _cdp_call(
+            tab["ws"],
+            "Runtime.evaluate",
+            {"expression": _click_js(str(args.get("selector") or ""), str(args.get("text") or "")), "returnByValue": True},
+        )
+        return {"browser_kind": "chromium", **json.loads((res.get("result") or {}).get("value") or '{"ok":false}')}
+    if action == "fill":
+        res = await _cdp_call(
+            tab["ws"],
+            "Runtime.evaluate",
+            {"expression": _fill_js(str(args.get("selector") or ""), str(args.get("text") or args.get("value") or ""), bool(args.get("submit", False))), "returnByValue": True},
+        )
+        return {"browser_kind": "chromium", **json.loads((res.get("result") or {}).get("value") or '{"ok":false}')}
+    if action == "eval":
+        res = await _cdp_call(
+            tab["ws"],
+            "Runtime.evaluate",
+            {"expression": str(args.get("js") or args.get("expression") or ""), "returnByValue": True, "awaitPromise": True},
+        )
+        if "exceptionDetails" in res:
+            return {"ok": False, "browser_kind": "chromium", "error": str(res["exceptionDetails"].get("text") or "JS error")}
+        return {"ok": True, "browser_kind": "chromium", "value": (res.get("result") or {}).get("value")}
+    return {"ok": False, "error": f"unknown browser action: {action}"}

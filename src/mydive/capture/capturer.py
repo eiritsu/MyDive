@@ -43,6 +43,7 @@ class Capturer:
         self.on_frame = on_frame
         self.on_capture_lost = on_capture_lost
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self.stats = {"grabs": 0, "kept": 0, "errors": 0, "grab_ms": 0.0, "encode_ms": 0.0}
         self.last_error: str | None = None
@@ -94,7 +95,14 @@ class Capturer:
                     self.on_capture_lost()
                     break
             elapsed = time.monotonic() - start
-            self._stop.wait(max(0.0, period - elapsed))
+            wait_s = max(0.0, period - elapsed)
+            if wait_s > 0:
+                self._wake.wait(wait_s)
+                self._wake.clear()
+
+    def trigger_now(self) -> None:
+        """Wake the capture loop immediately after an action instead of waiting out the frame period."""
+        self._wake.set()
 
     def start(self) -> "Capturer":
         if self._thread is None:
@@ -104,6 +112,13 @@ class Capturer:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
+        close = getattr(self.backend, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass

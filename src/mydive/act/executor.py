@@ -321,7 +321,7 @@ class Executor:
                 res.posted_t = self.clock.now()
                 res.injected = True
                 if self.live:
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(0.15)
             except Exception as exc:
                 res.error = str(exc)
             return res
@@ -406,40 +406,60 @@ class Executor:
             del res.events[posted:]
 
     async def _paste_macos_text(self, cmd: Command, text: str, res: ExecResult) -> ExecResult:
-        """Paste non-ASCII / multiline text on macOS via clipboard + Cmd+V so
-        Qt/Electron/WeChat apps reliably receive Chinese & emoji characters."""
+        """Paste non-ASCII / multiline text on macOS via in-process AppKit NSPasteboard + Cmd+V
+        (<5ms, avoiding 3 subprocess forks to pbpaste/pbcopy)."""
         from ..commands import parse_line
 
-        env = {**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
-        prev_clip: bytes | None = None
+        prev_clip: str | None = None
+        pb = None
         try:
-            r_get = subprocess.run(["/usr/bin/pbpaste"], capture_output=True, env=env, timeout=1.0)
-            if r_get.returncode == 0:
-                prev_clip = r_get.stdout
-            r_set = subprocess.run(
-                ["/usr/bin/pbcopy"], input=text.encode("utf-8"), capture_output=True, env=env, timeout=1.0
-            )
-            if r_set.returncode != 0:
-                raise RuntimeError("pbcopy failed")
+            from AppKit import NSPasteboard, NSPasteboardTypeString
+
+            pb = NSPasteboard.generalPasteboard()
+            old = pb.stringForType_(NSPasteboardTypeString)
+            prev_clip = str(old) if old is not None else None
+            pb.clearContents()
+            pb.setString_forType_(text, NSPasteboardTypeString)
         except Exception:
-            res.events = plan_events(cmd, None, deepcopy(self.held))
-            await self._post_events(res)
-            res.posted_t = self.clock.now()
-            res.injected = self.live and res.error is None
-            return res
+            pb = None
+            env = {**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
+            try:
+                r_get = subprocess.run(["/usr/bin/pbpaste"], capture_output=True, env=env, timeout=1.0)
+                if r_get.returncode == 0:
+                    prev_clip = r_get.stdout.decode("utf-8", errors="ignore")
+                r_set = subprocess.run(
+                    ["/usr/bin/pbcopy"], input=text.encode("utf-8"), capture_output=True, env=env, timeout=1.0
+                )
+                if r_set.returncode != 0:
+                    raise RuntimeError("pbcopy failed")
+            except Exception:
+                res.events = plan_events(cmd, None, deepcopy(self.held))
+                await self._post_events(res)
+                res.posted_t = self.clock.now()
+                res.injected = self.live and res.error is None
+                return res
 
         paste_cmd = parse_line("press cmd+v")
         res.events = plan_events(paste_cmd, None, deepcopy(self.held))  # type: ignore[arg-type]
         try:
             await self._post_events(res)
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.04)
         except BaseException:
             self.release_all()
             raise
         finally:
             if prev_clip is not None:
                 try:
-                    subprocess.run(["/usr/bin/pbcopy"], input=prev_clip, capture_output=True, env=env, timeout=1.0)
+                    if pb is not None:
+                        from AppKit import NSPasteboardTypeString
+
+                        pb.clearContents()
+                        pb.setString_forType_(prev_clip, NSPasteboardTypeString)
+                    else:
+                        env = {**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
+                        subprocess.run(
+                            ["/usr/bin/pbcopy"], input=prev_clip.encode("utf-8"), capture_output=True, env=env, timeout=1.0
+                        )
                 except Exception:
                     pass
         if res.error:

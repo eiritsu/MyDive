@@ -135,6 +135,9 @@ _MAC_OPEN_LINES = """- To open an app or a folder, or to switch to an app, write
 OPEN_COMMAND_LINE = (
     'open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)\n'
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
+    'browser "open https://..." | browser "read" | browser "click 登录" | browser "fill #q hello submit" | browser "firefox open https://..." | browser "safari read" (direct Chrome/Edge CDP, Firefox BiDi & macOS Safari DOM control without mouse clicks—prefer for web tasks!)\n'
+    'fetch "https://..."       (read a web page text directly without opening a browser)\n'
+    'cmd "safe shell command"  (run a quick non-destructive local command and read stdout)\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
 

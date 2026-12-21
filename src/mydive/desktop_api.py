@@ -282,14 +282,12 @@ class DesktopRuntime:
         self.status = "idle"
         self.status_note = ""
         self.current: dict[str, Any] | None = None
+        self.active_tasks: dict[str, dict[str, Any]] = {}
+        self.queued_tasks: list[tuple[dict[str, Any], str, dict[str, Any], Any]] = []
+        self._controls: dict[str, dict[str, Any]] = {}
         self.recent: list[dict[str, Any]] = []
         self.answer: str = ""
         self.answer_is_error = False
-        self._killswitch: Any = None
-        self._brain_task: asyncio.Task[Any] | None = None
-        self._cancel = threading.Event()
-        self._worker: threading.Thread | None = None
-        self._draining: threading.Thread | None = None
         self._subs: set[queue.Queue[str]] = set()
         self.voice_download: dict[str, Any] = {"model": None, "progress": 0.0, "status": "idle", "error": ""}
         self.tts_download: dict[str, Any] = {"model": None, "progress": 0.0, "status": "idle", "error": ""}
@@ -298,7 +296,6 @@ class DesktopRuntime:
         self.pending_confirm: dict[str, Any] | None = None
         self._confirm_event: threading.Event | None = None
         self._confirm_allow = False
-        self._skip_confirm_for_task = False
         self.laya_install: dict[str, Any] = {"status": "idle", "note": "", "error": ""}
         self._laya_proc: Any = None
         self._mcp_proc: Any = None
@@ -614,6 +611,8 @@ class DesktopRuntime:
                 "status": self.status,
                 "status_note": self.status_note,
                 "current": deepcopy(self.current),
+                "active_tasks": [deepcopy(t) for t in self.active_tasks.values()],
+                "queued_tasks": [deepcopy(item[0]) for item in self.queued_tasks],
                 "recent": self.recent[:15],
                 "answer": self.answer,
                 "answer_is_error": self.answer_is_error,
@@ -661,7 +660,9 @@ class DesktopRuntime:
                 return False
             self._confirm_allow = bool(allow)
             if allow and skip_rest:
-                self._skip_confirm_for_task = True
+                tid = self.pending_confirm.get("task_id")
+                if tid and tid in self._controls:
+                    self._controls[tid]["skip_confirm"] = True
             ev = self._confirm_event
             if ev is not None:
                 ev.set()
@@ -1049,6 +1050,11 @@ class DesktopRuntime:
         if op == "task_status":
             tid = str(args.get("id") or "").strip()
             with self.lock:
+                if tid and tid in self.active_tasks:
+                    return {"found": True, "task": deepcopy(self.active_tasks[tid]), "status": "working", "answer": ""}
+                for q_task, _, _, _ in self.queued_tasks:
+                    if tid and q_task["id"] == tid:
+                        return {"found": True, "task": deepcopy(q_task), "status": "queued", "answer": ""}
                 if self.current and (not tid or self.current["id"] == tid):
                     return {"found": True, "task": deepcopy(self.current), "status": self.status, "answer": self.answer}
                 for r in self.recent:
@@ -1058,11 +1064,15 @@ class DesktopRuntime:
 
         if op == "tasks":
             with self.lock:
-                out = ([deepcopy(self.current)] if self.current else []) + deepcopy(self.recent[:10])
+                out = (
+                    [deepcopy(t) for t in self.active_tasks.values()]
+                    + [deepcopy(q[0]) for q in self.queued_tasks]
+                    + deepcopy(self.recent[:10])
+                )
             return out
 
         if op == "stop":
-            self.stop_task()
+            self.stop_task(str(args.get("id") or "").strip() or None)
             return {"stopped": True}
 
         if op == "set_mode":
@@ -1079,8 +1089,8 @@ class DesktopRuntime:
             live = settings.get("mode") in LIVE_MODES and settings.get("drive_consent") is True
             if live:
                 with self.lock:
-                    if self._worker and self._worker is not self._draining and self._worker.is_alive():
-                        raise ValueError("已有桌面任务在执行，请等待完成或先停止。")
+                    if any(t["mode"] == "drive" for t in self.active_tasks.values()):
+                        raise ValueError("已有接管模式任务正在操控键鼠，请等待完成或先停止。")
             _preflight(live)
             from .act.backend import make_input_backend
             from .act.executor import Executor
@@ -1150,33 +1160,120 @@ class DesktopRuntime:
                 pass
         return self.laya_status()
 
-    def stop_task(self) -> None:
-        with self.lock:
-            if self.current is None:
-                return
-            # This also covers the window before the real KillSwitch exists.
-            self._cancel.set()
+    def _sync_primary_locked(self) -> None:
+        if self.active_tasks:
+            drive_first = next((t for t in self.active_tasks.values() if t["mode"] == "drive"), None)
+            self.current = drive_first or next(iter(self.active_tasks.values()))
+            if self.pending_confirm is not None:
+                self.status = "confirm"
+            elif any(t.get("steps") for t in self.active_tasks.values()):
+                self.status = "working"
+            else:
+                self.status = "thinking"
+            n_act = len(self.active_tasks)
+            n_q = len(self.queued_tasks)
+            if n_act > 1 or n_q > 0:
+                parts = [f"{n_act} 个任务并发执行中"]
+                if n_q:
+                    parts.append(f"{n_q} 个排队")
+                self.status_note = " · ".join(parts)
+            else:
+                last_step = (self.current["steps"][-1]["text"] if self.current.get("steps") else self.current["title"])
+                self.status_note = last_step[:120]
+        else:
+            self.current = None
+
+    def _launch_task_locked(self, task: dict[str, Any], spec: str, settings: dict[str, Any], reply: Any = None) -> None:
+        tid = task["id"]
+        task["state"] = "active"
+        ctrl: dict[str, Any] = {
+            "cancel": threading.Event(),
+            "killswitch": None,
+            "brain_task": None,
+            "worker": None,
+            "skip_confirm": False,
+        }
+        self.active_tasks[tid] = task
+        self._controls[tid] = ctrl
+        self.answer = ""
+        self.answer_is_error = False
+        worker = threading.Thread(target=self._run_worker, args=(task, spec, settings, reply), daemon=True)
+        ctrl["worker"] = worker
+        self._sync_primary_locked()
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            self._finish(task, str(exc), failed=True)
+            raise
+
+    def _drain_queue_locked(self) -> None:
+        MAX_CONCURRENT = 4
+        i = 0
+        while i < len(self.queued_tasks) and len(self.active_tasks) < MAX_CONCURRENT:
+            q_task, q_spec, q_settings, q_reply = self.queued_tasks[i]
+            if q_task["mode"] == "drive" and any(t["mode"] == "drive" for t in self.active_tasks.values()):
+                i += 1
+                continue
+            self.queued_tasks.pop(i)
+            self._launch_task_locked(q_task, q_spec, q_settings, q_reply)
+
+    def _stop_one_locked(self, tid: str) -> None:
+        task = self.active_tasks.get(tid)
+        ctrl = self._controls.get(tid)
+        if task is None:
+            return
+        if ctrl is not None:
+            ctrl["cancel"].set()
+            ks = ctrl.get("killswitch")
+            if ks is not None:
+                ks.trigger("Stopped by user")
+            bt = ctrl.get("brain_task")
+            if bt is not None:
+                try:
+                    bt.get_loop().call_soon_threadsafe(bt.cancel)
+                except Exception:
+                    pass
+        if self.pending_confirm and self.pending_confirm.get("task_id") == tid:
             self._confirm_allow = False
             if self._confirm_event is not None:
                 self._confirm_event.set()
             self.pending_confirm = None
-            if self._killswitch is not None:
-                self._killswitch.trigger("Stopped by user")
-            # The kill switch stops inputs; cancellation also wakes a stalled
-            # provider stream so the capture loop can be shut down promptly.
-            if self._brain_task is not None:
-                self._brain_task.get_loop().call_soon_threadsafe(self._brain_task.cancel)
-            self._finish(self.current, "", failed=False)
+        self._finish(task, "", failed=False)
+
+    def stop_task(self, task_id: str | None = None) -> None:
+        with self.lock:
+            if task_id:
+                for idx, (q_task, _, _, q_reply) in enumerate(self.queued_tasks):
+                    if q_task["id"] == task_id:
+                        self.queued_tasks.pop(idx)
+                        if q_reply is not None:
+                            q_reply.put_nowait(("已从队列取消", True, len(self.session_context)))
+                        self._sync_primary_locked()
+                        self.broadcast()
+                        return
+                self._stop_one_locked(task_id)
+                return
+            # Global stop: clear queued tasks + stop all active tasks
+            queued = list(self.queued_tasks)
+            self.queued_tasks.clear()
+            for _, _, _, q_reply in queued:
+                if q_reply is not None:
+                    q_reply.put_nowait(("已停止", True, len(self.session_context)))
+            self._confirm_allow = False
+            if self._confirm_event is not None:
+                self._confirm_event.set()
+            self.pending_confirm = None
+            for tid in list(self.active_tasks.keys()):
+                self._stop_one_locked(tid)
+            self.broadcast()
 
     def start_task(self, text: str, mode: str | None = None, display: int | None = None,
                    *, delegated: bool = False, reply: queue.Queue | None = None) -> dict[str, Any]:
         prompt = text.strip()
         if not prompt:
             raise ValueError("请输入任务内容。")
+        MAX_CONCURRENT = 4
         with self.lock:
-            # A stopped real worker can still be releasing held keys or closing capture.
-            if self._worker and self._worker is not self._draining and self._worker.is_alive():
-                raise ValueError("已有任务正在运行或停止中，请稍后重试。")
             settings = load_settings()
             run_mode = mode or settings.get("mode") or "guide"
             if run_mode == "dry-run":
@@ -1208,21 +1305,13 @@ class DesktopRuntime:
                 "started": time.time(),
                 "steps": [],
             }
-            self._cancel.clear()
-            self._skip_confirm_for_task = False
-            self.current = task
-            self.answer = ""
-            self.answer_is_error = False
-            self.status = "thinking"
-            self.status_note = prompt
-            self._worker = threading.Thread(
-                target=self._run_worker, args=(task, spec, settings, reply), daemon=True
-            )
-            try:
-                self._worker.start()
-            except RuntimeError as exc:
-                self._finish(task, str(exc), failed=True)
-                raise
+            has_drive = any(t["mode"] == "drive" for t in self.active_tasks.values())
+            if (run_mode == "drive" and has_drive) or len(self.active_tasks) >= MAX_CONCURRENT:
+                task["state"] = "queued"
+                self.queued_tasks.append((task, spec, settings, reply))
+                self._sync_primary_locked()
+            else:
+                self._launch_task_locked(task, spec, settings, reply)
             self.broadcast()
             return deepcopy(task)
 
@@ -1231,14 +1320,13 @@ class DesktopRuntime:
         if not line:
             return
         with self.lock:
-            if self.current is not task:
+            if self.active_tasks.get(task["id"]) is not task:
                 return
             if task["steps"]:
                 task["steps"][-1]["status"] = "done"
             task["steps"].append({"id": uuid.uuid4().hex[:6], "text": line, "status": "active"})
             task["steps"] = task["steps"][-40:]
-            self.status = "working"
-            self.status_note = line
+            self._sync_primary_locked()
             self.broadcast()
 
     def resume_task(self, mode: str | None = None) -> dict[str, Any]:
@@ -1257,9 +1345,12 @@ class DesktopRuntime:
 
     def _finish(self, task: dict[str, Any], summary: str, failed: bool) -> None:
         with self.lock:
-            if self.current is not task:
+            tid = task["id"]
+            if self.active_tasks.get(tid) is not task:
                 return
-            stopped = self._cancel.is_set()
+            ctrl = self._controls.pop(tid, None)
+            self.active_tasks.pop(tid, None)
+            stopped = bool(ctrl and ctrl["cancel"].is_set())
             if task["steps"]:
                 task["steps"][-1]["status"] = "stopped" if stopped else "failed" if failed else "done"
             task["state"] = "stopped" if stopped or failed else task.get("outcome", "done")
@@ -1296,12 +1387,15 @@ class DesktopRuntime:
                 }
             else:
                 self.last_interrupted = None
-            self.current = None
-            self._killswitch = None
             self.answer = summary
             self.answer_is_error = failed
-            self.status = "idle" if stopped else "error" if failed else task["state"]
-            self.status_note = "已停止（可点击继续执行）" if stopped else summary[:120]
+            self._drain_queue_locked()
+            if self.active_tasks:
+                self._sync_primary_locked()
+            else:
+                self.current = None
+                self.status = "idle" if stopped else "error" if failed else task["state"]
+                self.status_note = "已停止（可点击继续执行）" if stopped else summary[:120]
             self.broadcast()
 
     def _run_worker(self, task, spec, settings, reply=None):
@@ -1311,8 +1405,12 @@ class DesktopRuntime:
         # The task loop must survive until its own WebSocket has shut down.
         # Only the socket may outlive _finish, never capture, input or the planner.
         closing = []
+        tid = task["id"]
         try:
-            if self._cancel.is_set():
+            with self.lock:
+                ctrl = self._controls.get(tid)
+                cancelled = ctrl is None or ctrl["cancel"].is_set()
+            if cancelled:
                 if reply is not None:
                     reply.put_nowait(("", True, len(self.session_context)))
                 return
@@ -1326,11 +1424,9 @@ class DesktopRuntime:
             except Exception as exc:
                 summary, failed = str(exc), True
             with self.lock:
-                if self._worker is threading.current_thread():
-                    self._draining = self._worker
                 self._finish(task, summary, failed)
                 if reply is not None:
-                    reply.put_nowait((self.answer, self.answer_is_error, len(self.session_context)))
+                    reply.put_nowait((summary, failed, len(self.session_context)))
         finally:
             if closing:
                 await asyncio.gather(*closing, return_exceptions=True)
@@ -1401,10 +1497,12 @@ class DesktopRuntime:
         from .telemetry import Telemetry
 
         killswitch = KillSwitch()
+        tid = task["id"]
         with self.lock:
-            if self.current is not task:
+            ctrl = self._controls.get(tid)
+            if self.active_tasks.get(tid) is not task or ctrl is None:
                 return "", False
-            self._killswitch = killswitch
+            ctrl["killswitch"] = killswitch
 
         clock = SessionClock()
         disp_idx = int(task.get("display") or settings.get("display") or 1)
@@ -1522,18 +1620,23 @@ class DesktopRuntime:
             from .commands import describe_command
 
             with self.lock:
-                if self._skip_confirm_for_task:
+                c = self._controls.get(tid)
+                if c is None or c["cancel"].is_set() or self.active_tasks.get(tid) is not task:
+                    return False
+                if c.get("skip_confirm"):
                     return True
             timeout_s = max(5, min(30, int(settings.get("countdown") or 8)))
             cid = uuid.uuid4().hex[:8]
             ev = threading.Event()
             with self.lock:
-                if self._cancel.is_set() or self.current is not task:
+                c = self._controls.get(tid)
+                if c is None or c["cancel"].is_set() or self.active_tasks.get(tid) is not task:
                     return False
                 self._confirm_event = ev
                 self._confirm_allow = False
                 self.pending_confirm = {
                     "id": cid,
+                    "task_id": tid,
                     "command": describe_command(cmd),
                     "reason": str(getattr(verdict, "reason", "") or "高风险操作"),
                     "expires_at": time.time() + timeout_s,
@@ -1545,14 +1648,14 @@ class DesktopRuntime:
             try:
                 await asyncio.to_thread(ev.wait, timeout_s)
                 with self.lock:
-                    return bool(self._confirm_allow) and not self._cancel.is_set()
+                    c = self._controls.get(tid)
+                    return bool(self._confirm_allow) and c is not None and not c["cancel"].is_set()
             finally:
                 with self.lock:
                     if self.pending_confirm and self.pending_confirm.get("id") == cid:
                         self.pending_confirm = None
                     self._confirm_event = None
-                    if self.current is task and not self._cancel.is_set():
-                        self.status = "working"
+                    self._sync_primary_locked()
                 self.broadcast()
 
         gate = SafetyGate(
@@ -1621,9 +1724,10 @@ class DesktopRuntime:
                 show_events=False,
             ),
         )
+        brain.capturer = capturer
         try:
             with self.lock:
-                if killswitch.stopped:
+                if killswitch.stopped or self.active_tasks.get(tid) is not task:
                     return "", False
                 capturer.start()
                 task_text = task["title"]
@@ -1643,10 +1747,12 @@ class DesktopRuntime:
                             note_line += f" (actions: {steps_brief[:160]})"
                         tasks.note_for(req.id, note_line)
                         history.append(note_line)
-                self._brain_task = asyncio.create_task(
+                bt = asyncio.create_task(
                     run_desktop(brain, task_text, route, realtime, "\n".join(history))
                 )
-            result = await self._brain_task
+                if tid in self._controls:
+                    self._controls[tid]["brain_task"] = bt
+            result = await bt
             raw_sum = (result.summary or "").strip()
             said_last = (brain.said[-1] if getattr(brain, "said", None) else "").strip()
             if said_last and (not raw_sum or len(said_last) > len(raw_sum) + 20):
@@ -1669,12 +1775,13 @@ class DesktopRuntime:
             failed = result.status not in ("done", "asked", "max_turns", "unverified")
             if not failed:
                 with self.lock:
-                    if self.current is task:
+                    if self.active_tasks.get(tid) is task:
                         task["outcome"] = result.status
             return summary, failed
         finally:
             with self.lock:
-                self._brain_task = None
+                if tid in self._controls:
+                    self._controls[tid]["brain_task"] = None
             executor.release_all()
             capturer.stop()
             await aclose_all()
@@ -1792,6 +1899,11 @@ def make_handler(runtime: DesktopRuntime):
             if path == "/api/mcp/status":
                 self._send_json(200, runtime.mcp_status())
                 return
+            if path == "/api/browser/status":
+                from .browser_cdp import cdp_status
+
+                self._send_json(200, asyncio.run(cdp_status()))
+                return
             if path == "/api/events":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -1836,8 +1948,14 @@ def make_handler(runtime: DesktopRuntime):
                     self._send_json(200, {"task": task})
                     return
                 if path == "/api/task/stop":
-                    runtime.stop_task()
+                    tid = str(body.get("id") or "").strip() or None
+                    runtime.stop_task(tid)
                     self._send_json(200, {"ok": True})
+                    return
+                if path == "/api/browser/op":
+                    from .headless_tools import run_browser_op
+
+                    self._send_json(200, asyncio.run(run_browser_op(body)))
                     return
                 if path == "/api/task/confirm":
                     ok = runtime.resolve_confirm(

@@ -157,23 +157,51 @@ class ElectronCaptureBackend:
         self._port = parsed.port or 80
         self._token = os.environ.get("MYDIVE_CAPTURE_TOKEN", "").strip()
         self.exclude = bool(exclude_bundle_ids)
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+
+    def _get_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            self._conn = http.client.HTTPConnection(self._host, self._port, timeout=5.0)
+        return self._conn
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
 
     def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
         w, h = fit_size(int(display.width_pt * display.scale), int(display.height_pt * display.scale), max_edge)
         qs = f"/capture?display_id={int(display.display_id)}&w={w}&h={h}&exclude_own={1 if self.exclude else 0}"
-        headers = {"X-MyDive-Token": self._token} if self._token else {}
-        conn = http.client.HTTPConnection(self._host, self._port, timeout=5.0)
-        try:
-            conn.request("GET", qs, headers=headers)
-            res = conn.getresponse()
-            body = res.read()
-        except Exception as exc:
-            raise CaptureError(f"electron capture failed: {exc}") from exc
-        finally:
-            conn.close()
-        if res.status != 200 or not body:
-            detail = body.decode("utf-8", errors="ignore").strip() if body else f"HTTP {res.status}"
-            raise CaptureError(detail or f"electron capture HTTP {res.status}")
+        headers = {"Connection": "keep-alive"}
+        if self._token:
+            headers["X-MyDive-Token"] = self._token
+        last_exc: Exception | None = None
+        with self._lock:
+            for _ in range(2):
+                conn = self._get_conn()
+                try:
+                    conn.request("GET", qs, headers=headers)
+                    res = conn.getresponse()
+                    body = res.read()
+                    status = res.status
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+            else:
+                raise CaptureError(f"electron capture failed: {last_exc}") from last_exc
+        if status != 200 or not body:
+            detail = body.decode("utf-8", errors="ignore").strip() if body else f"HTTP {status}"
+            raise CaptureError(detail or f"electron capture HTTP {status}")
         img = Image.open(io.BytesIO(body))
         img.load()
         return img.convert("RGB")

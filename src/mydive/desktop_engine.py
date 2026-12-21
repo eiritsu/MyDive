@@ -96,7 +96,10 @@ class CheckedActions:
             if stop_after and stop_after(cmd, timing):
                 break
             if cmd.verb == "open" and idx < len(commands) - 1:
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.20)
+        capturer = getattr(b, "capturer", None)
+        if capturer is not None and hasattr(capturer, "trigger_now"):
+            capturer.trigger_now()
 
 
 async def run_desktop(brain: Brain, text: str, route: Route, backend=None, context: str = "") -> RunResult:

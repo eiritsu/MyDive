@@ -1342,6 +1342,11 @@ class Brain:
             self._inspect(cmd, frame)
         elif cmd.verb == "done":
             self._done_summary = cmd.args["text"] or "done"
+        elif cmd.verb in ("fetch", "cmd", "browser"):
+            if assessment is not None:
+                assessment.cancel()
+            await self._run_headless_cmd(cmd, timing)
+            return
 
         if assessment is None:
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
@@ -2113,6 +2118,59 @@ class Brain:
             return False
         return rect[2] * rect[3] < self.cfg.replan_min_area * f.width * f.height
 
+    async def _run_headless_cmd(self, cmd: Command, timing: ActionTiming) -> None:
+        import json as _json
+        import shlex as _shlex
+        from ..headless_tools import run_browser_op, run_cmd, web_fetch
+
+        raw_arg = str(cmd.args.get("text") or "").strip()
+        if cmd.verb == "fetch":
+            self.print(f"网页直读：{raw_arg[:80]}")
+            res = await web_fetch(raw_arg)
+        elif cmd.verb == "cmd":
+            self.print(f"命令执行：{raw_arg[:80]}")
+            res = await run_cmd(raw_arg)
+        else:
+            self.print(f"浏览器直连：{raw_arg[:80]}")
+            try:
+                parts = _shlex.split(raw_arg)
+            except ValueError:
+                parts = raw_arg.split()
+            br = "auto"
+            if parts and parts[0].lower() in ("auto", "chrome", "edge", "firefox", "safari"):
+                br = parts.pop(0).lower()
+            act = parts[0].lower() if parts else "status"
+            rest = parts[1:]
+            bargs: dict[str, object] = {"action": act, "browser": br}
+            if act in ("open", "navigate", "launch") and rest:
+                bargs["url"] = rest[0]
+            elif act == "click" and rest:
+                target = " ".join(rest)
+                if target.startswith(("#", ".", "[")):
+                    bargs["selector"] = target
+                else:
+                    bargs["text"] = target
+            elif act == "fill" and len(rest) >= 2:
+                bargs["selector"] = rest[0]
+                if rest[-1].lower() == "submit" and len(rest) >= 3:
+                    bargs["text"] = " ".join(rest[1:-1])
+                    bargs["submit"] = True
+                else:
+                    bargs["text"] = " ".join(rest[1:])
+            elif act == "eval" and rest:
+                bargs["js"] = " ".join(rest)
+            elif act == "close" and rest:
+                bargs["tab_id"] = rest[0]
+            res = await run_browser_op(bargs)
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "allow"
+        brief = _json.dumps(res, ensure_ascii=False)
+        if len(brief) > 2600:
+            brief = brief[:2600] + "…"
+        self.confirmed.append(f"{cmd.as_written} -> {'ok' if res.get('ok') else 'err'}")
+        self.feedback.append(f"Result of {cmd.as_written}: {brief}")
+        self._finish_timing(timing)
+
     async def _settle(self) -> bool:
         """Wait (bounded) until the screen shows a reaction to our last action.
         True when a click or a Return since the last settle changed nothing on
@@ -2124,6 +2182,9 @@ class Brain:
         when each frame was captured, that frame counts (ring.shows_after)."""
         no_change = False
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
+            capturer = getattr(self, "capturer", None)
+            if capturer is not None and hasattr(capturer, "trigger_now"):
+                capturer.trigger_now()
             changed = await self.ring.wait_change_after(
                 self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
             )
@@ -2131,7 +2192,9 @@ class Brain:
             if (changed is not None or moved) and self._last_mutating_cmd is not None:
                 v = self._last_mutating_cmd.verb
                 if v in ("open", "click", "double", "el_press") or (v == "press" and "return" in self._last_mutating_cmd.args.get("keys", [])):
-                    await asyncio.sleep(0.5)
+                    # Adaptive settle: wait briefly only if screen is still animating/loading (max ~0.22s).
+                    latest_t = changed.t if changed is not None else self.clock.now()
+                    await self.ring.wait_change_after(latest_t, 0.22)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):

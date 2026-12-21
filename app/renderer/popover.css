@@ -92,6 +92,10 @@ textarea::placeholder { color: var(--ink3); }
 .block .toolbar { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 11.5px; color: var(--ink2); margin-bottom: 5px; }
 .step { display: flex; align-items: center; gap: 7px; color: var(--ink2); margin: 4px 0; font-size: 12px; }
 .step svg { color: var(--accent); }
+.task-lane { padding: 6px 8px; margin-bottom: 6px; border-radius: 8px; background: var(--surface-sunken); border: 0.5px solid var(--hairline); }
+.task-lane:last-child { margin-bottom: 0; }
+.task-lane.queued { opacity: 0.78; }
+.mode-pill { font-size: 10.5px; padding: 1px 6px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); font-weight: 600; flex-shrink: 0; }
 .answer { font-size: 12.5px; user-select: text; overflow-wrap: anywhere; white-space: pre-wrap; }
 .recent { display: flex; align-items: center; gap: 7px; padding: 4px 0; width: 100%; text-align: left; color: var(--ink2); font-size: 12px; }
 .recent:hover { color: var(--ink); }
