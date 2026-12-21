@@ -164,7 +164,7 @@ class BrainConfig:
     local_plans: bool = False
     max_turns: int = 6
     max_seconds: float = 120.0
-    max_tokens: int = 600
+    max_tokens: int | None = None
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     dry_run: bool = True

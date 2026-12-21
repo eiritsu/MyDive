@@ -82,4 +82,10 @@ def get_provider(spec: str, config: Config | None = None) -> Provider:
     except ModuleNotFoundError as exc:
         raise ValueError(f"provider {vendor!r} is not available in this build ({exc.name})") from exc
     extra = {"vendor": vendor} if mod_name == "openai_compatible" else {}
-    return instantiate(module, "Provider", model, config, **extra)
+    provider = instantiate(module, "Provider", model, config, **extra)
+    if getattr(provider, "metadata", None) is None and vendor in ("openrouter", "vercel"):
+        from ..catalog import lookup_cached_metadata
+        from ..model_meta import apply_metadata
+
+        apply_metadata(provider, lookup_cached_metadata(vendor, model, config))
+    return provider

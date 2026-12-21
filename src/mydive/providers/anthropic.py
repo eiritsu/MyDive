@@ -17,8 +17,10 @@ def build_payload(
     model: str,
     messages: list[Message],
     images: Sequence[Frame],
-    max_tokens: int,
+    max_tokens: int | None,
     reasoning_effort: str = "",
+    *,
+    upstream_max_output: int = 0,
 ) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     convo: list[dict] = []
@@ -34,10 +36,15 @@ def build_payload(
         ]
         # Images before the text of the last user turn, as Anthropic recommends.
         convo[-1]["content"] = blocks + convo[-1]["content"]
+    base_max = int(max_tokens) if (max_tokens is not None and max_tokens > 0) else (upstream_max_output or 8192)
     budget = _ANTHROPIC_THINK_BUDGETS.get(reasoning_effort.strip().lower(), 0)
-    effective_max = max(max_tokens, budget + max_tokens) if budget else max_tokens
+    effective_max = max(base_max, budget + base_max) if budget else base_max
+    if upstream_max_output > 0:
+        effective_max = min(effective_max, upstream_max_output)
+        if budget >= effective_max:
+            budget = max(0, effective_max - 512)
     payload: dict = {"model": model, "max_tokens": effective_max, "messages": convo, "stream": True}
-    if budget:
+    if budget >= 1024:
         payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
     if system:
         payload["system"] = system
@@ -74,8 +81,10 @@ class AnthropicProvider:
         *,
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
-        max_tokens: int = 800,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[str]:
+        from ..model_meta import get_provider_metadata, supports_reasoning
+
         if not self._key:
             raise ProviderError("no Anthropic API key or OAuth token configured")
         self.timing = StreamTiming()
@@ -86,7 +95,16 @@ class AnthropicProvider:
         else:
             headers["x-api-key"] = self._key
         headers.update(self.extra_headers)
-        payload = build_payload(self.model, messages, images, max_tokens, self.reasoning_effort)
+        meta = get_provider_metadata(self)
+        effort = self.reasoning_effort if supports_reasoning(self) else ""
+        payload = build_payload(
+            self.model,
+            messages,
+            images,
+            max_tokens,
+            effort,
+            upstream_max_output=meta.max_output_tokens if meta is not None else 0,
+        )
         async for ev in sse_json(
             f"{self.base_url}/messages", headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
         ):

@@ -77,6 +77,7 @@ def default_settings() -> dict[str, Any]:
         "max_batches": 50,
         "show_overlay": True,
         "follow_cursor": True,
+        "virtual_cursor": True,
         "drawing_on": True,
         "drawings_visible": True,
         "pointer_speed": "normal",
@@ -306,6 +307,7 @@ class DesktopRuntime:
         self._confirm_lock = threading.Lock()
         self.session_context: list[dict[str, Any]] = []
         self.last_interrupted: dict[str, Any] | None = None
+        self.agent_cursor: dict[str, Any] = {"visible": False, "x": 0.0, "y": 0.0, "action": "hide", "label": "", "seq": 0}
 
     def stop_speak(self) -> None:
         with self.lock:
@@ -623,6 +625,7 @@ class DesktopRuntime:
                 "answer_is_error": self.answer_is_error,
                 "pending_confirm": deepcopy(self.pending_confirm),
                 "last_interrupted": deepcopy(self.last_interrupted),
+                "agent_cursor": deepcopy(self.agent_cursor),
                 "session_turns": len(self.session_context),
                 "session_context": deepcopy(self.session_context[-5:]),
                 "history_disk": self._history_disk_stats(),
@@ -1796,8 +1799,16 @@ class DesktopRuntime:
         if mode == "custom":
             url = str(settings.get("decider_url") or "").strip()
             model = str(settings.get("decider_model") or "").strip()
-            proto = str(settings.get("decider_protocol") or "openai-chat").strip()
+            proto = str(settings.get("decider_protocol") or "openai-chat").strip().lower()
             key = str(settings.get("decider_api_key") or "").strip() or None
+            if proto == "systemone":
+                from .decide.systemone import SystemOneDecider
+
+                return SystemOneDecider(
+                    model=model or str(settings.get("systemone_model") or "omlab/VLX-Decide-1.0-2B").strip(),
+                    base_url=url or str(settings.get("systemone_url") or "http://127.0.0.1:8000").strip(),
+                    api_key=key or str(settings.get("systemone_api_key") or "").strip(),
+                )
             if url and model:
                 return StructuredDecider(
                     build_provider_for_protocol(proto, model, url, key, vendor="decider-custom")
@@ -1930,10 +1941,34 @@ class DesktopRuntime:
         if killswitch.stopped:
             return "", False
 
+        use_virtual_cursor = bool(settings.get("virtual_cursor", True))
+
+        def on_pointer(px: float, py: float, action: str, label: str = "") -> None:
+            with self.lock:
+                seq = int(self.agent_cursor.get("seq", 0)) + 1
+                self.agent_cursor = {
+                    "visible": action != "hide",
+                    "x": round(float(px), 1),
+                    "y": round(float(py), 1),
+                    "action": action,
+                    "label": label,
+                    "seq": seq,
+                    "ts": time.time(),
+                }
+            self.broadcast()
+
         ring = FrameRing(cfg.ring_size)
         backend = make_backend("auto", cfg.exclude_bundle_ids)
-        exec_backend = make_input_backend(live, background=is_bg)
-        executor = Executor(exec_backend, clock, killswitch, live=live, background=is_bg)
+        exec_backend = make_input_backend(live, background=is_bg, virtual_cursor=use_virtual_cursor)
+        executor = Executor(
+            exec_backend,
+            clock,
+            killswitch,
+            live=live,
+            background=is_bg,
+            virtual_cursor=use_virtual_cursor,
+            pointer_callback=on_pointer if use_virtual_cursor else None,
+        )
         tele = Telemetry(cfg.runs_dir, clock)
         tele.event("desktop_route", route=route.kind, mode=task["mode"],
                    source=task["source"], plan_first=route.plan_first)
@@ -2055,9 +2090,10 @@ class DesktopRuntime:
         effective_turns = 999 if batch_limit <= 0 else max(5, batch_limit)
         effective_seconds = 600.0 if batch_limit <= 0 else max(180.0, float(effective_turns) * 12.0)
 
+        from .model_meta import resolve_max_tokens
+
         is_local_decider = str(settings.get("decider_mode") or "local").strip().lower() == "local"
-        effort = str(settings.get("reasoning_effort", "none")).strip().lower()
-        eff_max_tokens = max(cfg.max_tokens, 1800) if effort in ("minimal", "low", "medium", "high") else cfg.max_tokens
+        eff_max_tokens = resolve_max_tokens(provider, role="planner") if provider is not None else None
 
         brain = Brain(
             provider=provider,
@@ -2212,6 +2248,8 @@ class DesktopRuntime:
                         task["outcome"] = result.status
             return summary, failed
         finally:
+            if use_virtual_cursor:
+                on_pointer(0.0, 0.0, "hide", "")
             with self.lock:
                 if tid in self._controls:
                     self._controls[tid]["brain_task"] = None

@@ -20,8 +20,7 @@ function resetSpeculative() {
 
 const modeNotes = {
   guide: "分析屏幕并给出操作指引，由你亲自操作。",
-  background: "后台自动操作应用，不抢占光标焦点。",
-  drive: "使用真实键鼠执行操作，按急停快捷键随时中止。",
+  drive: "使用独立虚拟指针执行操作（不抢占物理鼠标），按急停快捷键随时中止。",
 };
 
 function resolveDisplayProvider(st, full = false) {
@@ -272,11 +271,12 @@ function render(st) {
   $("routeLine").title = `${resolveDisplayProvider(st, true)} · 点击切换模型或渠道`;
   $("btnRun").innerHTML = icon("send", 14);
   syncRun();
-  $("modeNote").textContent = modeNotes[mode] || "";
+  const displayMode = uiMode(mode);
+  $("modeNote").textContent = modeNotes[displayMode] || "";
   $("modeSegments").innerHTML = Object.entries(modes)
     .map(([key, label]) => {
       const locked = controlsInput(key) && !drive_consent;
-      return `<button data-mode="${key}" class="${key === mode ? "active" : ""}">${locked ? icon("lock", 11) : ""}${label}</button>`;
+      return `<button data-mode="${key}" class="${key === displayMode ? "active" : ""}">${locked ? icon("lock", 11) : ""}${label}</button>`;
     })
     .join("");
   const nowRunning = activeCount > 0;
@@ -321,7 +321,7 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
       const steps = (t.steps || []).slice(-(actives.length > 1 ? 2 : 4))
         .map((s) => `<div class="step">${s.status === "done" ? icon("check", 13) : `<span class="dot working"></span>`}${esc(s.text)}</div>`)
         .join("");
-      return `<div class="task-lane"><div class="toolbar"><span class="mode-pill">${esc(modes[t.mode] || t.mode)}</span><span class="truncate spacer">${esc(t.title)}</span><button class="btn btn-sm btn-danger" data-stop-id="${esc(t.id)}">停止</button></div>${steps}</div>`;
+      return `<div class="task-lane"><div class="toolbar"><span class="mode-pill">${esc(modeLabels[t.mode] || t.mode)}</span><span class="truncate spacer">${esc(t.title)}</span><button class="btn btn-sm btn-danger" data-stop-id="${esc(t.id)}">停止</button></div>${steps}</div>`;
     });
     const queuedCards = queued.map((t) =>
       `<div class="task-lane queued"><div class="toolbar"><span class="mode-pill">排队</span><span class="truncate spacer">${esc(t.title)}</span><button class="btn btn-sm" data-stop-id="${esc(t.id)}">取消</button></div></div>`
@@ -355,7 +355,7 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
   if (recent.length && !hasRunning && !session_turns) {
     const items = recent.slice(0, 4).map((r) => `<button class="recent" data-replay="${esc(r.title)}">
       <span class="dot ${r.state === "done" ? "ready" : "hold"}"></span><span class="truncate spacer">${esc(r.title)}</span>
-      <span class="subtle">${modes[r.mode] || ""}</span></button>`);
+      <span class="subtle">${modeLabels[r.mode] || ""}</span></button>`);
     blocks.push(`<div class="block"><div class="toolbar">最近任务</div>${items.join("")}</div>`);
   }
   area.innerHTML = blocks.join("");

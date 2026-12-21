@@ -59,6 +59,18 @@
       let hideTimer = null;
       let lastEndedKey = "";
       let endedCollapsed = false;
+      let lastCursorSeq = -1;
+
+      function syncAgentCursor() {
+        const ac = lastState?.agent_cursor;
+        if (!ac || typeof ac !== "object") return;
+        const seq = Number(ac.seq || 0);
+        if (seq === lastCursorSeq) return;
+        lastCursorSeq = seq;
+        if (window.mydive.updateAgentCursor) {
+          window.mydive.updateAgentCursor(ac);
+        }
+      }
 
       function collapseIdle(follow) {
         if (follow) {
@@ -70,6 +82,7 @@
       }
 
       function refresh() {
+        syncAgentCursor();
         const showPref = lastState?.settings?.show_overlay !== false;
         const follow = lastState?.settings?.follow_cursor !== false;
 

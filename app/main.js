@@ -14,6 +14,12 @@ let tray = null;
 let popoverWin = null;
 let settingsWin = null;
 let overlayWin = null;
+let agentCursorWin = null;
+let agentCursorPos = { x: 0, y: 0 };
+let agentCursorTarget = { x: 0, y: 0 };
+let agentCursorTimer = null;
+let agentCursorHideTimer = null;
+const AGENT_CURSOR_HOTSPOT = 20;
 let setupWin = null;
 let shortcutOpen = "CommandOrControl+Shift+Space";
 let shortcutVoice = "Alt+Space";
@@ -416,6 +422,75 @@ function createOverlay() {
   overlayWin.loadFile(path.join(__dirname, "renderer", "overlay.html"));
 }
 
+function createAgentCursor() {
+  if (agentCursorWin && !agentCursorWin.isDestroyed()) return;
+  agentCursorWin = new BrowserWindow({
+    width: 160,
+    height: 72,
+    x: 0,
+    y: 0,
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    focusable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  agentCursorWin.setIgnoreMouseEvents(true);
+  agentCursorWin.setAlwaysOnTop(true, "screen-saver");
+  // Exclude virtual agent cursor from screen captures so AI vision never sees its own pointer
+  try { agentCursorWin.setContentProtection(true); } catch {}
+  agentCursorWin.loadFile(path.join(__dirname, "renderer", "agent_cursor.html"));
+}
+
+function stopAgentCursorGlide() {
+  if (agentCursorTimer) {
+    clearInterval(agentCursorTimer);
+    agentCursorTimer = null;
+  }
+}
+
+function startAgentCursorGlide() {
+  if (agentCursorTimer) return;
+  agentCursorTimer = setInterval(() => {
+    if (!agentCursorWin || agentCursorWin.isDestroyed() || !agentCursorWin.isVisible()) {
+      stopAgentCursorGlide();
+      return;
+    }
+    const dx = agentCursorTarget.x - agentCursorPos.x;
+    const dy = agentCursorTarget.y - agentCursorPos.y;
+    if (Math.hypot(dx, dy) < 1.2) {
+      agentCursorPos.x = agentCursorTarget.x;
+      agentCursorPos.y = agentCursorTarget.y;
+      try {
+        agentCursorWin.setPosition(
+          Math.round(agentCursorPos.x - AGENT_CURSOR_HOTSPOT),
+          Math.round(agentCursorPos.y - AGENT_CURSOR_HOTSPOT),
+          false
+        );
+      } catch {}
+      stopAgentCursorGlide();
+      return;
+    }
+    agentCursorPos.x += dx * 0.45;
+    agentCursorPos.y += dy * 0.45;
+    try {
+      agentCursorWin.setPosition(
+        Math.round(agentCursorPos.x - AGENT_CURSOR_HOTSPOT),
+        Math.round(agentCursorPos.y - AGENT_CURSOR_HOTSPOT),
+        false
+      );
+    } catch {}
+  }, 16);
+}
+
 function startBuddyFollow() {
   if (buddyTimer) return;
   try {
@@ -698,6 +773,58 @@ ipcMain.on("buddy-voice", (_e, payload) => {
     overlayWin.webContents.send("buddy-voice", payload);
   }
 });
+ipcMain.on("agent-cursor", (_e, payload) => {
+  if (!payload) return;
+  if (!payload.visible || payload.action === "hide") {
+    clearTimeout(agentCursorHideTimer);
+    agentCursorHideTimer = setTimeout(() => {
+      stopAgentCursorGlide();
+      if (agentCursorWin && !agentCursorWin.isDestroyed() && agentCursorWin.isVisible()) {
+        agentCursorWin.hide();
+      }
+    }, 650);
+    return;
+  }
+  clearTimeout(agentCursorHideTimer);
+  if (!agentCursorWin || agentCursorWin.isDestroyed()) createAgentCursor();
+  let tx = Number(payload.x);
+  let ty = Number(payload.y);
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) return;
+  // Windows Executor coordinates are physical pixels; Electron setPosition expects DIPs.
+  if (process.platform === "win32" && typeof screen.screenToDipPoint === "function") {
+    try {
+      const dip = screen.screenToDipPoint({ x: Math.round(tx), y: Math.round(ty) });
+      if (Number.isFinite(dip?.x) && Number.isFinite(dip?.y)) {
+        tx = dip.x;
+        ty = dip.y;
+      }
+    } catch {}
+  }
+  const wasVisible = agentCursorWin.isVisible();
+  agentCursorTarget = { x: tx, y: ty };
+  if (!wasVisible) {
+    agentCursorPos = { x: tx, y: ty };
+    try {
+      agentCursorWin.setPosition(
+        Math.round(tx - AGENT_CURSOR_HOTSPOT),
+        Math.round(ty - AGENT_CURSOR_HOTSPOT),
+        false
+      );
+    } catch {}
+    agentCursorWin.showInactive();
+  } else {
+    startAgentCursorGlide();
+  }
+  try {
+    agentCursorWin.webContents.send("agent-cursor", payload);
+  } catch {}
+  agentCursorHideTimer = setTimeout(() => {
+    stopAgentCursorGlide();
+    if (agentCursorWin && !agentCursorWin.isDestroyed() && agentCursorWin.isVisible()) {
+      agentCursorWin.hide();
+    }
+  }, 4500);
+});
 
 app.whenReady().then(async () => {
   if (IS_MAC && app.dock) {
@@ -716,6 +843,7 @@ app.whenReady().then(async () => {
   registerShortcuts(loadSavedShortcuts());
   if (!popoverWin) createPopover();
   createOverlay();
+  createAgentCursor();
   if (!firstRun && !status.ok) openSetup();
   else if (!setupWin && !settingsWin && !popoverWin?.isVisible()) togglePopover();
 });
@@ -732,6 +860,8 @@ app.on("window-all-closed", (e) => {
 app.on("before-quit", () => {
   isQuitting = true;
   stopBuddyFollow();
+  stopAgentCursorGlide();
+  clearTimeout(agentCursorHideTimer);
   globalShortcut.unregisterAll();
   if (bridgeProc) {
     bridgeProc.kill();

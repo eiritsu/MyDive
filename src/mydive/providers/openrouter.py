@@ -19,13 +19,16 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         h["x-title"] = "MyDive"
         return h
 
-    def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+    def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int | None = None) -> dict:
+        from ..model_meta import supports_reasoning
+
         p = super().payload(messages, images, max_tokens)
-        effort = self.reasoning_effort.lower()
-        if effort in ("minimal", "low", "medium", "high"):
-            p["reasoning"] = {"effort": effort}
-        else:
-            p["reasoning"] = {"enabled": False}
+        if supports_reasoning(self):
+            effort = self.reasoning_effort.lower()
+            if effort in ("minimal", "low", "medium", "high"):
+                p["reasoning"] = {"effort": effort}
+            else:
+                p["reasoning"] = {"enabled": False}
         p["usage"] = {"include": True}
         return p
 

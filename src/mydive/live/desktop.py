@@ -23,7 +23,7 @@ ACT = ToolSpec(
 )
 INSPECT = ToolSpec(
     "inspect",
-    "Read exact small text (timestamps, chat previews, sidebar labels, numbers) via on-device OCR and/or send a zoomed high-resolution crop of a 0-1000 region [x1,y1,x2,y2]. Use whenever text looks small or blurry, or to get exact @x,y click coordinates.",
+    "Read exact small text (timestamps, chat headers, chat previews, sidebar labels, numbers) via on-device OCR and/or send a zoomed high-resolution crop of a 0-1000 region [x1,y1,x2,y2]. Use whenever text looks small or blurry, or to get exact @x,y click coordinates. When checking a split-pane messaging/mail app (WeChat/Feishu/DingTalk/Slack), include the top chat header bar (or omit region) so you can verify which chat is actually open.",
     {"type": "object", "properties": {
         "region": {
             "type": "array",
@@ -95,6 +95,10 @@ After each `act`, carefully inspect the updated screenshot before deciding the n
 When `OCR text` (@x,y) is attached with the screenshot, trust those exact text strings and @x,y coordinates for reading small text (names, timestamps, message previews) and clicking items in apps with sparse accessibility trees (such as WeChat).
 If any text or icon looks too small or unclear, call `inspect(region=[x1,y1,x2,y2])` to get exact on-device OCR and a crisp zoomed view BEFORE guessing or saying it is unreadable.
 Verify target recipient before sending messages, deleting, or paying. Never type secrets.
+CRITICAL split-pane messaging/mail app rules (WeChat, Feishu/Lark, DingTalk, Slack, Mail):
+- Typing a contact/group name into the search box ONLY filters the left search dropdown—it NEVER switches the right-hand message pane by itself! After typing in search and waiting, you MUST click the exact matching chat item in the search results list (or press `return` when highlighted), wait for the right pane to switch, and VERIFY the chat header title at the top of the right-hand message pane matches the target name BEFORE reading messages, sending messages, or calling `finish`.
+- NEVER read messages from a different open chat and attribute them to the requested target chat! If the right-hand header does not match (or was clipped out of your inspect crop), check the header or click the matching search result first.
+- When asked to review today's or recent chat history across an app WITHOUT naming a single specific chat (e.g. "查看今天的聊天记录"), do NOT stop after reading only the currently open chat: inspect the left conversation list, identify conversations updated today (showing `HH:MM` or `刚刚` timestamps, excluding `昨天` or older dates), click through the key today chats whose previews are truncated or important (typically 3-8 chats), and present a crisp per-contact/group bullet briefing (`今日聊天要点（截至 HH:MM）`: sender/group, core takeaway, time, pending items).
 After submitting (press return, clicking a button, or open), NEVER repeat the same click/submit/navigation while the page is loading or already showing results; call finish immediately once the goal is visibly achieved.
 For read-only observation, chat/email inspection, web search, or Q&A tasks: understand the user's real goal (follow any `Semantic intent` / `Deliverable` notes in context), read the actual visible content via screenshot + `inspect`/OCR or `browser("read")`, and call `finish(status="done", summary="...")` with concrete extracted findings—NEVER end with a bare "已打开/已查看/已搜索".
 For a deterministic single-batch GUI task, you MAY set done_if_ok=true and summary="..." inside act to complete immediately without an extra round trip.
@@ -115,7 +119,8 @@ def _commands_hint(plat: str) -> str:
         f"2. Check Frontmost app first: if the target app is not frontmost, call open \"App\" before pressing shortcuts or typing.\n"
         f"3. STRONGLY prefer open \"App\" / open \"https://...\", keyboard shortcuts ({mod}+t, {mod}+l, {mod}+f, return), and AX element commands (press #N / type #N) over pixel clicking. Only use click X Y when no shortcut or #N element applies, and aim at the exact visual center—never guess rough coordinates.\n"
         f"4. In browsers (Firefox, Chrome, Safari, Edge): open the browser if not frontmost, then press {mod}+t for a new tab (or {mod}+l for address bar), type URL/query, and press return—or open \"https://...\" directly.\n"
-        f"5. Stop a batch before any step that depends on a new page, focus change, or search results."
+        f"5. In messaging apps (WeChat, Feishu, DingTalk, Slack): use press {mod}+f to focus search, type the target name and wait, then on the NEXT screenshot click the matching search result (or press return) and confirm the right-hand chat header title matches before reading or sending.\n"
+        f"6. Stop a batch before any step that depends on a new page, focus change, or search results."
     )
 
 
@@ -146,6 +151,7 @@ class DesktopSession:
         self._ocr_cache: tuple[int, list[str], str] | None = None
         self._pending_calls = 0
         self._reply_lock = asyncio.Lock()
+        self._typed_without_select = False
 
     def check(self):
         if self.brain._stopping():
@@ -257,6 +263,17 @@ class DesktopSession:
         batch_start_t = self.brain.clock.now()
         await self.actions.post(lines, frame)
         posted = self.actions.count - start
+        if posted > 0 and isinstance(lines, list):
+            for raw_l in lines:
+                if not isinstance(raw_l, str):
+                    continue
+                ll = raw_l.strip().lower()
+                if ll.startswith("type "):
+                    self._typed_without_select = True
+                elif ll.startswith(("click ", "double ", "open ", "press #")) or (
+                    ll.startswith("press ") and any(k in ll for k in ("return", "enter", "escape"))
+                ):
+                    self._typed_without_select = False
         done_if_ok = bool(ev.args.get("done_if_ok"))
         done_summary = str(ev.args.get("summary") or "").strip()
         if done_if_ok and posted > 0 and not self.brain._stopping():
@@ -310,6 +327,12 @@ class DesktopSession:
             tpid = getattr(self.brain.executor.backend, "target_pid", None)
             if tpid:
                 payload["target_pid"] = int(tpid)
+        if self._typed_without_select:
+            payload["warning"] = (
+                "Text was typed without pressing return or clicking a search result afterward. "
+                "In split-pane apps (WeChat/Feishu/DingTalk/Mail), typing in the search box does NOT switch the right-hand chat pane—"
+                "click the matching search result (or press return) and verify the right-hand chat header matches before reading or finishing."
+            )
         if 0 < max_batches < 999 and len(self.ids) >= max_batches - 1:
             payload["note"] = "Action budget almost reached; call finish(status, summary) now with what you observed."
         await self._finish_tool_result(ev.call_id, ev.name, payload)
@@ -387,6 +410,11 @@ class DesktopSession:
                     "screen": frame.seq,
                     "ocr_lines": lines,
                 }
+                if self._typed_without_select:
+                    payload["warning"] = (
+                        "Reminder: your last action typed text without clicking a search result or pressing return. "
+                        "Verify the active chat/page header title matches the requested target before reporting these messages as the target chat."
+                    )
             except Exception as exc:
                 payload = {"ok": False, "error": str(exc)[:180]}
         pre_frame = None

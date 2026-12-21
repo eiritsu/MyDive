@@ -30,6 +30,7 @@ class CustomChannel:
     api_key: str = ""
     fetched_models: list[str] = field(default_factory=list)
     selected_models: list[str] = field(default_factory=list)
+    model_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     enabled: bool = True
 
     def normalized_protocol(self) -> str:
@@ -61,6 +62,12 @@ def load_channels(path: Path | None = None) -> list[CustomChannel]:
     for row in rows:
         if not isinstance(row, dict) or not row.get("id"):
             continue
+        raw_meta = row.get("model_metadata")
+        meta_map: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_meta, dict):
+            for mk, mv in raw_meta.items():
+                if isinstance(mk, str) and isinstance(mv, dict):
+                    meta_map[mk] = mv
         out.append(
             CustomChannel(
                 id=str(row["id"]),
@@ -70,6 +77,7 @@ def load_channels(path: Path | None = None) -> list[CustomChannel]:
                 api_key=str(row.get("api_key") or ""),
                 fetched_models=[str(m) for m in (row.get("fetched_models") or []) if m],
                 selected_models=[str(m) for m in (row.get("selected_models") or []) if m],
+                model_metadata=meta_map,
                 enabled=bool(row.get("enabled", True)),
             )
         )
@@ -116,35 +124,46 @@ def remove_channel(channel_id: str, path: Path | None = None) -> bool:
     return True
 
 
-def _parse_models(protocol: str, body: Any) -> list[str]:
+def _parse_models_with_meta(protocol: str, body: Any) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    from .model_meta import parse_upstream_model_entry
+
     if not isinstance(body, dict):
-        return []
+        return [], {}
     ids: list[str] = []
+    meta_map: dict[str, dict[str, Any]] = {}
     if protocol == "google":
-        for item in body.get("models") or []:
-            if isinstance(item, dict) and item.get("name"):
-                ids.append(str(item["name"]).removeprefix("models/"))
+        rows = body.get("models") or []
     else:
-        rows = body.get("data") if isinstance(body.get("data"), list) else body.get("models")
-        for item in rows or []:
-            if isinstance(item, str) and item.strip():
-                ids.append(item.strip())
-            elif isinstance(item, dict):
-                mid = item.get("id") or item.get("name")
-                if mid:
-                    ids.append(str(mid).removeprefix("models/"))
-    return sorted(dict.fromkeys(ids))
+        rows = body.get("data") if isinstance(body.get("data"), list) else (body.get("models") or [])
+    for item in rows or []:
+        if isinstance(item, str) and item.strip():
+            ids.append(item.strip())
+        elif isinstance(item, dict):
+            mid = item.get("id") or item.get("name")
+            if mid:
+                clean_id = str(mid).removeprefix("models/").strip()
+                ids.append(clean_id)
+                parsed = parse_upstream_model_entry(item, protocol=protocol)
+                d = parsed.to_dict()
+                if len(d) > 1:  # more than just id
+                    meta_map[clean_id] = d
+    return sorted(dict.fromkeys(ids)), meta_map
 
 
-def fetch_upstream_models(
+def _parse_models(protocol: str, body: Any) -> list[str]:
+    ids, _ = _parse_models_with_meta(protocol, body)
+    return ids
+
+
+def fetch_upstream_models_with_meta(
     protocol: str,
     base_url: str,
     api_key: str = "",
     *,
     use_bearer: bool = False,
     timeout: float = 20.0,
-) -> list[str]:
-    """Fetch available model IDs from an upstream provider for any of the 4 protocols."""
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Fetch available model IDs and full upstream metadata for any of the 4 protocols."""
     proto = protocol.strip().lower()
     url = f"{base_url.strip().rstrip('/')}/models"
     headers: dict[str, str] = {"accept": "application/json"}
@@ -171,15 +190,31 @@ def fetch_upstream_models(
     with httpx.Client(timeout=timeout, follow_redirects=True, trust_env=True) as client:
         resp = client.get(url, headers=headers)
         resp.raise_for_status()
-        return _parse_models(proto, resp.json())
+        return _parse_models_with_meta(proto, resp.json())
+
+
+def fetch_upstream_models(
+    protocol: str,
+    base_url: str,
+    api_key: str = "",
+    *,
+    use_bearer: bool = False,
+    timeout: float = 20.0,
+) -> list[str]:
+    """Fetch available model IDs from an upstream provider for any of the 4 protocols."""
+    ids, _ = fetch_upstream_models_with_meta(
+        protocol, base_url, api_key, use_bearer=use_bearer, timeout=timeout
+    )
+    return ids
 
 
 def fetch_channel_models(channel_id: str, *, select_all: bool = False, path: Path | None = None) -> CustomChannel:
     ch = get_channel(channel_id, path)
     if ch is None:
         raise ValueError(f"unknown channel {channel_id!r}")
-    models = fetch_upstream_models(ch.protocol, ch.base_url, ch.api_key)
+    models, meta_map = fetch_upstream_models_with_meta(ch.protocol, ch.base_url, ch.api_key)
     ch.fetched_models = models
+    ch.model_metadata = meta_map
     if select_all:
         ch.selected_models = list(models)
     elif ch.selected_models:
@@ -270,7 +305,7 @@ def create_channel_provider(rest: str, config) -> Any:
     chosen_model = model.strip() or (ch.selected_models[0] if ch.selected_models else "")
     if not chosen_model:
         raise ValueError(f"custom channel {ch.name!r} has no model selected")
-    return build_provider_for_protocol(
+    provider = build_provider_for_protocol(
         ch.normalized_protocol(),
         chosen_model,
         ch.base_url,
@@ -278,3 +313,9 @@ def create_channel_provider(rest: str, config) -> Any:
         vendor=f"channel:{ch.id}",
         reasoning_effort=getattr(config, "reasoning_effort", ""),
     )
+    raw_meta = ch.model_metadata.get(chosen_model)
+    if raw_meta:
+        from .model_meta import ModelMetadata, apply_metadata
+
+        apply_metadata(provider, ModelMetadata.from_dict(raw_meta, model_id=chosen_model))
+    return provider

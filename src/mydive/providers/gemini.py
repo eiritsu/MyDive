@@ -34,7 +34,7 @@ def default_thinking(model: str) -> dict | None:
     return {"thinkingLevel": "minimal"}
 
 
-def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None) -> dict:
+def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: int | None, thinking: dict | None) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     contents: list[dict] = []
     for m in messages:
@@ -47,7 +47,9 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
             contents.append({"role": "user", "parts": []})
         parts = [{"inline_data": {"mime_type": f.mime, "data": f.b64()}} for f in images]
         contents[-1]["parts"] = parts + contents[-1]["parts"]
-    gen: dict = {"maxOutputTokens": max_tokens, "temperature": 0.2}
+    gen: dict = {"temperature": 0.2}
+    if max_tokens is not None and max_tokens > 0:
+        gen["maxOutputTokens"] = int(max_tokens)
     if thinking:
         gen["thinkingConfig"] = dict(thinking)
     payload: dict = {"contents": contents, "generationConfig": gen}
@@ -111,8 +113,10 @@ class GeminiProvider:
         *,
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
-        max_tokens: int = 800,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[str]:
+        from ..model_meta import get_provider_metadata, supports_reasoning
+
         if not self._key:
             raise ProviderError("no Gemini API key or OAuth token configured")
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
@@ -122,7 +126,12 @@ class GeminiProvider:
         else:
             headers["x-goog-api-key"] = self._key
         self.timing = StreamTiming()
-        payload = build_payload(messages, images, max_tokens, self.thinking)
+        meta = get_provider_metadata(self)
+        eff_max = max_tokens
+        if eff_max is not None and meta is not None and meta.max_output_tokens > 0:
+            eff_max = min(int(eff_max), meta.max_output_tokens)
+        thinking = self.thinking if supports_reasoning(self) else None
+        payload = build_payload(messages, images, eff_max, thinking)
         retried = False
         while True:
             yielded = False

@@ -47,16 +47,23 @@ class OpenAIResponses:
         self.vendor = vendor
         self.reasoning_effort = reasoning_effort.strip().lower()
 
-    async def stream(self, messages: list[Message], *, images=(), tools=(), max_tokens=800):
+    async def stream(self, messages: list[Message], *, images=(), tools=(), max_tokens: int | None = None):
+        from ..model_meta import get_provider_metadata, supports_reasoning
+
         self.timing = StreamTiming()
-        body = {
+        meta = get_provider_metadata(self)
+        eff_max = max_tokens
+        if eff_max is not None and meta is not None and meta.max_output_tokens > 0:
+            eff_max = min(int(eff_max), meta.max_output_tokens)
+        body: dict = {
             "model": self.model,
             "input": inputs(messages, images),
             "stream": True,
             "store": False,
-            "max_output_tokens": max_tokens,
         }
-        if self.reasoning_effort in ("none", "minimal", "low", "medium", "high"):
+        if eff_max is not None and eff_max > 0:
+            body["max_output_tokens"] = int(eff_max)
+        if supports_reasoning(self) and self.reasoning_effort in ("none", "minimal", "low", "medium", "high"):
             body["reasoning"] = {"effort": self.reasoning_effort}
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]

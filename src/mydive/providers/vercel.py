@@ -68,7 +68,7 @@ class VercelProvider(OpenAICompatibleProvider):
         return super().headers()
 
     def request(
-        self, messages: list[Message], images: Sequence[Frame], tools: Sequence[ToolSpec], max_tokens: int
+        self, messages: list[Message], images: Sequence[Frame], tools: Sequence[ToolSpec], max_tokens: int | None
     ) -> dict:
         p = self.payload(messages, images, max_tokens)
         if tools:
@@ -92,7 +92,7 @@ class VercelProvider(OpenAICompatibleProvider):
         *,
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
-        max_tokens: int = 800,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError("no base URL for vercel")

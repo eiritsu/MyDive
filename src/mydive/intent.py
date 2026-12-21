@@ -64,12 +64,24 @@ class IntentPlan:
         }
 
 
+_CHAT_APP_RE = re.compile(r"(微信|wechat|飞书|lark|feishu|钉钉|dingtalk|slack|聊天|消息|群聊|对话)", re.I)
+_SPECIFIC_TARGET_RE = re.compile(
+    r"(群聊|群里|和|与|给|找|进入|打开|点开)[\"“'「]?([\u4e00-\u9fa5A-Za-z0-9_·\-]{2,20})[\"”'」]?(群|的聊天|聊天|消息)?",
+    re.I,
+)
+_QUOTED_NAME_RE = re.compile(r"[\"“「『]([^\"”」』]{2,24})[\"”」』]")
+_DAILY_OVERVIEW_RE = re.compile(r"(今天|今日|最近|最新|未读|全部|所有).{0,8}(聊天|消息|记录|对话|邮件)", re.I)
+
+
 def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, source: str = "desktop") -> IntentPlan:
     """Fast (<1ms) deterministic fallback classifier so execution never blocks on LLM errors."""
     raw = " ".join(str(task_text or "").split())
     apps_hint = f"（本机已安装应用：{', '.join(matched_apps)}）" if matched_apps else ""
     has_search = bool(_SEARCH_RE.search(raw))
     has_inspect = bool(_INSPECT_RE.search(raw))
+    is_chat_task = bool(_CHAT_APP_RE.search(raw))
+    quoted = _QUOTED_NAME_RE.findall(raw)
+    has_specific_chat = bool(quoted) or bool(re.search(r"(进入群聊|打开群聊|群[「“\"']|给.{1,16}(发|看))", raw))
 
     if has_search:
         return IntentPlan(
@@ -84,6 +96,38 @@ def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, s
             deliverable="停留在结果页，并基于实际看到的内容提炼核心事实与要点（禁止仅回复「已搜索」）。",
             needs_content_report=True,
             follow_up_hint="" if source == "mcp" else "如需打开具体链接或继续深入检索，可随时告诉我。",
+            source_llm=False,
+        )
+    if has_inspect and is_chat_task and has_specific_chat:
+        target_label = f"「{quoted[0]}」" if quoted else "目标会话"
+        return IntentPlan(
+            raw_task=raw,
+            kind="inspect_report",
+            core_goal=f"进入{target_label}并核对标题后提取真实聊天要点：{raw}",
+            subgoals=[
+                f"打开目标应用{apps_hint}并搜索{target_label}",
+                f"必须点击搜索结果或回车真正切入{target_label}，并核对右侧聊天窗口顶部标题一致（绝不读取旧窗口）",
+                "读取当前会话中可见的今日/最新消息内容、发送人与时间，整理清晰要点回报用户",
+            ],
+            deliverable=f"确认右侧聊天顶部标题为{target_label}后再输出真实可见的消息要点（发送人、时间、核心内容）；严禁把其他会话内容误报给用户。",
+            needs_content_report=True,
+            follow_up_hint="" if source == "mcp" else "如需翻看更早记录或代为回复，请告诉我。",
+            source_llm=False,
+        )
+    if has_inspect and is_chat_task and _DAILY_OVERVIEW_RE.search(raw):
+        return IntentPlan(
+            raw_task=raw,
+            kind="inspect_report",
+            core_goal=f"巡检今日所有有更新的会话并整理《今日聊天要点》：{raw}",
+            subgoals=[
+                f"打开目标应用{apps_hint}并查看左侧会话列表",
+                "识别今天/最近有更新（显示 HH:MM 或 刚刚，排除昨天及更早日期）的关键会话",
+                "逐个点击预览不全或有未读的今日会话（通常 3–8 个）读取核心内容、时间与待办",
+                "按「联系人/群：核心事项、关键时间与待办」输出精炼的《今日聊天要点》",
+            ],
+            deliverable="输出覆盖多个今日活跃会话的《今日聊天要点（截至当前时间）》，每条包含联系人/群、核心内容、时间或待回应事项；禁止只看当前打开的单个窗口就结束。",
+            needs_content_report=True,
+            follow_up_hint="" if source == "mcp" else "如需深入查看某一条会话或代为回复，请告诉我。",
             source_llm=False,
         )
     if has_inspect:
@@ -131,9 +175,19 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
         return None
 
 
-async def _collect_stream(provider: Any, messages: list[Message], *, images: tuple[Frame, ...] = (), max_tokens: int = 360) -> str:
+async def _collect_stream(
+    provider: Any,
+    messages: list[Message],
+    *,
+    images: tuple[Frame, ...] = (),
+    role: str = "intent",
+    max_tokens: int | None = None,
+) -> str:
+    from .model_meta import resolve_max_tokens
+
+    eff_max = resolve_max_tokens(provider, role=role, requested=max_tokens)
     parts: list[str] = []
-    async for delta in provider.stream(messages, images=images, max_tokens=max_tokens):
+    async for delta in provider.stream(messages, images=images, max_tokens=eff_max):
         if delta:
             parts.append(str(delta))
     return "".join(parts).strip()
@@ -154,11 +208,14 @@ _INTENT_SYSTEM = """你是 MyDive 桌面智能体的「语义理解与意图规�
 }
 
 判定原则：
-1. 查看聊天记录、看邮件、查日程、搜索资料、对比分析、了解新闻/召回等任务：用户真正要的是**看到并理解里面的核心信息**，绝不只是「打开窗口/搜索一下」；必须设 kind 为 inspect_report 或 search_report，needs_content_report=true，并在 deliverable 写明要提取哪些具体要点（如发件人、时间、未读主题、核心原因/数据等）。
-2. 纯操作任务（如打开某应用、调亮度、新建文档、点击某按钮）：设 kind="action"，needs_content_report=false。
-3. 严禁衍生任何用户未明确要求的高危/破坏性操作（不要自动发送消息、删除文件、付款、提交表单）。
-4. 仅当请求极度缺失关键信息且根本无法开始执行时（例如只说「帮我发条消息」却既没说发给谁也没说发什么），才设 kind="clarify"；只要目标明确（如「在飞书中查看最近的聊天记录」「搜索尊驾召回」），绝不要设 clarify！
-5. 如果调用来源是 mcp（外部 Agent 宿主代理调用）：尽量直接执行而不是 clarify，且 follow_up_hint 必须留空字符串。"""
+1. 查看聊天记录、看邮件、查日程、搜索资料、对比分析、了解新闻/召回等任务：用户真正要的是**看到并理解里面的核心信息**，绝不只是「打开窗口/搜索一下」；必须设 kind 为 inspect_report 或 search_report，needs_content_report=true，并在 deliverable 写明要提取哪些具体要点。
+2. **区分「今日全部聊天概览」与「指定单个群/联系人」**：
+   - 若用户要求查看「今天/最近的聊天记录」且**未限定唯一群聊或联系人**，必须在 subgoals 写明：先查看左侧会话列表里**今天有更新（显示 HH:MM / 刚刚，排除昨天或更早日期）的所有会话**，对预览不全或有未读的关键会话逐个点进去查看详情（通常 3–8 个），最后按「发件人/群名：核心事项、关键时间与待办」输出精炼的《今日聊天要点》。
+   - 若用户**明确指定了某个群聊或联系人**（如「进入群聊杨总炒股群」），必须在 subgoals 写明：搜索后**必须点击搜索结果或回车真正进入该会话，并核对右侧聊天窗口顶部标题与目标名称完全一致后**，再读取今日消息；绝不能只输入搜索词就读取右侧原聊天窗！
+3. 纯操作任务（如打开某应用、调亮度、新建文档、点击某按钮）：设 kind="action"，needs_content_report=false。
+4. 严禁衍生任何用户未明确要求的高危/破坏性操作（不要自动发送消息、删除文件、付款、提交表单）。
+5. 仅当请求极度缺失关键信息且根本无法开始执行时（例如只说「帮我发条消息」却既没说发给谁也没说发什么），才设 kind="clarify"；只要目标明确（如「在飞书中查看最近的聊天记录」「搜索尊驾召回」），绝不要设 clarify！
+6. 如果调用来源是 mcp（外部 Agent 宿主代理调用）：尽量直接执行而不是 clarify，且 follow_up_hint 必须留空字符串。"""
 
 
 async def understand_intent(
@@ -169,7 +226,7 @@ async def understand_intent(
     matched_apps: list[str] | None = None,
     source: str = "desktop",
     language: str = "zh",
-    timeout_s: float = 6.0,
+    timeout_s: float = 10.0,
 ) -> IntentPlan:
     """Semantically parse the user's request and derive goal + acceptance criteria."""
     base = heuristic_intent(task_text, matched_apps, source=source)
@@ -190,13 +247,14 @@ async def understand_intent(
     if history:
         ctx_lines.append("最近会话上下文:\n" + "\n".join(f"- {h}" for h in history[-3:]))
 
+    # Put the JSON schema instructions inside the user prompt as well (not only system),
+    # because some third-party OpenAI-compatible proxies silently drop `role: "system"`.
     messages = [
-        Message("system", _INTENT_SYSTEM),
-        Message("user", "\n".join(ctx_lines)),
+        Message("user", _INTENT_SYSTEM + "\n\n---\n" + "\n".join(ctx_lines)),
     ]
     try:
         async with asyncio.timeout(max(2.0, float(timeout_s))):
-            reply = await _collect_stream(provider, messages, images=(), max_tokens=360)
+            reply = await _collect_stream(provider, messages, images=(), role="intent")
         obj = _extract_json_object(reply)
         if not obj:
             return base
@@ -269,15 +327,17 @@ _SYNTHESIS_SYSTEM_DESKTOP = """你是 MyDive 桌面助手的「结果提炼与�
 手脚刚刚替用户执行完桌面操作，下面会给你：用户原始请求、语义理解目标、当前真实截屏与本机 OCR 识别文本。
 请严格基于截屏与 OCR 里**实际可见**的真实信息，向用户交付清晰、有用的结果：
 1. 绝对忠实于画面与 OCR 事实，**严禁编造**未看到的消息、数字或结论；如果页面停在登录页、空白页或报错页，请如实告知。
-2. 聊天/消息类任务（如飞书、微信、钉钉、邮件）：优先提炼顶部未读或最近会话的发件人、时间与关键内容，以及当前打开窗口里最新几条消息的要点；**注意保护隐私，不要原文照抄任何密码、密钥或验证码**。
-3. 搜索/调研类任务：直接提炼搜索结果页里的核心结论、编号/车型/时间/原因等关键事实，分点列出（3–6 条精炼要点）。
-4. 语言简洁自然（中文为主，除非用户使用其他语言），结尾可附带 1 句贴合用户意图的自然跟进建议（如「需要我点开某条未读会话或帮你回复吗？」）。"""
+2. **核对标题严防张冠李戴**：如果用户要求查看某个特定群聊/联系人，必须核对当前聊天窗口顶部标题是否与目标一致；若当前右侧打开的是另一个会话，必须明确指出「当前画面并非目标会话」，严禁把其他会话内容说成目标会话的记录！
+3. 聊天/消息类任务（如飞书、微信、钉钉、邮件）：采用极简要点清单格式（如 `今日聊天要点（截至 HH:MM）` + 每行 `联系人/群：核心内容、关键时间与待办`），优先覆盖今天有更新的会话；**注意保护隐私，不要原文照抄任何密码、密钥或验证码**。
+4. 搜索/调研类任务：直接提炼搜索结果页里的核心结论、编号/车型/时间/原因等关键事实，分点列出（3–6 条精炼要点）。
+5. 语言简洁自然（中文为主，除非用户使用其他语言），结尾可附带 1 句贴合用户意图的自然跟进建议。"""
 
 _SYNTHESIS_SYSTEM_MCP = """You are MyDive's result synthesis layer returning structured desktop findings to an external MCP agent host.
 Based strictly on the attached final screenshot and on-device OCR text:
-1. Extract and summarize ONLY concrete, observable facts relevant to the user's goal (e.g. unread/latest chat senders, timestamps, key snippets, search result facts/numbers/URLs, or login/error blockers).
-2. NEVER hallucinate unseen content, and NEVER output passwords, tokens, or secrets if any appear on screen.
-3. Keep the response concise, factual, and structured (bullet points). Do NOT include conversational greetings or follow-up questions."""
+1. Extract and summarize ONLY concrete, observable facts relevant to the user's goal (e.g. per-chat daily highlights with sender/group, timestamps, key snippets, action items, search result facts/numbers/URLs, or login/error blockers).
+2. Verify active window/chat header title: if the user requested a specific chat/group but the visible right-hand pane shows a DIFFERENT chat header, explicitly report that mismatch and NEVER attribute those messages to the requested chat.
+3. NEVER hallucinate unseen content, and NEVER output passwords, tokens, or secrets if any appear on screen.
+4. Keep the response concise, factual, and structured (bullet points). Do NOT include conversational greetings or follow-up questions."""
 
 
 def _run_local_ocr_lines(frame: Frame) -> list[str]:
@@ -308,8 +368,10 @@ async def synthesize_report(
     if not needs_post_synthesis(plan, raw_summary):
         return raw_summary
 
+    from .model_meta import supports_images
+
     ocr_lines = await asyncio.to_thread(_run_local_ocr_lines, frame)
-    supports_img = bool(getattr(provider, "supports_images", False))
+    supports_img = supports_images(provider)
     if not supports_img and not ocr_lines:
         return raw_summary
 
@@ -333,7 +395,7 @@ async def synthesize_report(
     images = (frame,) if supports_img else ()
     try:
         async with asyncio.timeout(max(4.0, float(timeout_s))):
-            synthesized = await _collect_stream(provider, messages, images=images, max_tokens=700)
+            synthesized = await _collect_stream(provider, messages, images=images, role="synthesis")
         synthesized = (synthesized or "").strip()
         if len(synthesized) >= 20:
             return synthesized

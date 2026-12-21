@@ -501,7 +501,13 @@ function renderModels() {
 function renderControl() {
   const s = state.settings;
   const spd = Number(s.speed ?? 0.5);
-  const dMode = s.decider_mode || "local";
+  const rawDMode = s.decider_mode || "local";
+  const dMode = rawDMode === "systemone" ? "custom" : rawDMode;
+  const dProto = rawDMode === "systemone" ? "systemone" : (s.decider_protocol || "openai-chat");
+  const isSysOneProto = dProto === "systemone";
+  const dCustomUrl = (rawDMode === "systemone" ? s.systemone_url : s.decider_url) || (isSysOneProto ? "http://127.0.0.1:8000" : "http://127.0.0.1:11434/v1");
+  const dCustomModel = (rawDMode === "systemone" ? s.systemone_model : s.decider_model) || (isSysOneProto ? "omlab/VLX-Decide-1.0-2B" : "qwen2.5:3b");
+  const dCustomKey = (rawDMode === "systemone" ? s.systemone_api_key : s.decider_api_key) || "";
   const dProvider = s.decider_provider || "Local";
 
   const subOpts = (state.accounts || [])
@@ -565,10 +571,10 @@ function renderControl() {
       <div class="sec-head"><span class="sec-title">执行节奏与模式</span></div>
       <div class="card" style="margin-bottom:10px">
         <div class="row">
-          <div class="row-info"><span class="row-title">默认运行模式</span><span class="row-sub">接管与后台模式需先在下方开启键鼠授权。</span></div>
+          <div class="row-info"><span class="row-title">默认运行模式</span><span class="row-sub">接管模式需先在下方开启键鼠授权，默认使用独立虚拟鼠标操控。</span></div>
           <div class="segmented" id="genModeSeg">
             ${Object.entries(modes)
-              .map(([k, label]) => `<button data-mode="${k}" class="${s.mode === k ? "active" : ""}" ${controlsInput(k) && !s.drive_consent ? "disabled" : ""}>${label}</button>`)
+              .map(([k, label]) => `<button data-mode="${k}" class="${uiMode(s.mode) === k ? "active" : ""}" ${controlsInput(k) && !s.drive_consent ? "disabled" : ""}>${label}</button>`)
               .join("")}
           </div>
         </div>
@@ -628,7 +634,7 @@ function renderControl() {
         </div>
         <div class="row">
           <div class="row-info">
-            <span class="row-title">允许真实键鼠操作（接管 / 后台模式）</span>
+            <span class="row-title">允许真实键鼠操作（接管模式）</span>
             <span class="row-sub">随时按急停快捷键或晃动鼠标立即中止任务。</span>
           </div>
           <label class="switch"><input type="checkbox" id="chkDrive" ${s.drive_consent ? "checked" : ""}/><span></span></label>
@@ -655,32 +661,12 @@ function renderControl() {
           <select id="selDeciderMode" style="width:230px">
             <option value="local" ${dMode === "local" ? "selected" : ""}>本地规则</option>
             <option value="laya" ${dMode === "laya" ? "selected" : ""}>Laya 本地决策模型</option>
-            <option value="systemone" ${dMode === "systemone" ? "selected" : ""}>SystemOne / VLX 视觉核验</option>
             <option value="custom" ${dMode === "custom" ? "selected" : ""}>自定义 URL + API / Ollama</option>
             <option value="provider" ${dMode === "provider" ? "selected" : ""}>已配置提供商 / 渠道</option>
             <option value="same" ${dMode === "same" ? "selected" : ""}>跟随当前主规划模型</option>
           </select>
         </div>
         ${layaBlock}
-        ${
-          dMode === "systemone"
-            ? `<div class="row">
-                 <div class="row-info"><span class="row-title">SystemOne 服务地址</span><span class="row-sub">兼容 DeskDive VLX-Decide-1.0-2B 的 /v1/systemone 协议</span></div>
-                 <div class="row-actions">
-                   <input type="text" id="inpSysOneUrl" class="mono" style="width:225px" value="${esc(s.systemone_url || "http://127.0.0.1:8000")}" placeholder="http://127.0.0.1:8000" />
-                   <button class="btn btn-sm" id="btnTestSysOne">测试连接</button>
-                 </div>
-               </div>
-               <div class="row">
-                 <div class="row-info"><span class="row-title">核验模型名</span><span class="row-sub" id="sysOneMsg">默认 omlab/VLX-Decide-1.0-2B，可填写本机或局域网 GPU 服务</span></div>
-                 <input type="text" id="inpSysOneModel" class="mono" style="width:245px" value="${esc(s.systemone_model || "omlab/VLX-Decide-1.0-2B")}" />
-               </div>
-               <div class="row">
-                 <div class="row-info"><span class="row-title">API Key（可选）</span></div>
-                 <input type="password" id="inpSysOneKey" class="mono" style="width:245px" value="${esc(s.systemone_api_key || "")}" placeholder="本地服务可留空" />
-               </div>`
-            : ""
-        }
         ${
           dMode === "provider"
             ? `<div class="row"><div class="row-info"><span class="row-title">决策提供商</span></div>
@@ -695,16 +681,20 @@ function renderControl() {
         }
         ${
           dMode === "custom"
-            ? `<div class="row"><div class="row-info"><span class="row-title">接口协议</span></div>
+            ? `<div class="row"><div class="row-info"><span class="row-title">接口协议</span><span class="row-sub">${isSysOneProto ? "兼容 DeskDive VLX-Decide-1.0-2B 的 /v1/systemone 视觉核验协议" : "支持通用大模型接口、本地 Ollama 或 SystemOne / VLX 协议"}</span></div>
                  <select id="selDeciderProto" style="width:245px">
-                   ${Object.entries(PROTOCOL_LABELS).map(([k, v]) => `<option value="${k}" ${(s.decider_protocol || "openai-chat") === k ? "selected" : ""}>${v}</option>`).join("")}
+                   ${Object.entries(PROTOCOL_LABELS).map(([k, v]) => `<option value="${k}" ${dProto === k ? "selected" : ""}>${v}</option>`).join("")}
+                   <option value="systemone" ${isSysOneProto ? "selected" : ""}>SystemOne / VLX 视觉核验 (/v1/systemone)</option>
                  </select></div>
-               <div class="row"><div class="row-info"><span class="row-title">Base URL</span></div>
-                 <input type="text" id="inpDeciderUrl" class="mono" style="width:245px" value="${esc(s.decider_url || "")}" placeholder="http://127.0.0.1:11434/v1" /></div>
+               <div class="row"><div class="row-info"><span class="row-title">Base URL</span><span class="row-sub" id="deciderTestMsg">${isSysOneProto ? "默认 http://127.0.0.1:8000，可填本机或局域网 GPU 服务" : "如 Ollama：http://127.0.0.1:11434/v1"}</span></div>
+                 <div class="row-actions">
+                   <input type="text" id="inpDeciderUrl" class="mono" style="width:225px" value="${esc(dCustomUrl)}" placeholder="${isSysOneProto ? "http://127.0.0.1:8000" : "http://127.0.0.1:11434/v1"}" />
+                   <button class="btn btn-sm" id="btnTestDeciderCustom">测试连接</button>
+                 </div></div>
                <div class="row"><div class="row-info"><span class="row-title">模型 ID</span></div>
-                 <input type="text" id="inpDeciderModel" class="mono" style="width:245px" value="${esc(s.decider_model || "")}" placeholder="qwen2.5:3b" /></div>
+                 <input type="text" id="inpDeciderModel" class="mono" style="width:245px" value="${esc(dCustomModel)}" placeholder="${isSysOneProto ? "omlab/VLX-Decide-1.0-2B" : "qwen2.5:3b"}" /></div>
                <div class="row"><div class="row-info"><span class="row-title">API Key</span></div>
-                 <input type="password" id="inpDeciderKey" class="mono" style="width:245px" value="${esc(s.decider_api_key || "")}" placeholder="本地服务可留空" /></div>`
+                 <input type="password" id="inpDeciderKey" class="mono" style="width:245px" value="${esc(dCustomKey)}" placeholder="本地服务可留空" /></div>`
             : ""
         }
         <div class="row">
@@ -735,6 +725,13 @@ function renderControl() {
     <div>
       <div class="sec-head"><span class="sec-title">指针浮标与屏幕标注</span></div>
       <div class="card">
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">独立虚拟鼠标操控（不抢占物理鼠标）</span>
+            <span class="row-sub">执行点击与滚动时显示 MyDive 专属虚拟指针并自动归还真实光标，避免拖走你的物理鼠标。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkVirtualCursor" ${s.virtual_cursor !== false ? "checked" : ""}/><span></span></label>
+        </div>
         <div class="row">
           <div class="row-info">
             <span class="row-title">显示指针浮标</span>
@@ -781,6 +778,7 @@ function renderControl() {
     const v = e.target.closest("button")?.dataset.v;
     if (v) saveSettings({ pointer_tolerance: v });
   };
+  if ($("chkVirtualCursor")) $("chkVirtualCursor").onchange = (e) => saveSettings({ virtual_cursor: e.target.checked });
   $("chkOverlay").onchange = (e) => saveSettings({ show_overlay: e.target.checked });
   $("chkFollowCursor").onchange = (e) => saveSettings({ follow_cursor: e.target.checked });
   $("chkDraw").onchange = (e) => saveSettings({ drawing_on: e.target.checked });
@@ -789,19 +787,29 @@ function renderControl() {
   if ($("selDeciderProvider")) {
     $("selDeciderProvider").onchange = (e) => saveSettings({ decider_provider: e.target.value, decider_model: defaultModelFor(e.target.value) });
   }
-  if ($("selDeciderProto")) $("selDeciderProto").onchange = (e) => saveSettings({ decider_protocol: e.target.value });
-  if ($("inpDeciderUrl")) $("inpDeciderUrl").onchange = (e) => saveSettings({ decider_url: e.target.value.trim() });
-  if ($("inpDeciderModel")) $("inpDeciderModel").onchange = (e) => saveSettings({ decider_model: e.target.value.trim() });
-  if ($("inpDeciderKey")) $("inpDeciderKey").onchange = (e) => saveSettings({ decider_api_key: e.target.value.trim() });
-  if ($("inpSysOneUrl")) $("inpSysOneUrl").onchange = (e) => saveSettings({ systemone_url: e.target.value.trim() });
-  if ($("inpSysOneModel")) $("inpSysOneModel").onchange = (e) => saveSettings({ systemone_model: e.target.value.trim() });
-  if ($("inpSysOneKey")) $("inpSysOneKey").onchange = (e) => saveSettings({ systemone_api_key: e.target.value.trim() });
-  if ($("btnTestSysOne")) {
-    $("btnTestSysOne").onclick = async () => {
-      const msg = $("sysOneMsg");
+  if ($("selDeciderProto")) {
+    $("selDeciderProto").onchange = (e) => {
+      const nextProto = e.target.value;
+      const patch = { decider_mode: "custom", decider_protocol: nextProto };
+      if (nextProto === "systemone") {
+        if (!s.decider_url || s.decider_url.includes("11434")) patch.decider_url = s.systemone_url || "http://127.0.0.1:8000";
+        if (!s.decider_model || s.decider_model === "qwen2.5:3b") patch.decider_model = s.systemone_model || "omlab/VLX-Decide-1.0-2B";
+      } else if (dProto === "systemone") {
+        if (!s.decider_url || s.decider_url === "http://127.0.0.1:8000") patch.decider_url = "http://127.0.0.1:11434/v1";
+        if (!s.decider_model || s.decider_model === "omlab/VLX-Decide-1.0-2B") patch.decider_model = "qwen2.5:3b";
+      }
+      saveSettings(patch);
+    };
+  }
+  if ($("inpDeciderUrl")) $("inpDeciderUrl").onchange = (e) => saveSettings({ decider_mode: "custom", decider_protocol: dProto, decider_url: e.target.value.trim() });
+  if ($("inpDeciderModel")) $("inpDeciderModel").onchange = (e) => saveSettings({ decider_mode: dMode, ...(dMode === "custom" ? { decider_protocol: dProto } : {}), decider_model: e.target.value.trim() });
+  if ($("inpDeciderKey")) $("inpDeciderKey").onchange = (e) => saveSettings({ decider_mode: "custom", decider_protocol: dProto, decider_api_key: e.target.value.trim() });
+  if ($("btnTestDeciderCustom")) {
+    $("btnTestDeciderCustom").onclick = async () => {
+      const msg = $("deciderTestMsg");
       if (msg) msg.textContent = "正在探测端点…";
       try {
-        const r = await post("/api/decider/test", { url: $("inpSysOneUrl").value.trim(), api_key: $("inpSysOneKey")?.value.trim() || "" });
+        const r = await post("/api/decider/test", { url: $("inpDeciderUrl").value.trim(), api_key: $("inpDeciderKey")?.value.trim() || "" });
         if (msg) msg.textContent = `连接成功 · HTTP ${r.status} · ${r.elapsed_ms} ms`;
       } catch (err) {
         if (msg) msg.textContent = `连接失败：${err.message}`;

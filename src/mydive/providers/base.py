@@ -116,7 +116,7 @@ class Provider(Protocol):
         *,
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
-        max_tokens: int = 800,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[str]:
         """Yield text deltas. Implemented as `async def ... yield`."""
         ...

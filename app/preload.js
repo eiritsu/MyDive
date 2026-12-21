@@ -17,6 +17,8 @@ contextBridge.exposeInMainWorld("mydive", {
   quit: () => ipcRenderer.send("quit-app"),
   resizePopover: (h) => ipcRenderer.send("resize-popover", h),
   setOverlayVisible: (v, follow) => ipcRenderer.send("overlay-visible", Boolean(v), follow),
+  updateAgentCursor: (payload) => ipcRenderer.send("agent-cursor", payload),
+  onAgentCursor: (fn) => ipcRenderer.on("agent-cursor", (_e, payload) => fn(payload)),
   sendBuddyVoice: (payload) => ipcRenderer.send("buddy-voice", payload),
   onBuddyVoice: (fn) => ipcRenderer.on("buddy-voice", (_e, payload) => fn(payload)),
   onPopoverShown: (fn) => ipcRenderer.on("popover-shown", () => fn()),

@@ -20,7 +20,7 @@ OLLAMA_PORT = 11434
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 
 
-def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int | None) -> dict:
     out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
     if images:
         if not out or out[-1]["role"] != "user":
@@ -30,14 +30,16 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         if text:
             parts.append({"type": "text", "text": text})
         out[-1]["content"] = parts
-    return {
+    payload: dict = {
         "model": model,
         "messages": out,
         "stream": True,
-        "max_tokens": max_tokens,
         "temperature": 0.2,
         "stream_options": {"include_usage": True},
     }
+    if max_tokens is not None and max_tokens > 0:
+        payload["max_tokens"] = int(max_tokens)
+    return payload
 
 
 class OpenAICompatibleProvider:
@@ -75,21 +77,32 @@ class OpenAICompatibleProvider:
             h["authorization"] = f"Bearer {self._key}"
         return h
 
-    def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        p = build_payload(self.model, messages, images, max_tokens)
+    def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int | None) -> dict:
+        from ..model_meta import get_provider_metadata, supports_parameter, supports_reasoning
+
+        meta = get_provider_metadata(self)
+        eff_max = max_tokens
+        if eff_max is not None and meta is not None and meta.max_output_tokens > 0:
+            eff_max = min(int(eff_max), meta.max_output_tokens)
+        p = build_payload(self.model, messages, images, eff_max)
+        if not supports_parameter(self, "temperature"):
+            p.pop("temperature", None)
+        elif meta is not None and meta.default_temperature is not None:
+            p["temperature"] = meta.default_temperature
         effort = self.reasoning_effort.lower()
-        if self.think_off or effort == "none":
-            if "deepseek" in self.model.lower():
-                p["thinking"] = {"type": "disabled"}
-            elif self.think_off:
-                p.update(OLLAMA_THINK_OFF)
-            else:
-                p["reasoning_effort"] = "none"
-                p["enable_thinking"] = False
-        elif effort in ("minimal", "low", "medium", "high"):
-            p["reasoning_effort"] = effort
-            if "deepseek" in self.model.lower():
-                p["thinking"] = {"type": "enabled"}
+        if supports_reasoning(self):
+            if self.think_off or effort == "none":
+                if "deepseek" in self.model.lower():
+                    p["thinking"] = {"type": "disabled"}
+                elif self.think_off:
+                    p.update(OLLAMA_THINK_OFF)
+                else:
+                    p["reasoning_effort"] = "none"
+                    p["enable_thinking"] = False
+            elif effort in ("minimal", "low", "medium", "high"):
+                p["reasoning_effort"] = effort
+                if "deepseek" in self.model.lower():
+                    p["thinking"] = {"type": "enabled"}
         return p
 
     async def stream(
@@ -98,7 +111,7 @@ class OpenAICompatibleProvider:
         *,
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
-        max_tokens: int = 800,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")

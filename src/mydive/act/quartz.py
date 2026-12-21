@@ -16,11 +16,12 @@ OUR_TAG = 0x05C7D1FE  # "mydive" marker in kCGEventSourceUserData
 class QuartzBackend:
     name = "quartz"
 
-    def __init__(self, *, background: bool = False) -> None:
+    def __init__(self, *, background: bool = False, virtual_cursor: bool = False) -> None:
         import Quartz as Q
 
         self.Q = Q
         self.background = background
+        self.virtual_cursor = virtual_cursor
         self.target_pid: int | None = None
         self.last_bg_point: tuple[float, float] | None = None
         state = Q.kCGEventSourceStatePrivate if background else Q.kCGEventSourceStateHIDSystemState
@@ -105,10 +106,28 @@ class QuartzBackend:
         Q.CGEventPost(Q.kCGHIDEventTap, ev)
 
     def _cursor(self) -> tuple[float, float]:
-        if self.background and self.last_bg_point is not None:
+        if (self.background or self.virtual_cursor) and self.last_bg_point is not None:
             return self.last_bg_point
         p = self.Q.CGEventGetLocation(self.Q.CGEventCreate(None))
         return p.x, p.y
+
+    def save_physical_cursor(self) -> tuple[float, float] | None:
+        if self.background:
+            return None
+        try:
+            p = self.Q.CGEventGetLocation(self.Q.CGEventCreate(None))
+            return float(p.x), float(p.y)
+        except Exception:
+            return None
+
+    def restore_physical_cursor(self, pt: tuple[float, float] | None) -> None:
+        if pt is None or self.background:
+            return
+        try:
+            self.Q.CGWarpMouseCursorPosition((float(pt[0]), float(pt[1])))
+            self.Q.CGAssociateMouseAndMouseCursorPosition(True)
+        except Exception:
+            pass
 
     def _mouse_types(self, button: str):
         Q = self.Q
@@ -182,6 +201,10 @@ class QuartzBackend:
             return
         if e.kind in {"mouse_move", "mouse_down", "mouse_up", "mouse_drag"}:
             x, y = (e.x, e.y) if e.x is not None else self._cursor()
+            if e.kind == "mouse_move" and self.virtual_cursor and not self.background and not self.buttons_down:
+                # Virtual cursor mode: keep the user's real pointer untouched for hover/move sweeps.
+                self.last_bg_point = (x, y)
+                return
             down_t, up_t, drag_t, btn = self._mouse_types(e.button)
             if e.kind == "mouse_move":
                 etype = drag_t if self.buttons_down else Q.kCGEventMouseMoved
@@ -206,7 +229,7 @@ class QuartzBackend:
                     # kCGMouseEventWindowUnderMousePointer(ThatCanHandleThisEvent) = 91, 92
                     Q.CGEventSetIntegerValueField(ev, 91, int(wid))
                     Q.CGEventSetIntegerValueField(ev, 92, int(wid))
-                self.last_bg_point = (x, y)
+            self.last_bg_point = (x, y)
             self._post(ev, e.flags, pid=dst_pid)
             return
         if e.kind in {"key_down", "key_up"}:

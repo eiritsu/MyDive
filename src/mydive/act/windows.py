@@ -180,14 +180,36 @@ BUTTON_UP = {"left": MOUSEEVENTF_LEFTUP, "right": MOUSEEVENTF_RIGHTUP, "middle":
 class WindowsBackend:
     name = "sendinput"
 
-    def __init__(self, *, background: bool = False) -> None:
+    def __init__(self, *, background: bool = False, virtual_cursor: bool = False) -> None:
         ensure_dpi_aware()
         self.background = background
+        self.virtual_cursor = virtual_cursor
         self.target_hwnd: int | None = None
         self._last_bg_point: tuple[float, float] | None = None
+        self._buttons_down: set[str] = set()
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
+
+    def save_physical_cursor(self) -> tuple[float, float] | None:
+        if self.background:
+            return None
+        try:
+            pt = wintypes.POINT()
+            if self._user32.GetCursorPos(ctypes.byref(pt)):
+                return float(pt.x), float(pt.y)
+        except Exception:
+            pass
+        return None
+
+    def restore_physical_cursor(self, pt: tuple[float, float] | None) -> None:
+        if pt is None or self.background:
+            return
+        try:
+            # Use OUR_TAG-stamped SendInput move so interrupt_win.py never treats restore as user motion.
+            self._dispatch(self._move_inputs(float(pt[0]), float(pt[1])))
+        except Exception:
+            pass
 
     def _resolve_hwnd(self, x: float | None = None, y: float | None = None) -> int | None:
         if x is not None and y is not None:
@@ -301,18 +323,27 @@ class WindowsBackend:
         if self.background and self._post_bg(e):
             return
         if e.kind in {"mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll"}:
+            if e.kind == "mouse_move" and self.virtual_cursor and not self.background and not self._buttons_down:
+                if e.x is not None and e.y is not None:
+                    self._last_bg_point = (e.x, e.y)
+                return
             inputs: list[INPUT] = []
             # Mouse down/up and scroll act at the cursor: position it first when
             # the event carries coordinates, matching QuartzBackend's placement.
             if e.x is not None and e.y is not None:
+                self._last_bg_point = (e.x, e.y)
                 inputs += self._move_inputs(e.x, e.y)
+            elif self.virtual_cursor and self._last_bg_point is not None and e.kind in {"mouse_down", "mouse_up", "scroll"}:
+                inputs += self._move_inputs(self._last_bg_point[0], self._last_bg_point[1])
             if e.kind == "mouse_down":
                 if e.button not in BUTTON_DOWN:
                     raise ValueError(f"unknown mouse button {e.button!r}")
+                self._buttons_down.add(e.button)
                 inputs.append(_mouse_input(BUTTON_DOWN[e.button]))
             elif e.kind == "mouse_up":
                 if e.button not in BUTTON_UP:
                     raise ValueError(f"unknown mouse button {e.button!r}")
+                self._buttons_down.discard(e.button)
                 inputs.append(_mouse_input(BUTTON_UP[e.button]))
             elif e.kind == "scroll":
                 # OSEvent scroll deltas are CGEvent line units: vertical negative

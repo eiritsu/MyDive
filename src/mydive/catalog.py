@@ -20,7 +20,7 @@ import json
 import os
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -49,6 +49,11 @@ class Model:
     tools: bool
     context: int = 0
     tested: bool = False
+    max_output_tokens: int = 0
+    input_modalities: list[str] = field(default_factory=list)
+    output_modalities: list[str] = field(default_factory=list)
+    supported_parameters: list[str] = field(default_factory=list)
+    reasoning: bool = False
 
     def drives_mydive(self) -> bool:
         return self.vision and self.tools
@@ -71,34 +76,47 @@ class Catalog:
 
 # ------------------------------------------------------------------ parsing
 def _openrouter(entry: dict[str, Any]) -> Model | None:
+    from .model_meta import parse_upstream_model_entry
+
     arch = entry.get("architecture") or {}
-    inputs = arch.get("input_modalities") or []
     outputs = arch.get("output_modalities") or ["text"]
     if "text" not in outputs:
         return None
-    params = entry.get("supported_parameters") or []
+    meta = parse_upstream_model_entry(entry, protocol="openai-chat")
     return Model(
         id=str(entry["id"]),
         name=str(entry.get("name") or entry["id"]),
-        vision="image" in inputs,
-        tools="tools" in params,
-        context=int(entry.get("context_length") or 0),
+        vision=bool(meta.supports_images),
+        tools=bool(meta.supports_tools),
+        context=meta.context_length,
+        max_output_tokens=meta.max_output_tokens,
+        input_modalities=meta.input_modalities,
+        output_modalities=meta.output_modalities,
+        supported_parameters=meta.supported_parameters,
+        reasoning=bool(meta.supports_reasoning),
     )
 
 
 def _vercel(entry: dict[str, Any]) -> Model | None:
+    from .model_meta import parse_upstream_model_entry
+
     if entry.get("type", "language") != "language":
         return None
-    tags = entry.get("tags") or []
     mods = entry.get("modalities") or {}
     if "text" not in (mods.get("output") or ["text"]):
         return None
+    meta = parse_upstream_model_entry(entry, protocol="openai-chat")
     return Model(
         id=str(entry["id"]),
         name=str(entry.get("name") or entry["id"]),
-        vision="vision" in tags or "image" in (mods.get("input") or []),
-        tools="tool-use" in tags or "tools" in (entry.get("supported_parameters") or []),
-        context=int(entry.get("context_window") or 0),
+        vision=bool(meta.supports_images),
+        tools=bool(meta.supports_tools),
+        context=meta.context_length,
+        max_output_tokens=meta.max_output_tokens,
+        input_modalities=meta.input_modalities,
+        output_modalities=meta.output_modalities,
+        supported_parameters=meta.supported_parameters,
+        reasoning=bool(meta.supports_reasoning),
     )
 
 
@@ -185,10 +203,52 @@ def _read_cache(path: Path) -> tuple[float, list[Model]] | None:
         data = json.loads(path.read_text())
         if not isinstance(data["models"], list) or not all(_valid_cached_model(row) for row in data["models"]):
             return None
-        models = [Model(**{k: m[k] for k in ("id", "name", "vision", "tools", "context")}) for m in data["models"]]
+        models: list[Model] = []
+        for m in data["models"]:
+            models.append(
+                Model(
+                    id=m["id"],
+                    name=m["name"],
+                    vision=m["vision"],
+                    tools=m["tools"],
+                    context=m["context"],
+                    max_output_tokens=int(m.get("max_output_tokens") or 0),
+                    input_modalities=list(m.get("input_modalities") or []),
+                    output_modalities=list(m.get("output_modalities") or []),
+                    supported_parameters=list(m.get("supported_parameters") or []),
+                    reasoning=bool(m.get("reasoning", False)),
+                )
+            )
         return float(data["fetched_at"]), models
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def lookup_cached_metadata(vendor: str, model_id: str, cfg: Config | None = None):
+    """Return `ModelMetadata` from cached vendor catalog if available (no network I/O)."""
+    if vendor not in CATALOG_VENDORS or not model_id:
+        return None
+    cached = _read_cache(cache_path(cfg or Config(), vendor))
+    if not cached:
+        return None
+    from .model_meta import ModelMetadata
+
+    for m in cached[1]:
+        if m.id == model_id:
+            return ModelMetadata(
+                id=m.id,
+                context_length=m.context,
+                max_output_tokens=m.max_output_tokens,
+                input_modalities=list(m.input_modalities),
+                output_modalities=list(m.output_modalities),
+                supports_images=m.vision,
+                supports_audio_in=("audio" in m.input_modalities) if m.input_modalities else None,
+                supports_video_in=("video" in m.input_modalities) if m.input_modalities else None,
+                supports_tools=m.tools,
+                supports_reasoning=m.reasoning if (m.reasoning or m.supported_parameters) else None,
+                supported_parameters=list(m.supported_parameters),
+            )
+    return None
 
 
 def _replace_cache(src: str, path: Path) -> None:
