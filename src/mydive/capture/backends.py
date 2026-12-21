@@ -181,6 +181,8 @@ class ElectronCaptureBackend:
         if self._token:
             headers["X-MyDive-Token"] = self._token
         last_exc: Exception | None = None
+        fmt = ""
+        rw = rh = 0
         with self._lock:
             for _ in range(2):
                 conn = self._get_conn()
@@ -189,6 +191,9 @@ class ElectronCaptureBackend:
                     res = conn.getresponse()
                     body = res.read()
                     status = res.status
+                    fmt = (res.getheader("X-Format") or "").lower()
+                    rw = int(res.getheader("X-Width") or 0)
+                    rh = int(res.getheader("X-Height") or 0)
                     break
                 except Exception as exc:
                     last_exc = exc
@@ -202,9 +207,28 @@ class ElectronCaptureBackend:
         if status != 200 or not body:
             detail = body.decode("utf-8", errors="ignore").strip() if body else f"HTTP {status}"
             raise CaptureError(detail or f"electron capture HTTP {status}")
+        if fmt == "bgra" and rw > 0 and rh > 0 and len(body) == rw * rh * 4:
+            return Image.frombytes("RGB", (rw, rh), body, "raw", "BGRX")
         img = Image.open(io.BytesIO(body))
         img.load()
         return img.convert("RGB")
+
+
+def adaptive_max_edge(display: DisplayGeometry, speed: float = 0.5) -> tuple[int, int]:
+    """Choose (max_edge, jpeg_quality) adaptively from the display's logical & physical size.
+
+    Never upscales past the display's native physical resolution while keeping
+    small CJK text sharp on Retina / 2K / 4K monitors.
+    """
+    logical = int(round(max(display.width_pt, display.height_pt)))
+    physical = int(round(max(display.width_pt * display.scale, display.height_pt * display.scale)))
+    if speed >= 0.8:
+        target, q = max(1280, min(logical, 1600)), 82
+    elif speed <= 0.2:
+        target, q = max(1600, min(int(round(logical * 1.5)), 2560)), 90
+    else:
+        target, q = max(1440, min(int(round(logical * 1.25)), 2048)), 86
+    return max(640, min(physical, target)), q
 
 
 def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = None):

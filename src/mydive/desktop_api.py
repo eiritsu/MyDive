@@ -902,18 +902,20 @@ class DesktopRuntime:
             import io
             import subprocess
             from PIL import Image
-            from .capture.backends import downscale, make_backend
+            from .capture.backends import adaptive_max_edge, downscale, make_backend
             from .capture.displays import pick_display
 
             disp_idx = int(args.get("display") or settings.get("display") or 1)
             display = pick_display(disp_idx)
+            spd = float(settings.get("speed") if settings.get("speed") is not None else 0.5)
+            obs_edge, obs_q = adaptive_max_edge(display, spd)
             img = None
             exclude = [] if settings.get("let_model_see") else ["ai.mydive.app"]
             for pref in ("auto", "mss"):
                 try:
                     backend = make_backend(pref, exclude if pref == "auto" else None)
                     try:
-                        img = backend.grab(display, 1280)
+                        img = backend.grab(display, obs_edge)
                     finally:
                         close = getattr(backend, "close", None)
                         if callable(close):
@@ -926,7 +928,7 @@ class DesktopRuntime:
                 raise RuntimeError("屏幕截图失败，请检查系统屏幕录制权限后重试")
             w, h = img.size
             buf = io.BytesIO()
-            img.convert("RGB").save(buf, format="JPEG", quality=70)
+            img.convert("RGB").save(buf, format="JPEG", quality=obs_q)
             jpeg_bytes = buf.getvalue()
             elements: list[str] = []
             if sys.platform in ("darwin", "win32"):
@@ -1488,7 +1490,7 @@ class DesktopRuntime:
         from .act.backend import make_input_backend
         from .act.executor import Executor
         from .brain import Brain, BrainConfig
-        from .capture.backends import make_backend
+        from .capture.backends import adaptive_max_edge, make_backend
         from .capture.capturer import Capturer
         from .capture.displays import cursor_position, pick_display
         from .capture.gate import ChangeGate
@@ -1553,12 +1555,8 @@ class DesktopRuntime:
                 os.environ["OPENAI_COMPATIBLE_API_KEY"] = str(settings["stt_api_key"]).strip()
 
         spd = float(settings.get("speed") if settings.get("speed") is not None else 0.5)
-        if spd >= 0.8:
-            resp_timeout, max_edge, jpeg_q = 0.4, 1024, 65
-        elif spd <= 0.2:
-            resp_timeout, max_edge, jpeg_q = 1.0, 1280, 75
-        else:
-            resp_timeout, max_edge, jpeg_q = 0.6, 1280, 70
+        max_edge, jpeg_q = adaptive_max_edge(display, spd)
+        resp_timeout = 0.45 if spd >= 0.8 else (1.0 if spd <= 0.2 else 0.65)
 
         cfg = load_config(
             overrides={

@@ -33,9 +33,9 @@ const EFFORT_OPTIONS = [
 ];
 
 const SPEED_PROFILES = [
-  { val: 0, title: "谨慎", badge: "1280px · 1.6s", desc: "每步操作后等待界面充分稳定，适合慢速应用。" },
-  { val: 0.5, title: "均衡", badge: "1280px · 1.0s", desc: "兼顾识别清晰度与操作节奏，日常推荐。" },
-  { val: 1, title: "极速", badge: "1024px · 0.6s", desc: "压缩截图边长并缩短等待，明显提升每轮速度。" },
+  { val: 0, title: "谨慎", badge: "高分自适应 · 1.0s", desc: "按屏幕高分采样（1.5× 逻辑像素）并充分等待稳定。" },
+  { val: 0.5, title: "均衡", badge: "清晰自适应 · 0.65s", desc: "按屏幕分辨率自适应（1.25× 逻辑像素），兼顾小字清晰度与速度。" },
+  { val: 1, title: "极速", badge: "1:1 逻辑像素 · 0.45s", desc: "保持 1:1 清晰度同时缩短等待，显著提升每轮速度。" },
 ];
 
 let voiceFilter = ""; // "" = default installed only | "zh" | "multi" | "western"

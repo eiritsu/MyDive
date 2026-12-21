@@ -85,9 +85,22 @@ function ensureCaptureServer() {
             res.end("no screen capture available (check Screen Recording permission)");
             return;
           }
-          const jpg = chosen.thumbnail.toJPEG(92);
-          res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": jpg.length });
-          res.end(jpg);
+          const bmp = chosen.thumbnail.toBitmap();
+          const sz = chosen.thumbnail.getSize();
+          if (bmp && sz && sz.width > 0 && sz.height > 0 && bmp.length === sz.width * sz.height * 4) {
+            res.writeHead(200, {
+              "Content-Type": "application/octet-stream",
+              "Content-Length": bmp.length,
+              "X-Format": "bgra",
+              "X-Width": String(sz.width),
+              "X-Height": String(sz.height),
+            });
+            res.end(bmp);
+          } else {
+            const png = chosen.thumbnail.toPNG();
+            res.writeHead(200, { "Content-Type": "image/png", "Content-Length": png.length, "X-Format": "png" });
+            res.end(png);
+          }
         } catch (err) {
           res.writeHead(500);
           res.end(String(err?.message || err || "capture error"));
