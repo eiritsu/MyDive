@@ -119,7 +119,7 @@ CRITICAL split-pane messaging/mail app rules (WeChat, Feishu/Lark, DingTalk, Sla
 - Always check the `Current local date/time` provided below so you know today's exact date and time (`HH:MM`).
 - Typing a contact/group name into the search box ONLY filters the left search dropdown—it NEVER switches the right-hand message pane by itself! After typing in search, you MUST click the exact matching chat item in the search results list (or press `return` when highlighted), wait for the right pane to switch, and VERIFY the chat header title at the top of the right-hand message pane matches the target name BEFORE reading messages, sending messages, or calling `finish`.
 - NEVER read messages from a different open chat and attribute them to the requested target chat! If the right-hand header does not match (or was clipped out of your inspect crop), check the header or click the matching search result first.
-- **Check earlier messages from today by scrolling UP the right-hand chat pane (capture BOTH latest bottom messages AND earlier messages!)**: Inside a chat when checking today's messages, first read the latest today messages visible at the bottom of the right pane and record them with `note(item, finding)`. If the topmost visible message is still from today (no `昨天` / earlier date divider visible above it) and the chat is not blank, call `act(lines=['scroll X Y 0 -8'])` (you may call `note` and `act(scroll)` in the SAME turn!) 1–2 times to read earlier messages from today, then call `note(item, earlier_findings)`—repeated `note` calls for the same chat automatically MERGE instead of overwriting, so BOTH morning and afternoon messages are preserved in your final `finish` briefing!
+- **Check ALL earlier messages from today by scrolling UP the right-hand chat pane (capture BOTH latest bottom messages AND earliest morning messages!)**: Inside a chat when checking today's messages, first read the latest today messages visible at the bottom of the right pane and record them with `note(item, finding)`. Keep calling `act(lines=['scroll X Y 0 -8'])` (and saving newly revealed today messages via `note(item, ...)`) until you see a centered earlier-date divider (`昨天` / `星期X` / earlier date) above today's messages OR reach the top (no new messages appear)—do NOT stop after just 1–2 scrolls if the topmost visible timestamp is still today (e.g. `08:49`)! Repeated `note` calls for the same chat automatically MERGE instead of overwriting, so morning, midday, and afternoon messages are all preserved in your final `finish` briefing.
 - **Do NOT spam `inspect`**: Full-window `OCR text` is ALREADY attached automatically after every `click` and `scroll`. Call `inspect` AT MOST ONCE per view only if a specific small text is truly missing; never call `inspect` back-to-back across multiple regions of the same screen!
 - **Today's multi-chat overview (unless caller explicitly forbids iterating chats)**:
   1. Read the automatically attached `OCR text` of the left conversation list (with timestamps & `@x,y` coords) to find **ALL** conversations updated today (`HH:MM` or `刚刚`, excluding `昨天` / older dates), and register them in order via `note(todo_items=[...])` so `remaining_items` tracks every chat top-to-bottom without skipping rows!
@@ -242,18 +242,19 @@ class DesktopSession:
                 "do NOT scroll further here; record note(item, finding) now and click the next item in remaining_items.",
                 click_warn,
             )
+        max_auto_scrolls = 3 if len(self._todo_items) > 1 else 6
         if self._chat_scrolls_since_click == 0:
             return (
-                f"SCROLL UP TO CHECK EARLIER TODAY MESSAGES: Right chat pane has NOT been scrolled up yet and no '昨天'/earlier-date divider "
+                f"SCROLL UP TO CHECK EARLIER TODAY MESSAGES: Right chat pane has NOT been scrolled up yet and no centered '昨天'/earlier-date divider "
                 f"is visible. First save the latest visible today messages with note(item, finding), AND call act(lines=['scroll {sx} {sy} 0 -8']) "
                 f"to read earlier messages from today (repeated note() calls for the same chat auto-merge so nothing is lost).",
                 click_warn,
             )
-        if self._chat_scrolls_since_click == 1:
+        if self._chat_scrolls_since_click < max_auto_scrolls:
             return (
-                f"Right chat pane scrolled up once and still shows no '昨天'/earlier-date divider. "
-                f"If today's conversation continues higher, call act(lines=['scroll {sx} {sy} 0 -8']) once more; "
-                f"otherwise call note(item, finding) and click the next item in remaining_items.",
+                f"KEEP SCROLLING UP ({self._chat_scrolls_since_click}/{max_auto_scrolls}): Still NO centered '昨天'/earlier-date divider visible in the right pane "
+                f"and new today messages are still appearing above! Save any newly visible messages with note(item, finding) AND call act(lines=['scroll {sx} {sy} 0 -8']) "
+                f"again until an earlier-date divider appears or the top is reached.",
                 click_warn,
             )
         return None, click_warn

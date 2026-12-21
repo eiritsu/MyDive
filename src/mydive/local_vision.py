@@ -288,9 +288,14 @@ def analyze_right_pane_ocr(
         f"{now.month:02d}-{now.day:02d}",
     )
     older_re = _re.compile(
-        r"(昨天|前天|昨日|yesterday|星期[一二三四五六日天]|周[一二三四五六日天]|查看更多消息|以上是历史消息|\d{4}[年/\-.]\d{1,2}[月/\-.]\d{1,2}|\d{1,2}月\d{1,2}日)",
+        r"^(?:昨天|前天|昨日|yesterday|星期[一二三四五六日天]|周[一二三四五六日天]|查看更多消息|以上是历史消息|\d{4}[年/\-.]\d{1,2}[月/\-.]\d{1,2}日?|\d{1,2}月\d{1,2}日)(?:\s+\d{1,2}:\d{2})?$",
         _re.I,
     )
+    # True chat date dividers in WeChat/Feishu/DingTalk are horizontally centered in the right pane;
+    # dates printed inside right-aligned video thumbnails or message bubbles (e.g. "2026年12月20日") are off-center.
+    right_span = max(1, max_x - right_x_cut)
+    divider_x_min = right_x_cut + int(right_span * 0.25)
+    divider_x_max = right_x_cut + int(right_span * 0.75)
     has_older = False
     right_texts: set[str] = set()
     # Skip top title header bar (top ~9% of window) when counting body messages
@@ -304,9 +309,13 @@ def analyze_right_pane_ocr(
             right_texts.add(norm_t)
             if cy >= body_y_min and len(norm_t) >= 2:
                 body_msg_count += 1
-        if len(norm_t) <= 26 and not any(td in norm_t for td in today_tokens):
-            if older_re.search(norm_t):
-                has_older = True
+        if (
+            divider_x_min <= cx <= divider_x_max
+            and len(norm_t) <= 22
+            and not any(td in norm_t for td in today_tokens)
+            and older_re.match(norm_t)
+        ):
+            has_older = True
 
     return {
         "has_older_divider": has_older,
