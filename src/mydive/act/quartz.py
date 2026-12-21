@@ -106,36 +106,74 @@ class QuartzBackend:
         Q.CGEventPost(Q.kCGHIDEventTap, ev)
 
     def _cursor(self) -> tuple[float, float]:
-        if (self.background or self.virtual_cursor) and self.last_bg_point is not None:
+        if self.background and self.last_bg_point is not None:
             return self.last_bg_point
         p = self.Q.CGEventGetLocation(self.Q.CGEventCreate(None))
-        return p.x, p.y
+        return float(p.x), float(p.y)
 
-    def save_physical_cursor(self, *, decouple: bool = False) -> tuple[float, float] | None:
+    def cursor_position(self) -> tuple[float, float] | None:
+        try:
+            return self._cursor()
+        except Exception:
+            return None
+
+    def glide_to(
+        self,
+        tx: float,
+        ty: float,
+        *,
+        speed: str = "normal",
+        stop_check=None,
+        on_step=None,
+    ) -> bool:
+        """SkyDive-style smooth pointer glide using OUR_TAG-stamped mouse_move events.
+
+        Never freezes or decouples the physical mouse and never warps back afterward.
+        Returns False immediately if `stop_check()` trips (e.g. user moved physical mouse).
+        """
         if self.background:
-            return None
-        try:
-            p = self.Q.CGEventGetLocation(self.Q.CGEventCreate(None))
-            pt = (float(p.x), float(p.y))
-            if decouple:
-                self.Q.CGAssociateMouseAndMouseCursorPosition(False)
-            return pt
-        except Exception:
-            return None
+            self.last_bg_point = (float(tx), float(ty))
+            return True
+        import math
 
-    def restore_physical_cursor(self, pt: tuple[float, float] | None) -> None:
-        if pt is None or self.background:
-            return
-        try:
-            self.Q.CGAssociateMouseAndMouseCursorPosition(False)
-            self.Q.CGWarpMouseCursorPosition((float(pt[0]), float(pt[1])))
-        except Exception:
-            pass
-        finally:
-            try:
-                self.Q.CGAssociateMouseAndMouseCursorPosition(True)
-            except Exception:
-                pass
+        Q = self.Q
+        sx, sy = self._cursor()
+        dx, dy = float(tx) - sx, float(ty) - sy
+        dist = math.hypot(dx, dy)
+        if dist <= 6.0:
+            if stop_check and stop_check():
+                return False
+            ev = Q.CGEventCreateMouseEvent(self.source, Q.kCGEventMouseMoved, (float(tx), float(ty)), Q.kCGMouseButtonLeft)
+            self._post(ev, 0)
+            self.last_bg_point = (float(tx), float(ty))
+            if on_step:
+                on_step(float(tx), float(ty))
+            return True
+        # Logarithmic duration calibrated like SkyDive TimedPointerMove (fast ~35ms, normal ~75ms, slow ~130ms)
+        if speed == "fast":
+            dur_s = min(0.048, (22.0 + 10.0 * math.log1p(dist / 80.0)) / 1000.0)
+            steps = max(3, min(5, int(round(dur_s / 0.010))))
+        else:
+            base_ms = 55.0 if speed == "normal" else 95.0
+            dur_s = min(0.18, (base_ms + 24.0 * math.log1p(dist / 80.0)) / 1000.0)
+            steps = max(5, min(12, int(round(dur_s / 0.012))))
+        dt = dur_s / steps
+        for i in range(1, steps + 1):
+            if stop_check and stop_check():
+                return False
+            # Smooth ease-out cubic
+            t = i / steps
+            eased = 1.0 - (1.0 - t) ** 3
+            ix = sx + dx * eased
+            iy = sy + dy * eased
+            ev = Q.CGEventCreateMouseEvent(self.source, Q.kCGEventMouseMoved, (ix, iy), Q.kCGMouseButtonLeft)
+            self._post(ev, 0)
+            self.last_bg_point = (ix, iy)
+            if on_step:
+                on_step(ix, iy)
+            if i < steps:
+                time.sleep(dt)
+        return True
 
     def _mouse_types(self, button: str):
         Q = self.Q
@@ -209,10 +247,6 @@ class QuartzBackend:
             return
         if e.kind in {"mouse_move", "mouse_down", "mouse_up", "mouse_drag"}:
             x, y = (e.x, e.y) if e.x is not None else self._cursor()
-            if e.kind == "mouse_move" and self.virtual_cursor and not self.background and not self.buttons_down:
-                # Virtual cursor mode: keep the user's real pointer untouched for hover/move sweeps.
-                self.last_bg_point = (x, y)
-                return
             down_t, up_t, drag_t, btn = self._mouse_types(e.button)
             if e.kind == "mouse_move":
                 etype = drag_t if self.buttons_down else Q.kCGEventMouseMoved
@@ -297,13 +331,13 @@ class QuartzBackend:
                 if hit_pid:
                     dst_pid = hit_pid
                     self.target_pid = hit_pid
-            elif self.virtual_cursor and not self.background and e.x is not None and e.y is not None:
-                # Move cursor while hardware association is decoupled AND send a tagged mouse_move
-                # so Qt/AppKit/Electron updates its hovered scroll view before the wheel ticks arrive.
-                Q.CGWarpMouseCursorPosition((float(e.x), float(e.y)))
+            elif not self.background and e.x is not None and e.y is not None:
+                # Option C (SkyDive-style): pointer has already glided here via tagged mouse_move;
+                # send one final tagged mouse_move so Qt/AppKit/Electron updates hovered scroll view
+                # WITHOUT decoupling or freezing the user's physical mouse.
                 mv = Q.CGEventCreateMouseEvent(self.source, Q.kCGEventMouseMoved, (float(e.x), float(e.y)), Q.kCGMouseButtonLeft)
                 self._post(mv, e.flags)
-                time.sleep(0.012)
+                time.sleep(0.010)
 
             for idx in range(steps):
                 sy, sx = ys[idx], xs[idx]
@@ -318,9 +352,6 @@ class QuartzBackend:
                 self._post(ev, e.flags, pid=dst_pid)
                 if idx < steps - 1:
                     time.sleep(0.011)
-            if self.virtual_cursor and not self.background:
-                # Wait briefly so WindowServer dispatches the final wheel tick before cursor restores.
-                time.sleep(0.025)
             return
         raise ValueError(f"unknown event kind {e.kind}")
 

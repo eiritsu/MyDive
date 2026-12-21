@@ -204,6 +204,7 @@ class Executor:
         *,
         background: bool = False,
         virtual_cursor: bool = False,
+        pointer_speed: str = "normal",
         pointer_callback: Callable[[float, float, str, str], None] | None = None,
     ):
         self.backend = backend
@@ -212,6 +213,7 @@ class Executor:
         self.live = live
         self.background = background
         self.virtual_cursor = virtual_cursor
+        self.pointer_speed = pointer_speed
         self.pointer_callback = pointer_callback
         self.user_event_count: Callable[[], int] | None = None
         self.held = HeldState()
@@ -419,70 +421,63 @@ class Executor:
                 "el_focus": "聚焦",
                 "el_type": "输入",
             }.get(verb, "")
+            # Option C (SkyDive-style): smoothly glide OS pointer + custom visual cursor overlay
+            # together to target, never freezing or warping back; yield immediately if user moves mouse.
+            if not self.background and hasattr(self.backend, "glide_to"):
+                glided = await asyncio.to_thread(
+                    self.backend.glide_to,
+                    first_pt[0],
+                    first_pt[1],
+                    speed=self.pointer_speed,
+                    stop_check=lambda: self.killswitch.stopped,
+                    on_step=(lambda ix, iy: self._emit_pointer(ix, iy, "move", "")) if self.virtual_cursor else None,
+                )
+                if not glided or self.killswitch.stopped:
+                    res.error = self.killswitch.reason or "stopped by kill switch"
+                    del res.events[:]
+                    return
             self._emit_pointer(first_pt[0], first_pt[1], action_kind, action_label)
-            if self.virtual_cursor and has_mouse_act:
-                # Brief beat so the independent virtual cursor visually lands on target before atomic click
-                await asyncio.sleep(0.04)
 
-        saved_cursor: tuple[float, float] | None = None
-        should_restore = (
-            self.live
-            and self.virtual_cursor
-            and not self.background
-            and has_mouse_act
-            and hasattr(self.backend, "save_physical_cursor")
-            and hasattr(self.backend, "restore_physical_cursor")
-        )
-        if should_restore:
-            is_atomic_act = verb in ("click", "double", "scroll", "el_press", "el_focus", "el_type")
-            try:
-                saved_cursor = self.backend.save_physical_cursor(decouple=is_atomic_act)
-            except TypeError:
-                saved_cursor = self.backend.save_physical_cursor()
-        try:
-            for index, ev in enumerate(res.events, 1):
+        for index, ev in enumerate(res.events, 1):
+            if self.killswitch.stopped:
+                res.error = self.killswitch.reason or "stopped by kill switch"
+                break
+            if ev.kind == "sleep":
+                await asyncio.sleep(ev.ms / 1000.0)
+                continue
+            if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
+                await asyncio.sleep(0.015)  # let the target see hover before the press
+            if self.killswitch.stopped:
+                res.error = self.killswitch.reason or "stopped by kill switch"
+                break
+            if self.live and ev.x is not None and ev.y is not None and ev.kind in {"mouse_drag", "mouse_up"}:
+                self._emit_pointer(ev.x, ev.y, "drag" if ev.kind == "mouse_drag" else "move", "")
+            self.backend.post(ev)
+            posted = index
+            if self.live and ev.kind == "unicode":
+                # Backends pace each chunk synchronously. Let queued stops run
+                # before the next chunk or a following command such as Enter.
+                await asyncio.sleep(0)
                 if self.killswitch.stopped:
-                    res.error = "stopped by kill switch"
+                    res.error = self.killswitch.reason or "stopped by kill switch"
                     break
-                if ev.kind == "sleep":
-                    await asyncio.sleep(ev.ms / 1000.0)
-                    continue
-                if self.live and not self.virtual_cursor and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
-                    await asyncio.sleep(0.015)  # let the target see hover before the press
-                if self.killswitch.stopped:
-                    res.error = "stopped by kill switch"
+                if count is not None and count() != before:
+                    res.error = "typing interrupted by user input"
                     break
-                if self.live and ev.x is not None and ev.y is not None and ev.kind in {"mouse_drag", "mouse_up"}:
-                    self._emit_pointer(ev.x, ev.y, "drag" if ev.kind == "mouse_drag" else "move", "")
-                self.backend.post(ev)
-                posted = index
-                if self.live and ev.kind == "unicode":
-                    # Backends pace each chunk synchronously. Let queued stops run
-                    # before the next chunk or a following command such as Enter.
-                    await asyncio.sleep(0)
-                    if self.killswitch.stopped:
-                        res.error = "stopped by kill switch"
-                        break
-                    if count is not None and count() != before:
-                        res.error = "typing interrupted by user input"
-                        break
-                if ev.kind == "key_down" and ev.key not in self.held.keys:
-                    self.held.keys.append(ev.key)
-                elif ev.kind == "key_up" and ev.key in self.held.keys:
-                    self.held.keys.remove(ev.key)
-                elif ev.kind == "mouse_down":
-                    self.held.button = ev.button
-                    # `hold mouse` goes down where the last move left the pointer.
-                    self.pressed_at = (ev.x, ev.y) if ev.x is not None and ev.y is not None else self.pointer
-                elif ev.kind == "mouse_up":
-                    self.held.button = None
-                    self.pressed_at = None
-                if ev.x is not None and ev.y is not None:
-                    self.pointer = (ev.x, ev.y)
-                prev = ev
-        finally:
-            if should_restore and saved_cursor is not None and self.held.button is None:
-                self.backend.restore_physical_cursor(saved_cursor)
+            if ev.kind == "key_down" and ev.key not in self.held.keys:
+                self.held.keys.append(ev.key)
+            elif ev.kind == "key_up" and ev.key in self.held.keys:
+                self.held.keys.remove(ev.key)
+            elif ev.kind == "mouse_down":
+                self.held.button = ev.button
+                # `hold mouse` goes down where the last move left the pointer.
+                self.pressed_at = (ev.x, ev.y) if ev.x is not None and ev.y is not None else self.pointer
+            elif ev.kind == "mouse_up":
+                self.held.button = None
+                self.pressed_at = None
+            if ev.x is not None and ev.y is not None:
+                self.pointer = (ev.x, ev.y)
+            prev = ev
         if self.live and res.error:
             # The CLI reports these events as posted. Omit the unsent tail.
             del res.events[posted:]

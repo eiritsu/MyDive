@@ -20,7 +20,7 @@ function resetSpeculative() {
 
 const modeNotes = {
   guide: "分析屏幕并给出操作指引，由你亲自操作。",
-  drive: "使用独立虚拟指针执行操作（不抢占物理鼠标），按急停快捷键随时中止。",
+  drive: "使用平滑虚拟光标执行操作，晃动物理鼠标或按急停快捷键随时让位中止。",
 };
 
 function resolveDisplayProvider(st, full = false) {

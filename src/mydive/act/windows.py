@@ -191,9 +191,7 @@ class WindowsBackend:
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
 
-    def save_physical_cursor(self) -> tuple[float, float] | None:
-        if self.background:
-            return None
+    def cursor_position(self) -> tuple[float, float] | None:
         try:
             pt = wintypes.POINT()
             if self._user32.GetCursorPos(ctypes.byref(pt)):
@@ -202,14 +200,58 @@ class WindowsBackend:
             pass
         return None
 
-    def restore_physical_cursor(self, pt: tuple[float, float] | None) -> None:
-        if pt is None or self.background:
-            return
-        try:
-            # Use OUR_TAG-stamped SendInput move so interrupt_win.py never treats restore as user motion.
-            self._dispatch(self._move_inputs(float(pt[0]), float(pt[1])))
-        except Exception:
-            pass
+    def glide_to(
+        self,
+        tx: float,
+        ty: float,
+        *,
+        speed: str = "normal",
+        stop_check=None,
+        on_step=None,
+    ) -> bool:
+        """SkyDive-style smooth pointer glide using OUR_TAG-stamped SendInput moves.
+
+        Never warps back afterward; yields immediately if `stop_check()` trips.
+        """
+        if self.background:
+            self._last_bg_point = (float(tx), float(ty))
+            return True
+        import math
+
+        cur = self.cursor_position()
+        sx, sy = cur if cur is not None else (float(tx), float(ty))
+        dx, dy = float(tx) - sx, float(ty) - sy
+        dist = math.hypot(dx, dy)
+        if dist <= 6.0:
+            if stop_check and stop_check():
+                return False
+            self._dispatch(self._move_inputs(float(tx), float(ty)))
+            self._last_bg_point = (float(tx), float(ty))
+            if on_step:
+                on_step(float(tx), float(ty))
+            return True
+        if speed == "fast":
+            dur_s = min(0.048, (22.0 + 10.0 * math.log1p(dist / 80.0)) / 1000.0)
+            steps = max(3, min(5, int(round(dur_s / 0.010))))
+        else:
+            base_ms = 55.0 if speed == "normal" else 95.0
+            dur_s = min(0.18, (base_ms + 24.0 * math.log1p(dist / 80.0)) / 1000.0)
+            steps = max(5, min(12, int(round(dur_s / 0.012))))
+        dt = dur_s / steps
+        for i in range(1, steps + 1):
+            if stop_check and stop_check():
+                return False
+            t = i / steps
+            eased = 1.0 - (1.0 - t) ** 3
+            ix = sx + dx * eased
+            iy = sy + dy * eased
+            self._dispatch(self._move_inputs(ix, iy))
+            self._last_bg_point = (ix, iy)
+            if on_step:
+                on_step(ix, iy)
+            if i < steps:
+                time.sleep(dt)
+        return True
 
     def _resolve_hwnd(self, x: float | None = None, y: float | None = None) -> int | None:
         if x is not None and y is not None:
@@ -323,10 +365,6 @@ class WindowsBackend:
         if self.background and self._post_bg(e):
             return
         if e.kind in {"mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll"}:
-            if e.kind == "mouse_move" and self.virtual_cursor and not self.background and not self._buttons_down:
-                if e.x is not None and e.y is not None:
-                    self._last_bg_point = (e.x, e.y)
-                return
             inputs: list[INPUT] = []
             # Mouse down/up and scroll act at the cursor: position it first when
             # the event carries coordinates, matching QuartzBackend's placement.
@@ -381,8 +419,6 @@ class WindowsBackend:
                         self._dispatch(tick)
                         if idx < steps - 1:
                             time.sleep(0.011)
-                if self.virtual_cursor:
-                    time.sleep(0.020)
                 return
             self._dispatch(inputs)
             return

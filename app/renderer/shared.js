@@ -68,7 +68,7 @@ function mountPermissions(host, meta) {
   const labels = { granted: "已开启", denied: "未开启", "not-determined": "尚未询问", restricted: "系统限制", unknown: "待检查", unsupported: "系统管理" };
   const rows = [
     ["screen", "屏幕录制", "运行任务时向所选模型提供屏幕截图。"],
-    ["accessibility", "辅助功能", "接管模式需要，用于独立虚拟鼠标点击与键盘输入。"],
+    ["accessibility", "辅助功能", "接管模式需要，用于平滑指针点击、滚动与键盘输入。"],
     ["microphone", "麦克风", "可选，仅供语音指令使用。文字指令无需开启。"],
   ];
   const appName = meta.packaged ? "MyDive" : "Electron";

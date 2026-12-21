@@ -602,7 +602,7 @@ function renderControl() {
       <div class="sec-head"><span class="sec-title">执行节奏与模式</span></div>
       <div class="card" style="margin-bottom:10px">
         <div class="row">
-          <div class="row-info"><span class="row-title">默认运行模式</span><span class="row-sub">接管模式需先在下方开启键鼠授权，默认使用独立虚拟鼠标操控。</span></div>
+          <div class="row-info"><span class="row-title">默认运行模式</span><span class="row-sub">接管模式需先在下方开启键鼠授权，默认平滑虚拟光标随动，晃动物理鼠标即刻让位。</span></div>
           <div class="segmented" id="genModeSeg">
             ${Object.entries(modes)
               .map(([k, label]) => `<button data-mode="${k}" class="${uiMode(s.mode) === k ? "active" : ""}" ${controlsInput(k) && !s.drive_consent ? "disabled" : ""}>${label}</button>`)
@@ -751,8 +751,8 @@ function renderControl() {
       <div class="card">
         <div class="row">
           <div class="row-info">
-            <span class="row-title">独立虚拟鼠标操控（不抢占物理鼠标）</span>
-            <span class="row-sub">执行点击与滚动时显示 MyDive 专属虚拟指针并自动归还真实光标，避免拖走你的物理鼠标。</span>
+            <span class="row-title">虚拟光标视觉随动（SkyDive 风格）</span>
+            <span class="row-sub">执行点击与滚动时平滑移动指针并叠加 MyDive 专属光标视觉；晃动物理鼠标即刻中止让位，不再来回闪回拉扯。</span>
           </div>
           <label class="switch"><input type="checkbox" id="chkVirtualCursor" ${s.virtual_cursor !== false ? "checked" : ""}/><span></span></label>
         </div>
@@ -1470,7 +1470,7 @@ function renderMcpCli() {
             <span class="row-sub">${
               mcpMode === "agent"
                 ? "任务代理模式：暴露 mydive_execute（目标驱动自主执行，46s 自动返回不超时）、mydive_wait（长任务接力等待）、mydive_observe（250ms 零模型看屏）、mydive_stop 与重置会话。"
-                : "工具模式：暴露 mydive_observe、mydive_act（独立虚拟鼠标直操）、mydive_point、mydive_decide 等纯原子工具（零大模型干预），由 DSH / Cursor 等宿主自己的大脑逐步控屏。"
+                : "工具模式：暴露 mydive_observe、mydive_act（平滑键鼠直操）、mydive_point、mydive_decide 等纯原子工具（零大模型干预），由 DSH / Cursor 等宿主自己的大脑逐步控屏。"
             }</span>
           </div>
           <div class="segmented" id="mcpModeSeg">

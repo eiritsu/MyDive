@@ -1739,6 +1739,7 @@ class DesktopRuntime:
                 SessionClock(),
                 live=live,
                 virtual_cursor=use_virtual_cursor,
+                pointer_speed=str(settings.get("pointer_speed") or "normal"),
                 pointer_callback=on_act_pointer if use_virtual_cursor else None,
             )
 
@@ -2337,8 +2338,47 @@ class DesktopRuntime:
             live=live,
             background=is_bg,
             virtual_cursor=use_virtual_cursor,
+            pointer_speed=str(settings.get("pointer_speed") or "normal"),
             pointer_callback=on_pointer if use_virtual_cursor else None,
         )
+        # Option C (SkyDive-style): listen for real user physical mouse/keyboard input (untagged by OUR_TAG)
+        # and immediately yield control back to the user without fighting over the cursor.
+        input_monitor = None
+        if live and not is_bg and sys.platform in ("darwin", "win32"):
+            try:
+                import math as _math
+                from .act.interrupt import UserInputMonitor
+
+                tol_map = {"sensitive": 24.0, "standard": 65.0, "loose": 140.0}
+                move_threshold = tol_map.get(str(settings.get("pointer_tolerance") or "standard").lower(), 65.0)
+                started_mono = time.monotonic()
+                move_anchor: list[tuple[float, float, float] | None] = [None]
+
+                def _on_real_user_input(kind: str, _keycode: int | None, at: float) -> None:
+                    if killswitch.stopped or (at - started_mono) < 0.45:
+                        return
+                    if kind == "mouse_move":
+                        pos = exec_backend.cursor_position() if hasattr(exec_backend, "cursor_position") else None
+                        if pos is None:
+                            return
+                        anc = move_anchor[0]
+                        if anc is None or (at - anc[2]) > 0.35:
+                            move_anchor[0] = (pos[0], pos[1], at)
+                            return
+                        if _math.hypot(pos[0] - anc[0], pos[1] - anc[1]) >= move_threshold:
+                            killswitch.trigger("检测到物理鼠标移动，已立即让位交还控制权。")
+                        return
+                    if kind in ("mouse_down", "mouse_drag"):
+                        killswitch.trigger("检测到物理鼠标点击，已立即让位交还控制权。")
+
+                input_monitor = UserInputMonitor(
+                    killswitch,
+                    on_user_input=_on_real_user_input,
+                    on_kill=lambda: killswitch.trigger("检测到连按 Esc，已紧急停止任务。"),
+                ).start()
+                executor.user_event_count = lambda: input_monitor.user_events if input_monitor else 0
+            except Exception:
+                input_monitor = None
         tele = Telemetry(cfg.runs_dir, clock)
         tele.event("desktop_route", route=route.kind, mode=task["mode"],
                    source=task["source"], plan_first=route.plan_first)
@@ -2652,6 +2692,11 @@ class DesktopRuntime:
                         task["outcome"] = result.status
             return summary, failed
         finally:
+            if input_monitor is not None:
+                try:
+                    input_monitor.stop()
+                except Exception:
+                    pass
             if use_virtual_cursor:
                 on_pointer(0.0, 0.0, "hide", "")
             with self.lock:
