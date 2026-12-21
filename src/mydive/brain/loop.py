@@ -2254,16 +2254,39 @@ class Brain:
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
     def frontmost_app(self) -> str | None:
-        """The current frontmost OS application's name (fast in-process query, <1ms)."""
+        """The current frontmost OS application's name (live query, never stale in headless CLI)."""
         if sys.platform == "darwin":
             try:
-                from AppKit import NSWorkspace
+                import Quartz as Q
 
-                app = NSWorkspace.sharedWorkspace().frontmostApplication()
-                if app is not None:
-                    name = str(app.localizedName() or "").strip()
-                    bid = str(app.bundleIdentifier() or "").strip()
-                    return name or bid or None
+                # Query WindowServer directly instead of NSWorkspace.frontmostApplication(),
+                # which caches a stale value forever in Python processes without a Cocoa NSRunLoop.
+                wins = (
+                    Q.CGWindowListCopyWindowInfo(
+                        Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements,
+                        Q.kCGNullWindowID,
+                    )
+                    or []
+                )
+                skip = {"MyDive", "Window Server", "Dock", "Control Center", "Notification Center", "Spotlight"}
+                for w in wins:
+                    if int(w.get("kCGWindowLayer", 0) or 0) != 0:
+                        continue
+                    owner = str(w.get("kCGWindowOwnerName") or "").strip()
+                    if not owner or owner in skip:
+                        continue
+                    b = w.get("kCGWindowBounds") or {}
+                    if float(b.get("Width", 0) or 0) >= 80 and float(b.get("Height", 0) or 0) >= 80:
+                        return owner
+            except Exception:
+                pass
+            try:
+                from ..act.focus import MacFrontApp
+
+                mf = MacFrontApp()
+                pid = mf.front_pid()
+                if pid:
+                    return mf.app_name(pid) or mf.bundle_id(pid)
             except Exception:
                 return None
         elif sys.platform == "win32":

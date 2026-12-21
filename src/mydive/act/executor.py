@@ -89,8 +89,9 @@ def _running_macos_pid(app_name: str, app_path: str | None = None) -> int | None
     if sys.platform != "darwin":
         return None
     try:
-        from AppKit import NSWorkspace
+        from AppKit import NSDate, NSRunLoop, NSWorkspace
 
+        NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.0))
         apps = NSWorkspace.sharedWorkspace().runningApplications() or []
     except Exception:
         return None
@@ -316,6 +317,23 @@ class Executor:
                                 pid = _running_macos_pid(app_name, app_path)
                                 if pid:
                                     self.backend.target_pid = pid
+                                    break
+                                await asyncio.sleep(0.05)
+                        elif not self.background:
+                            # macOS 15+ cooperative activation: `/usr/bin/open` from a background daemon
+                            # may leave an already-running app behind another foreground window (e.g. DSH).
+                            # Explicitly raise all windows via NSRunningApplication.activateWithOptions_(3).
+                            for _ in range(6):
+                                pid = _running_macos_pid(app_name, app_path) or _running_macos_pid(target, app_path)
+                                if pid:
+                                    try:
+                                        from AppKit import NSRunningApplication
+
+                                        ra = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+                                        if ra is not None:
+                                            ra.activateWithOptions_(3)
+                                    except Exception:
+                                        pass
                                     break
                                 await asyncio.sleep(0.05)
                 elif sys.platform == "win32":
