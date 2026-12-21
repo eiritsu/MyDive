@@ -464,6 +464,29 @@ class DesktopSession:
             if pre_frame is not None:
                 with suppress(Exception):
                     await self.backend.send_frame(pre_frame[0], pre_frame[1])
+            # Auto-compact stale tool outputs on long goal-driven tasks so Realtime never
+            # overflows its context window while preserving every recorded TaskNote.
+            if (
+                trigger
+                and hasattr(self.backend, "compact")
+                and (
+                    getattr(self.backend, "tool_item_count", 0) >= 16
+                    or getattr(self.backend, "tool_context_chars", 0) >= 20000
+                )
+            ):
+                cp_lines = [
+                    f"[Context Checkpoint] Completed {self.actions.count} actions across {len(self.ids)} tool calls.",
+                ]
+                if self._notes:
+                    cp_lines.append("Verified findings recorded so far (do NOT re-check these items):")
+                    for k, v in self._notes[-30:]:
+                        cp_lines.append(f"- {k}: {v}")
+                cp_lines.append("Continue seamlessly toward the remaining part of the user's goal.")
+                with suppress(Exception):
+                    pruned = await self.backend.compact("\n".join(cp_lines), keep_recent_tools=6)
+                    if pruned > 0:
+                        self.brain.print(f"会话自动压缩：清理 {pruned} 条历史工具记录，保留 {len(self._notes)} 条已记录要点")
+                        self.brain._log("realtime_compacted", pruned=pruned, notes=len(self._notes))
             if self.openai:
                 if trigger:
                     self.response_done.clear()

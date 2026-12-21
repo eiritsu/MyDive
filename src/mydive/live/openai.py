@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import suppress
 import json
 import ssl
 from typing import Any, AsyncIterator, Sequence
@@ -74,6 +75,8 @@ class OpenAIRealtimeBackend:
         self._cm = None
         self._lock = asyncio.Lock()
         self._images: list[str] = []
+        self._tool_items: list[tuple[str, int]] = []
+        self._checkpoint_id: str | None = None
         self._crops_since_full = 0
         self._seq = 0
         self.frames_sent = 0
@@ -185,15 +188,59 @@ class OpenAIRealtimeBackend:
         )
         await self._send({"type": "response.create"})
 
+    @property
+    def tool_item_count(self) -> int:
+        return len(self._tool_items)
+
+    @property
+    def tool_context_chars(self) -> int:
+        return sum(n for _, n in self._tool_items)
+
+    async def compact(self, checkpoint_text: str, *, keep_recent_tools: int = 6) -> int:
+        """Delete stale function_call_output items and refresh a compact progress checkpoint."""
+        if len(self._tool_items) <= keep_recent_tools:
+            return 0
+        old = self._tool_items[:-keep_recent_tools]
+        self._tool_items = self._tool_items[-keep_recent_tools:]
+        deleted = 0
+        for item_id, _ in old:
+            with suppress(Exception):
+                await self._send({"type": "conversation.item.delete", "item_id": item_id})
+                deleted += 1
+        if checkpoint_text.strip():
+            prev_cp = self._checkpoint_id
+            self._seq += 1
+            new_cp = f"cp_{self._seq:06d}"
+            await self._send(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "id": new_cp,
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": checkpoint_text.strip()}],
+                    },
+                }
+            )
+            self._checkpoint_id = new_cp
+            if prev_cp:
+                with suppress(Exception):
+                    await self._send({"type": "conversation.item.delete", "item_id": prev_cp})
+        return deleted
+
     async def send_tool_result(
         self, call_id: str, name: str, result: dict, *, trigger_response: bool = True
     ) -> None:
+        self._seq += 1
+        item_id = f"tool_{self._seq:06d}"
+        out_str = json.dumps(result, ensure_ascii=False)
         await self._send(
             {
                 "type": "conversation.item.create",
-                "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps(result)},
+                "item": {"id": item_id, "type": "function_call_output", "call_id": call_id, "output": out_str},
             }
         )
+        self._tool_items.append((item_id, len(out_str)))
         if trigger_response:
             await self._send({"type": "response.create"})
 

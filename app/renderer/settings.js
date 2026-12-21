@@ -627,13 +627,6 @@ function renderControl() {
         </div>
         <div class="row">
           <div class="row-info">
-            <span class="row-title">单任务最大步数上限</span>
-            <span class="row-sub">默认 50 批；填 0 表示不限制步数（随时可用急停快捷键中止）。</span>
-          </div>
-          <input type="number" id="inpMaxBatches" min="0" max="500" value="${Number(s.max_batches ?? 50)}" style="width:90px" />
-        </div>
-        <div class="row">
-          <div class="row-info">
             <span class="row-title">允许真实键鼠操作（接管模式）</span>
             <span class="row-sub">随时按急停快捷键或晃动鼠标立即中止任务。</span>
           </div>
@@ -771,9 +764,6 @@ function renderControl() {
   $("btnCdMinus").onclick = () => saveSettings({ countdown: Math.max(5, Number(s.countdown ?? 8) - 1) });
   $("btnCdPlus").onclick = () => saveSettings({ countdown: Math.min(30, Number(s.countdown ?? 8) + 1) });
   $("chkDrive").onchange = (e) => saveSettings({ drive_consent: e.target.checked });
-  if ($("inpMaxBatches")) {
-    $("inpMaxBatches").onchange = (e) => saveSettings({ max_batches: Math.max(0, Math.min(500, Number(e.target.value) || 0)) });
-  }
   $("tolSeg").onclick = (e) => {
     const v = e.target.closest("button")?.dataset.v;
     if (v) saveSettings({ pointer_tolerance: v });

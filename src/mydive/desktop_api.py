@@ -74,7 +74,7 @@ def default_settings() -> dict[str, Any]:
         "mode": "guide",
         "drive_consent": False,
         "speed": 0.5,
-        "max_batches": 50,
+        "max_batches": 0,
         "show_overlay": True,
         "follow_cursor": True,
         "virtual_cursor": True,
@@ -2097,12 +2097,9 @@ class DesktopRuntime:
                 ax_chain = element_chain
             ax_elements = LiveAXElementStore(display)
 
-        raw_limit = settings.get("max_batches", 50)
-        try:
-            batch_limit = int(raw_limit)
-        except (TypeError, ValueError):
-            batch_limit = 50
-        effective_turns = 999 if batch_limit <= 0 else max(5, batch_limit)
+        # Goal-driven execution: unlimited batches by default (guarded by loop detection,
+        # auto context compaction, and emergency stop shortcut).
+        effective_turns = 999
         task_timeout_s = float(task.get("timeout_s") or 0.0)
         # Goal-driven completion by default (0 = no artificial time cutoff; guarded by loop detection & user stop).
         effective_seconds = task_timeout_s if task_timeout_s > 0 else 0.0

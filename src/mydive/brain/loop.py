@@ -1727,13 +1727,17 @@ class Brain:
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        confirmed_view = self.confirmed
+        if len(confirmed_view) > 24:
+            omitted = len(confirmed_view) - 18
+            confirmed_view = [f"[compacted: {omitted} earlier completed actions omitted]"] + list(confirmed_view[-18:])
         parts = dict(
             task=self.task,
             frame=frame,
             turn=turn,
             max_turns=self.cfg.max_turns,
             held=self.executor.held.describe(),
-            confirmed=self.confirmed,
+            confirmed=confirmed_view,
             feedback=self.feedback,
             tasks_summary=self.tasks.summary(),
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
