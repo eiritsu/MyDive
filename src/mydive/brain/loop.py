@@ -500,6 +500,8 @@ class Brain:
         self._last_pointer_px: tuple[int, int] | None = None
         self._last_pointer_action: str = ""
         self._last_resolved_target: str | None = None
+        self._last_scroll_dy: int = 0
+        self.viewport_ledger = None
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
         # Mouse drawing this turn (commands.MAX_STROKES_PER_TURN, MAX_STROKE_POINTS):
@@ -1392,7 +1394,7 @@ class Brain:
                 cmd = Command("double", {"x": tx, "y": ty}, raw_desc, cmd.index, source=cmd.as_written)
             else:
                 cmd = Command("click", {"x": tx, "y": ty, "button": btn, "count": cnt}, raw_desc, cmd.index, source=cmd.as_written)
-        # Universal out-of-window scroll clamp (keeps wheel inside active frontmost window)
+        # Universal out-of-window scroll clamp + adaptive ~55% viewport half-screen cap
         if cmd.verb == "scroll" and not self.cfg.dry_run:
             from ..local_vision import frontmost_window_info
 
@@ -1411,6 +1413,15 @@ class Brain:
                     self.feedback.append(
                         f"Adjusted out-of-window scroll ({sx},{sy}) -> ({nx},{ny}) px to stay inside frontmost window."
                     )
+                bpt = winfo.get("bounds_pt")
+                if bpt is not None:
+                    win_h_pt = max(120.0, float(bpt[3]) - float(bpt[1]))
+                    unit_pt = 52.0 if sys.platform == "win32" else 38.0
+                    max_lines = max(4, min(9, int(round((win_h_pt * 0.72 * 0.52) / unit_pt))))
+                    raw_dy = int(cmd.args.get("dy", 0))
+                    if abs(raw_dy) > max_lines:
+                        cmd.args["dy"] = max_lines if raw_dy > 0 else -max_lines
+                self._last_scroll_dy = int(cmd.args.get("dy", 0))
         if "draw_checked" not in timing.extra and self.refuses_draw(cmd, timing, assessment):
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
@@ -1912,9 +1923,23 @@ class Brain:
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
         cursor_px = self._cursor_px(frame)
-        # Generic app-agnostic OCR content diff (works on any list, chat, email, document, or page)
+        # Generic app-agnostic OCR content diff & multi-screen ViewportLedger recording
         if ocr_lines:
             try:
+                from ..local_vision import ViewportLedger
+
+                if self.viewport_ledger is None:
+                    self.viewport_ledger = ViewportLedger()
+                self.viewport_ledger.record(
+                    frame,
+                    ocr_lines,
+                    frontmost_app=str(front_app or ""),
+                    win_bounds=front_bounds,
+                    scroll_dy=self._last_scroll_dy if "scroll" in self._prev_turn_verbs else 0,
+                    section_label=self._last_resolved_target or "",
+                    new_section=bool(self._prev_turn_verbs & {"open", "click", "click_text", "double"}),
+                )
+                self._last_scroll_dy = 0
                 if self._prev_ocr_lines is not None:
                     odiff = diff_ocr_content(self._prev_ocr_lines, ocr_lines)
                     if "scroll" in self._prev_turn_verbs and not odiff["changed"]:
@@ -2698,6 +2723,11 @@ class Brain:
         self._last_pointer_px = None
         self._last_pointer_action = ""
         self._last_resolved_target = None
+        self._last_scroll_dy = 0
+        from ..local_vision import ViewportLedger
+
+        if self.viewport_ledger is None:
+            self.viewport_ledger = ViewportLedger()
         inspect_streak = 0
         start = self.clock.now()
         if self.tasks.active() is None:

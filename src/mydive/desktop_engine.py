@@ -116,6 +116,8 @@ class CheckedActions:
         self.last_pointer_action: str = ""
         self.last_resolved_target: str | None = None
         self.last_clamped_note: str | None = None
+        self.last_scroll_dy: int = 0
+        self.last_batch_verbs: list[str] = []
 
     def _matches_locked_app(self, actual: str | None) -> bool:
         if not self.locked_app or not actual:
@@ -143,6 +145,8 @@ class CheckedActions:
         b = self.brain
         self.last_resolved_target = None
         self.last_clamped_note = None
+        self.last_scroll_dy = 0
+        self.last_batch_verbs = []
         if b.cfg.guide or b.cfg.dry_run:
             raise CommandFailure("当前模式只读。")
         if not isinstance(lines, list) or not lines:
@@ -223,7 +227,7 @@ class CheckedActions:
                     cmd = Command("double", {"x": tx, "y": ty}, raw_desc, cmd.index, source=cmd.as_written)
                 else:
                     cmd = Command("click", {"x": tx, "y": ty, "button": btn, "count": cnt}, raw_desc, cmd.index, source=cmd.as_written)
-            # Universal window-bounds clamp for scroll (app-agnostic: keeps wheel inside active window)
+            # Universal window-bounds clamp + SkyDive-style ~55% viewport half-screen scroll cap
             if cmd.verb == "scroll" and win_info is not None:
                 wx1, wy1, wx2, wy2 = win_info["bounds_px"]
                 ww, wh = max(1, wx2 - wx1), max(1, wy2 - wy1)
@@ -238,6 +242,20 @@ class CheckedActions:
                         f"Adjusted out-of-window scroll ({sx},{sy}) -> ({nx},{ny}) px "
                         f"to stay inside frontmost window [{wx1},{wy1},{wx2},{wy2}] px."
                     )
+                # Adaptive half-viewport cap: ensure one scroll moves ~50-55% of content height
+                # so adjacent frames always retain ~45% overlap regardless of window size.
+                import sys as _sys
+
+                bpt = win_info.get("bounds_pt")
+                if bpt is not None:
+                    win_h_pt = max(120.0, float(bpt[3]) - float(bpt[1]))
+                    unit_pt = 52.0 if _sys.platform == "win32" else 38.0
+                    # Estimate scrollable pane ~72% of window height; target <= 52% of pane height
+                    max_lines = max(4, min(9, int(round((win_h_pt * 0.72 * 0.52) / unit_pt))))
+                    raw_dy = int(cmd.args.get("dy", 0))
+                    if abs(raw_dy) > max_lines:
+                        cmd.args["dy"] = max_lines if raw_dy > 0 else -max_lines
+                self.last_scroll_dy = int(cmd.args.get("dy", 0))
             now = b.clock.now()
             timing = ActionTiming(self.batch, cmd.index, cmd.raw, latest.t, now, now, now, now)
             b.print(f"执行：{cmd.raw}")
@@ -247,6 +265,7 @@ class CheckedActions:
                 err = timing.extra.get("error")
                 raise CommandFailure(f"{cmd.verb} 未完成：{err}" if err else f"{cmd.verb} 未完成，已停止后续操作。")
             self.count += 1
+            self.last_batch_verbs.append(cmd.verb)
             if cmd.verb in ("click", "double", "move", "scroll") and "x" in cmd.args and "y" in cmd.args:
                 self.last_pointer_px = (int(cmd.args["x"]), int(cmd.args["y"]))
                 self.last_pointer_action = cmd.verb

@@ -351,7 +351,9 @@ def ocr_region_norm1000(
         pts.append((cy, cx, title))
 
     pts.sort(key=lambda p: (p[0], p[1]))
-    # Group items on the same visual row for compact reading
+    # Group items on the same visual row ONLY when horizontally close, preventing
+    # left-sidebar rows and right-pane content from tangling into the same OCR line.
+    max_col_gap = max(120, round(fw * 0.16)) if use_px else 160
     grouped: list[list[tuple[int, int, str]]] = []
     for cy, cx, title in pts:
         if grouped and abs(cy - grouped[-1][0][0]) <= row_tol:
@@ -362,9 +364,18 @@ def ocr_region_norm1000(
     lines: list[str] = []
     for grp in grouped:
         grp.sort(key=lambda p: p[1])
-        lines.append(" | ".join(f"@{cx},{cy} {t}" for cy, cx, t in grp))
-        if len(lines) >= limit:
-            break
+        # Split horizontal clusters across large whitespace gaps (multi-pane UIs, tables)
+        clusters: list[list[tuple[int, int, str]]] = [[grp[0]]]
+        for item in grp[1:]:
+            prev_cx = clusters[-1][-1][1]
+            if item[1] - prev_cx > max_col_gap:
+                clusters.append([item])
+            else:
+                clusters[-1].append(item)
+        for cl in clusters:
+            lines.append(" | ".join(f"@{cx},{cy} {t}" for cy, cx, t in cl))
+            if len(lines) >= limit:
+                return lines, cropped_frame, scope
     return lines, cropped_frame, scope
 
 
@@ -540,6 +551,181 @@ def find_text_target(
     # Collect helpful nearby candidates
     cands = [f"@{tx},{ty} {txt}" for tx, ty, txt in tokens[:15]]
     return {"ok": False, "error": f"visible text {query!r} not found in frontmost window", "candidates": cands}
+
+
+class ViewportLedger:
+    """App-agnostic multi-screen OCR + keyframe ledger.
+
+    Automatically records crisp on-device OCR across every screen visited and every
+    scroll step, stitching overlapping frames in chronological/spatial order without
+    relying on low-resolution realtime models to memorize earlier screens or call `note`.
+    """
+
+    def __init__(self, *, max_sections: int = 24, max_keyframes: int = 6):
+        self._max_sections = max_sections
+        self._max_keyframes = max_keyframes
+        self._sections: list[dict] = []
+        self._keyframes: list[tuple[int, str, Frame]] = []
+        self._last_seq: int = -1
+        self._total_screens: int = 0
+
+    @property
+    def screen_count(self) -> int:
+        return self._total_screens
+
+    @property
+    def section_count(self) -> int:
+        return len(self._sections)
+
+    def start_section(self, label: str = "", app: str = "") -> None:
+        clean_label = " ".join(str(label or "").split())[:80]
+        clean_app = " ".join(str(app or "").split())[:60]
+        if self._sections and not self._sections[-1]["entries"]:
+            if clean_label:
+                self._sections[-1]["label"] = clean_label
+            if clean_app:
+                self._sections[-1]["app"] = clean_app
+            return
+        self._sections.append({
+            "label": clean_label,
+            "app": clean_app,
+            "entries": [],   # list[tuple[str, str]] -> (dedup_key, formatted_line)
+            "seen": set(),
+            "screens": 0,
+        })
+        if len(self._sections) > self._max_sections:
+            del self._sections[: len(self._sections) - self._max_sections]
+
+    @staticmethod
+    def _format_entries(
+        ocr_lines: list[str],
+        win_bounds: tuple[int, int, int, int] | None,
+    ) -> list[tuple[str, str]]:
+        """Format OCR rows with window-relative horizontal band ([L]/[C]/[R]) for layout clarity."""
+        out: list[tuple[str, str]] = []
+        wx1, wy1, wx2, wy2 = win_bounds if win_bounds is not None else (0, 0, 1000, 1000)
+        ww = max(1, wx2 - wx1)
+        for raw_line in ocr_lines:
+            toks = parse_ocr_lines([raw_line])
+            if not toks:
+                continue
+            avg_x = sum(t[0] for t in toks) / len(toks)
+            rel_x = (avg_x - wx1) / ww
+            band = "L" if rel_x < 0.38 else ("C" if rel_x <= 0.68 else "R")
+            joined = " | ".join(t[2] for t in toks)
+            key = normalized(joined)
+            if not key:
+                continue
+            out.append((key, f"[{band}] {joined}"))
+        return out
+
+    def record(
+        self,
+        frame: Frame | None,
+        ocr_lines: list[str] | None,
+        *,
+        frontmost_app: str = "",
+        win_bounds: tuple[int, int, int, int] | None = None,
+        scroll_dy: int = 0,
+        section_label: str = "",
+        new_section: bool = False,
+    ) -> int:
+        """Record one observed screen. Returns number of newly captured unique lines."""
+        if not ocr_lines:
+            return 0
+        seq = int(frame.seq) if frame is not None else (self._last_seq + 1)
+        if frame is not None and seq == self._last_seq and not new_section:
+            return 0
+        self._last_seq = seq
+        app_clean = " ".join(str(frontmost_app or "").split())[:60]
+
+        if not self._sections or new_section:
+            self.start_section(section_label, app_clean)
+        elif app_clean and self._sections[-1]["app"] and normalized(app_clean) != normalized(self._sections[-1]["app"]):
+            self.start_section(section_label or app_clean, app_clean)
+        elif app_clean and not self._sections[-1]["app"]:
+            self._sections[-1]["app"] = app_clean
+
+        sec = self._sections[-1]
+        if section_label and not sec["label"]:
+            sec["label"] = " ".join(str(section_label).split())[:80]
+
+        formatted = self._format_entries(ocr_lines, win_bounds)
+        fresh = [(k, txt) for k, txt in formatted if k not in sec["seen"]]
+        if fresh:
+            for k, _ in fresh:
+                sec["seen"].add(k)
+            if scroll_dy < 0 and sec["entries"]:
+                # Scrolled UP to earlier content: prepend new lines in top-to-bottom order
+                # so the stitched ledger stays strictly chronological from earliest to latest!
+                sec["entries"] = fresh + sec["entries"]
+            else:
+                sec["entries"].extend(fresh)
+            sec["screens"] += 1
+            self._total_screens += 1
+            if frame is not None and frame.jpeg:
+                tag = sec["label"] or sec["app"] or f"view-{len(self._sections)}"
+                self._keyframes.append((seq, tag, frame))
+                if len(self._keyframes) > self._max_keyframes * 2:
+                    # Keep first frame, evenly spaced middle frames, and latest frames
+                    keep = [self._keyframes[0]]
+                    tail = self._keyframes[1:]
+                    step = max(1, len(tail) // (self._max_keyframes - 1))
+                    keep.extend(tail[::step][: self._max_keyframes - 2])
+                    keep.append(self._keyframes[-1])
+                    # Deduplicate by seq preserving order
+                    dedup: list[tuple[int, str, Frame]] = []
+                    seen_s: set[int] = set()
+                    for item in keep:
+                        if item[0] not in seen_s:
+                            seen_s.add(item[0])
+                            dedup.append(item)
+                    self._keyframes = dedup[-self._max_keyframes :]
+        return len(fresh)
+
+    def keyframes(self, max_frames: int = 4) -> list[Frame]:
+        if not self._keyframes or max_frames <= 0:
+            return []
+        if len(self._keyframes) <= max_frames:
+            return [f for _, _, f in self._keyframes]
+        # Pick first, evenly spaced middle, and last frame
+        idxs = {0, len(self._keyframes) - 1}
+        if max_frames > 2:
+            span = len(self._keyframes) - 1
+            for k in range(1, max_frames - 1):
+                idxs.add(round(k * span / (max_frames - 1)))
+        return [self._keyframes[i][2] for i in sorted(idxs)[:max_frames]]
+
+    def render_ledger(self, *, max_chars: int = 7500) -> str:
+        """Render complete stitched multi-screen OCR evidence for grounded synthesis."""
+        blocks: list[str] = []
+        used = 0
+        for idx, sec in enumerate(self._sections, 1):
+            if not sec["entries"]:
+                continue
+            hdr = f"=== View {idx}"
+            if sec["app"]:
+                hdr += f" | App: {sec['app']}"
+            if sec["label"]:
+                hdr += f" | Target: {sec['label']}"
+            hdr += f" ({sec['screens']} screen(s), stitched earliest->latest) ==="
+            lines = [hdr] + [txt for _, txt in sec["entries"]]
+            block = "\n".join(lines)
+            if used + len(block) > max_chars:
+                rem = max_chars - used
+                if rem > 240:
+                    blocks.append(block[:rem] + "\n...[truncated]")
+                break
+            blocks.append(block)
+            used += len(block) + 2
+        return "\n\n".join(blocks)
+
+    def render_brief(self, *, max_chars: int = 1600) -> str:
+        """Compact summary of already-captured multi-screen text for active model memory."""
+        if self._total_screens < 2:
+            return ""
+        text = self.render_ledger(max_chars=max_chars)
+        return text
 
 
 def normalized(text):

@@ -128,6 +128,7 @@ def default_settings() -> dict[str, Any]:
         "let_model_see": False,
         "memory_enabled": True,
         "mcp_http_port": 8767,
+        "mcp_http_autostart": False,
         "mcp_token": "",
         "mcp_no_auth": False,
         "mcp_lan_share": False,
@@ -738,7 +739,7 @@ class DesktopRuntime:
             else:
                 self.broadcast()
         if restart_mcp:
-            self.stop_mcp_http()
+            self.stop_mcp_http(persist=False)
             self.start_mcp_http()
         return self.snapshot()
 
@@ -1024,9 +1025,12 @@ class DesktopRuntime:
             "tools": tools_list,
         }
 
-    def start_mcp_http(self) -> dict[str, Any]:
+    def start_mcp_http(self, *, persist: bool = True) -> dict[str, Any]:
         with self._mcp_lock:
-            return self._start_mcp_http_locked()
+            res = self._start_mcp_http_locked()
+            if persist and res.get("running") and not res.get("error"):
+                save_settings({"mcp_http_autostart": True})
+            return res
 
     def _start_mcp_http_locked(self) -> dict[str, Any]:
         import subprocess
@@ -1077,8 +1081,10 @@ class DesktopRuntime:
                 time.sleep(0.05)
         return {**self.mcp_status(), "error": "HTTP MCP 启动超时，端口未监听"}
 
-    def stop_mcp_http(self) -> dict[str, Any]:
+    def stop_mcp_http(self, *, persist: bool = False) -> dict[str, Any]:
         with self._mcp_lock:
+            if persist:
+                save_settings({"mcp_http_autostart": False})
             with self.lock:
                 proc = self._mcp_proc
                 self._mcp_proc = None
@@ -1109,7 +1115,7 @@ class DesktopRuntime:
         with self.lock:
             was_managed = self._mcp_proc is not None and self._mcp_proc.poll() is None
         if was_managed:
-            self.stop_mcp_http()
+            self.stop_mcp_http(persist=False)
             return self.start_mcp_http()
         return self.mcp_status()
 
@@ -2341,8 +2347,16 @@ class DesktopRuntime:
             pointer_speed=str(settings.get("pointer_speed") or "normal"),
             pointer_callback=on_pointer if use_virtual_cursor else None,
         )
-        # Option C (SkyDive-style): listen for real user physical mouse/keyboard input (untagged by OUR_TAG)
-        # and immediately yield control back to the user without fighting over the cursor.
+        # Option C (SkyDive-style): record the user's starting physical cursor ONCE at task start,
+        # glide smoothly target-to-target without per-step snap-back, listen for real user physical
+        # mouse/keyboard input (untagged by OUR_TAG) to yield immediately, and restore to initial
+        # cursor ONCE when the task completes naturally.
+        initial_cursor: tuple[float, float] | None = None
+        if live and not is_bg and hasattr(exec_backend, "cursor_position"):
+            try:
+                initial_cursor = exec_backend.cursor_position()
+            except Exception:
+                initial_cursor = None
         input_monitor = None
         if live and not is_bg and sys.platform in ("darwin", "win32"):
             try:
@@ -2646,6 +2660,9 @@ class DesktopRuntime:
             if said_last and (not raw_sum or len(said_last) > len(raw_sum) + 20):
                 raw_sum = said_last
             is_rt_only = str(settings.get("execution_strategy") or "smart").strip().lower() == "realtime"
+            ledger = getattr(brain, "viewport_ledger", None)
+            ledger_screens = int(ledger.screen_count) if ledger is not None else 0
+            eff_route = str(task.get("route") or route.kind or "")
             if (
                 not is_rt_only
                 and intent_plan is not None
@@ -2653,14 +2670,26 @@ class DesktopRuntime:
                 and result.status == "done"
                 and not killswitch.stopped
                 and provider is not None
-                and needs_post_synthesis(intent_plan, raw_sum)
+                and needs_post_synthesis(
+                    intent_plan,
+                    raw_sum,
+                    ledger_screens=ledger_screens,
+                    route_kind=eff_route,
+                )
             ):
                 if hasattr(capturer, "trigger_now"):
                     capturer.trigger_now()
-                    await asyncio.sleep(0.28)
+                    await asyncio.sleep(0.22)
                 final_frame = ring.newest()
-                if final_frame is not None and final_frame.jpeg:
-                    self._append_step(task, "语义提炼：正在结合当前画面与 OCR 整理结果摘要...")
+                ledger_text = ledger.render_ledger(max_chars=7500) if ledger is not None and ledger_screens > 0 else ""
+                ledger_frames = ledger.keyframes(max_frames=4) if ledger is not None and ledger_screens > 0 else []
+                if ledger_text or (final_frame is not None and final_frame.jpeg):
+                    step_msg = (
+                        f"多屏账本校准：正在基于 {ledger_screens} 屏精准 OCR 与关键帧整理完整结果..."
+                        if ledger_screens >= 2
+                        else "语义提炼：正在结合当前画面与 OCR 整理结果摘要..."
+                    )
+                    self._append_step(task, step_msg)
                     raw_sum = await synthesize_report(
                         intent_plan,
                         raw_sum,
@@ -2668,7 +2697,11 @@ class DesktopRuntime:
                         provider,
                         source=str(task.get("source") or "desktop"),
                         language=cfg.stt_language,
-                        timeout_s=12.0,
+                        timeout_s=24.0 if ledger_screens >= 2 else 14.0,
+                        ledger_text=ledger_text,
+                        ledger_frames=ledger_frames,
+                        ledger_screens=ledger_screens,
+                        route_kind=eff_route,
                     )
             steps_done = [s["text"] for s in task.get("steps", []) if s.get("text")]
             n_steps = len(steps_done)
@@ -2695,6 +2728,25 @@ class DesktopRuntime:
             if input_monitor is not None:
                 try:
                     input_monitor.stop()
+                except Exception:
+                    pass
+            # SkyDive-style task-end cursor return: restore once to where the user started,
+            # ONLY when the task finished normally (never pull back if user took over via mouse!).
+            if (
+                initial_cursor is not None
+                and live
+                and not is_bg
+                and not killswitch.stopped
+                and executor.held.button is None
+                and hasattr(exec_backend, "glide_to")
+            ):
+                try:
+                    await asyncio.to_thread(
+                        exec_backend.glide_to,
+                        initial_cursor[0],
+                        initial_cursor[1],
+                        speed="fast",
+                    )
                 except Exception:
                     pass
             if use_virtual_cursor:
@@ -2925,10 +2977,10 @@ def make_handler(runtime: DesktopRuntime):
                     self._send_json(200, {"ok": True, "state": runtime.reset_session()})
                     return
                 if path == "/api/mcp/start":
-                    self._send_json(200, runtime.start_mcp_http())
+                    self._send_json(200, runtime.start_mcp_http(persist=True))
                     return
                 if path == "/api/mcp/stop":
-                    self._send_json(200, runtime.stop_mcp_http())
+                    self._send_json(200, runtime.stop_mcp_http(persist=True))
                     return
                 if path == "/api/mcp/regen-token":
                     self._send_json(200, runtime.regen_mcp_token())
@@ -3157,6 +3209,10 @@ def serve_desktop(host: str = "127.0.0.1", port: int = 8766) -> int:
     runtime = DesktopRuntime()
     server = _BridgeHTTPServer((host, port), make_handler(runtime))
     atexit.register(runtime.stop_mcp_http)
+
+    # Auto-restore HTTP MCP server on startup if user had it running before restarting MyDive
+    if bool(load_settings().get("mcp_http_autostart", False)):
+        threading.Thread(target=lambda: runtime.start_mcp_http(persist=False), daemon=True).start()
 
     def _on_signal(_signum, _frame):
         try:

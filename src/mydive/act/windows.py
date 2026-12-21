@@ -392,8 +392,8 @@ class WindowsBackend:
                     self._dispatch(inputs)
                     inputs = []
                     time.sleep(0.010)
-                total_y = int(round(e.dy * WHEEL_DELTA * 1.5)) if e.dy else 0
-                total_x = int(round(-e.dx * WHEEL_DELTA * 1.5)) if e.dx else 0
+                total_y = int(round(e.dy * WHEEL_DELTA * 1.05)) if e.dy else 0
+                total_x = int(round(-e.dx * WHEEL_DELTA * 1.05)) if e.dx else 0
                 steps = max(6, min(10, max(abs(e.dy), abs(e.dx)) + 2))
                 weights = [math.sin(math.pi * (i + 0.5) / steps) for i in range(steps)]
                 wsum = sum(weights) or 1.0

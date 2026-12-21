@@ -114,12 +114,13 @@ Core operating principles (universal across all apps):
    - Always check the updated screenshot and `Frontmost app` before your next step. If the crosshair missed your target, correct immediately (prefer `click "visible text"` or adjusted coordinates)—never repeat a blind miss!
    - If `focus_drift` is reported (the foreground app changed away from your target app), NEVER send further input blindly; call `open "TargetApp"` first if you need to return.
 4. **Scrolling & modal hygiene**:
-   - You do NOT need to click inside a list, document, feed, or message area before scrolling—issue `scroll X Y 0 -8` (up) or `scroll X Y 0 8` (down) directly over the scrollable area inside `Frontmost window bounds` so you never accidentally trigger image/video/link popups.
+   - You do NOT need to click inside a list, document, feed, or message area before scrolling—issue **one** `scroll X Y 0 -7` (up) or `scroll X Y 0 7` (down) directly over a safe empty margin inside `Frontmost window bounds` (away from images/links/input boxes). Each scroll moves ~half a viewport so adjacent screens overlap safely.
+   - If the target content and its boundary (e.g., an earlier date or full card) are ALREADY visible on one screen, do NOT waste turns scrolling—move to the next item or finish immediately.
    - If any unexpected preview, modal, or popup opens, press `escape` immediately to close it.
-   - Check `ocr_diff` and the updated screenshot after each scroll; stop scrolling once your goal condition is satisfied or `ocr_diff.changed` is `false` (top/bottom reached).
+   - Check `ocr_diff` and the updated screenshot after each scroll; stop scrolling once your goal condition is satisfied or `ocr_diff.changed` is `false`.
 5. **Search/filter verification & thorough deliverables**:
    - Typing into a search box only filters results—always select the matching result and verify the opened header/title matches the requested target before reading or acting.
-   - Use `note(item, finding, todo_items=...)` to record concrete facts (names, timestamps, numbers, decisions) as you inspect multiple items or scroll long views; repeated `note` calls for the same `item` merge automatically.
+   - MyDive automatically records and stitches exact on-device OCR across every screen you visit and scroll into a persistent multi-screen ledger (you may still use `note(todo_items=...)` to track multi-item checklists).
    - Full-window `OCR text` is attached automatically with every screen; do NOT spam `inspect`.
    - For read/check/search/summarize goals, NEVER end with a bare "已打开/已查看"—return concrete grounded findings in `finish(status="done", summary="...")`.
    - Never send messages, delete files, pay, or quit apps unless explicitly requested by the user.
@@ -177,6 +178,14 @@ class DesktopSession:
         self._started_at: float = 0.0
         self._inspect_streak: int = 0
         self._front_win_info: dict | None = None
+        self._pending_ledger_scroll_dy: int = 0
+        self._pending_ledger_new_section: bool = False
+        self._pending_ledger_label: str = ""
+        from ..local_vision import ViewportLedger
+
+        if getattr(self.brain, "viewport_ledger", None) is None:
+            self.brain.viewport_ledger = ViewportLedger()
+        self.ledger: ViewportLedger = self.brain.viewport_ledger
 
     def _scratchpad_fields(self) -> dict:
         out: dict = {}
@@ -276,6 +285,18 @@ class DesktopSession:
                 action=self.actions.last_pointer_action or "click",
             )
         if ocr_lines:
+            self.ledger.record(
+                frame,
+                ocr_lines,
+                frontmost_app=str(front or ""),
+                win_bounds=win_info["bounds_norm1000"] if win_info is not None else None,
+                scroll_dy=self._pending_ledger_scroll_dy,
+                section_label=self._pending_ledger_label,
+                new_section=self._pending_ledger_new_section,
+            )
+            self._pending_ledger_scroll_dy = 0
+            self._pending_ledger_new_section = False
+            self._pending_ledger_label = ""
             note += f"\nOCR text ({ocr_scope}, exact text & @x,y in 0-1000 grid):\n" + "\n".join(ocr_lines)
         ok = await self.backend.send_frame(frame_to_send, note)
         if not ok:
@@ -326,19 +347,16 @@ class DesktopSession:
                 cleaned.append(raw_l)
                 prev_was_scroll = ll.startswith("scroll ")
             scroll_count = sum(1 for l in cleaned if l.strip().lower().startswith("scroll "))
-            if scroll_count > 2 and all(l.strip().lower().startswith(("scroll ", "wait ")) for l in cleaned):
+            if scroll_count > 1 and all(l.strip().lower().startswith(("scroll ", "wait ")) for l in cleaned):
                 kept: list[str] = []
-                sc = 0
                 for l in cleaned:
                     if l.strip().lower().startswith("scroll "):
-                        if sc >= 2:
-                            break
-                        sc += 1
-                    kept.append(l)
+                        kept.append(l)
+                        break
                 cleaned = kept
                 truncated_batch_note = (
-                    "Executed first 2 scroll steps so you can check the updated screenshot & OCR before scrolling further "
-                    "(do not append redundant wait lines after scroll)."
+                    "Executed 1 half-screen scroll step so you can inspect the updated screenshot & OCR before scrolling further "
+                    "(prevents skipping lines between frames)."
                 )
             elif len(cleaned) > 8:
                 cleaned = cleaned[:8]
@@ -474,6 +492,15 @@ class DesktopSession:
             await self._finish_tool_result(ev.call_id, ev.name, payload)
             return
         posted = self.actions.count - start
+        if posted > 0:
+            verbs = self.actions.last_batch_verbs
+            if any(v in ("open", "click", "double") for v in verbs):
+                self._pending_ledger_new_section = True
+                self._pending_ledger_label = self.actions.last_resolved_target or ""
+                self._pending_ledger_scroll_dy = 0
+            elif "scroll" in verbs:
+                self._pending_ledger_new_section = False
+                self._pending_ledger_scroll_dy = self.actions.last_scroll_dy
         if posted > 0 and isinstance(lines, list):
             for raw_l in lines:
                 if not isinstance(raw_l, str):
@@ -618,6 +645,8 @@ class DesktopSession:
                     "if it IS already over the scrollable content, this pane has reached its top/bottom edge—stop scrolling in this direction."
                 )
         self._prev_ocr_lines = cur_ocr or prev_ocr_snapshot
+        if self.ledger.screen_count >= 1:
+            payload["captured_screens"] = self.ledger.screen_count
         payload.update(self._scratchpad_fields())
         payload.update(self._time_budget_fields())
         if 0 < max_batches < 999 and len(self.ids) >= max_batches - 1:

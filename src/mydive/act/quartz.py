@@ -299,13 +299,13 @@ class QuartzBackend:
             time.sleep(0.004)
             return
         if e.kind == "scroll":
-            # Smooth eased multi-tick pixel scrolling (~120-165ms) for trackpad-like fluidity
-            # and substantial viewport travel (~62pt/line, so dy=-8 moves ~1 full chat pane)
-            # with reliable hit-testing on Qt/AppKit/Electron scroll views (WeChat, Feishu, Chrome).
+            # Smooth eased multi-tick pixel scrolling (~110-145ms) calibrated to ~38pt/line
+            # so a standard half-screen scroll (dy=-7..-8 -> ~270-305pt) preserves ~45% viewport
+            # overlap across frames (matching SkyDive's half-viewport overlap rhythm).
             import math
 
-            total_py = int(round(e.dy * 62))
-            total_px = int(round(e.dx * 62))
+            total_py = int(round(e.dy * 38))
+            total_px = int(round(e.dx * 38))
             mag = max(abs(e.dy), abs(e.dx))
             steps = max(8, min(12, mag + 2))
             weights = [math.sin(math.pi * (i + 0.5) / steps) for i in range(steps)]

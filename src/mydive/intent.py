@@ -351,10 +351,23 @@ def format_intent_notes(plan: IntentPlan, *, source: str = "desktop") -> list[st
     return notes
 
 
-def needs_post_synthesis(plan: IntentPlan, raw_summary: str) -> bool:
-    """True when the task requires reporting screen content but the executor only gave a shallow action ack."""
+def needs_post_synthesis(
+    plan: IntentPlan,
+    raw_summary: str,
+    *,
+    ledger_screens: int = 0,
+    route_kind: str = "",
+) -> bool:
+    """True when the task requires grounded content reporting from crisp multi-screen OCR/keyframes.
+
+    Always synthesizes when Realtime navigated across >=2 screens (because Realtime compresses
+    screenshots to ~323 vision tokens and loses fidelity on earlier scrolled frames), OR when
+    the executor returned a short/shallow summary.
+    """
     if not plan.needs_content_report:
         return False
+    if route_kind == "realtime" and ledger_screens >= 2:
+        return True
     s = (raw_summary or "").strip()
     if not s:
         return True
@@ -367,20 +380,20 @@ def needs_post_synthesis(plan: IntentPlan, raw_summary: str) -> bool:
 
 
 _SYNTHESIS_SYSTEM_DESKTOP = """你是 MyDive 桌面助手的「结果提炼与语义交付大脑」。
-手脚刚刚替用户执行完桌面操作，下面会给你：用户原始请求、语义理解目标、当前真实截屏与本机 OCR 识别文本。
-请严格基于截屏与 OCR 里**实际可见**的真实信息，向用户交付清晰、有用的结果：
-1. 绝对忠实于画面与 OCR 事实，**严禁编造**未看到的消息、数字或结论；如果页面停在登录页、空白页或报错页，请如实告知。
-2. **核对标题严防张冠李戴**：如果用户要求查看某个特定群聊/联系人，必须核对当前聊天窗口顶部标题是否与目标一致；若当前右侧打开的是另一个会话，必须明确指出「当前画面并非目标会话」，严禁把其他会话内容说成目标会话的记录！
-3. 聊天/消息类任务（如飞书、微信、钉钉、邮件）：采用极简要点清单格式（如 `今日聊天要点（截至 HH:MM）` + 每行 `联系人/群：核心内容、关键时间与待办`），优先覆盖今天有更新的会话；**注意保护隐私，不要原文照抄任何密码、密钥或验证码**。
-4. 搜索/调研类任务：直接提炼搜索结果页里的核心结论、编号/车型/时间/原因等关键事实，分点列出（3–6 条精炼要点）。
-5. 语言简洁自然（中文为主，除非用户使用其他语言），结尾可附带 1 句贴合用户意图的自然跟进建议。"""
+手脚刚刚替用户执行完桌面操作，下面会给你：用户原始请求、语义理解目标、操作期间自动录制并按时间/滚动顺序拼接的【多屏精准本机 OCR 账本】（`[L]`/`[C]`/`[R]` 表示在当前窗口内的左/中/右位置）以及代表性高清截屏。
+请严格基于多屏账本与截屏里的**真实可见证据**，向用户交付完整、准确的结果：
+1. **以多屏精准 OCR 账本的原文、时间戳和昵称为最高事实准绳**：执行器的初步回报可能来自低清视觉记忆（可能漏掉滚出屏幕的消息、记串时间或看错汉字），请以多屏 OCR 账本和高清截屏为准完整补全并纠正，**严禁编造**账本与截屏中不存在的内容。
+2. **核对标题严防张冠李戴**：核对当前查看的窗口/会话标题是否与目标一致；不匹配则明确指出。
+3. **跨屏内容按顺序完整整理**：聊天/消息/邮件/长文档类任务按时间先后或自上而下完整列出核心条目（含可见时间、发送者/区块、原文要点、图片/卡片标注；右侧气泡 `[R]` 若无昵称通常为用户本人发出，可注明“自己/右侧气泡”，切勿把左侧会话列表 `[L]` 混入右侧正文），**不要原文照抄密码、密钥或验证码**。
+4. 搜索/调研类任务：直接提炼核心结论、编号/时间/原因等关键事实，分点列出。
+5. 语言简洁自然（中文为主，除非用户使用其他语言），结尾可附带 1 句自然跟进建议。"""
 
-_SYNTHESIS_SYSTEM_MCP = """You are MyDive's result synthesis layer returning structured desktop findings to an external MCP agent host.
-Based strictly on the attached final screenshot and on-device OCR text:
-1. Extract and summarize ONLY concrete, observable facts relevant to the user's goal (e.g. per-chat daily highlights with sender/group, timestamps, key snippets, action items, search result facts/numbers/URLs, or login/error blockers).
-2. Verify active window/chat header title: if the user requested a specific chat/group but the visible right-hand pane shows a DIFFERENT chat header, explicitly report that mismatch and NEVER attribute those messages to the requested chat.
-3. NEVER hallucinate unseen content, and NEVER output passwords, tokens, or secrets if any appear on screen.
-4. Keep the response concise, factual, and structured (bullet points). Do NOT include conversational greetings or follow-up questions."""
+_SYNTHESIS_SYSTEM_MCP = """You are MyDive's result synthesis layer returning structured, high-accuracy desktop findings to an external MCP agent host.
+You receive: the user's request, the executor's preliminary summary, the **automatically stitched Multi-Screen On-Device OCR Ledger** (captured across every visited/scrolled screen in chronological order, where `[L]`/`[C]`/`[R]` indicates horizontal band inside the active window), and representative high-res keyframes.
+1. **Treat the stitched Multi-Screen OCR Ledger and keyframes as the authoritative ground truth**: the executor's preliminary summary may come from low-resolution realtime vision (which can drop earlier scrolled screens, misread timestamps, or typo CJK names). Reconcile, correct, and include ALL concrete observable items across all captured screens without omission.
+2. Verify active window/chat header title: if the requested target does not match the active header, explicitly report the mismatch.
+3. Preserve exact visible timestamps, sender labels (note right-aligned `[R]` self messages clearly rather than confusing `[L]` sidebar items with main content), key text, and image/card annotations. NEVER hallucinate unseen content, and NEVER output passwords, tokens, or secrets.
+4. Keep the response concise, factual, chronologically ordered, and well-structured. Do NOT include conversational greetings or follow-up questions."""
 
 
 def _run_local_ocr_lines(frame: Frame) -> list[str]:
@@ -403,19 +416,27 @@ async def synthesize_report(
     *,
     source: str = "desktop",
     language: str = "zh",
-    timeout_s: float = 12.0,
+    timeout_s: float = 16.0,
+    ledger_text: str = "",
+    ledger_frames: list[Frame] | None = None,
+    ledger_screens: int = 0,
+    route_kind: str = "",
 ) -> str:
-    """Generate a grounded, content-rich summary from the final screen + local OCR."""
-    if provider is None or frame is None or not frame.jpeg:
+    """Generate a grounded, content-rich summary from multi-screen ViewportLedger + keyframes."""
+    if provider is None:
         return raw_summary
-    if not needs_post_synthesis(plan, raw_summary):
+    if not ledger_text and (frame is None or not frame.jpeg):
+        return raw_summary
+    if not needs_post_synthesis(plan, raw_summary, ledger_screens=ledger_screens, route_kind=route_kind):
         return raw_summary
 
     from .model_meta import supports_images
 
-    ocr_lines = await asyncio.to_thread(_run_local_ocr_lines, frame)
+    ocr_lines: list[str] = []
+    if not ledger_text and frame is not None and frame.jpeg:
+        ocr_lines = await asyncio.to_thread(_run_local_ocr_lines, frame)
     supports_img = supports_images(provider)
-    if not supports_img and not ocr_lines:
+    if not supports_img and not ledger_text and not ocr_lines:
         return raw_summary
 
     sys_prompt = _SYNTHESIS_SYSTEM_MCP if source == "mcp" else _SYNTHESIS_SYSTEM_DESKTOP
@@ -423,10 +444,14 @@ async def synthesize_report(
         f"用户原始请求：{plan.raw_task}",
         f"语义目标：{plan.core_goal}",
         f"交付标准：{plan.deliverable}",
-        f"执行器初步回报：{raw_summary or '（无）'}",
+        f"执行器初步回报（仅供参考，须以多屏 OCR 账本和截屏为准核正）：\n{raw_summary or '（无）'}",
         f"语言偏好：{language or 'zh'}",
     ]
-    if ocr_lines:
+    if ledger_text:
+        user_parts.append(
+            f"自动录制的多屏精准本机 OCR 账本（共 {max(1, ledger_screens)} 屏，已按滚动方向去重拼接；[L]/[C]/[R] 为窗口内左/中/右位置）：\n{ledger_text}"
+        )
+    elif ocr_lines:
         user_parts.append("当前画面本机 OCR 文字（带 @x,y 坐标）：\n" + "\n".join(ocr_lines[:80]))
     if source != "mcp" and plan.follow_up_hint:
         user_parts.append(f"参考延伸方向（可选）：{plan.follow_up_hint}")
@@ -435,10 +460,19 @@ async def synthesize_report(
         Message("system", sys_prompt),
         Message("user", "\n\n".join(user_parts)),
     ]
-    images = (frame,) if supports_img else ()
+    images_list: list[Frame] = []
+    if supports_img:
+        seen_seq: set[int] = set()
+        for kf in (ledger_frames or []):
+            if kf is not None and kf.jpeg and kf.seq not in seen_seq:
+                images_list.append(kf)
+                seen_seq.add(kf.seq)
+        if frame is not None and frame.jpeg and frame.seq not in seen_seq:
+            images_list.append(frame)
+        images_list = images_list[-4:]
     try:
-        async with asyncio.timeout(max(4.0, float(timeout_s))):
-            synthesized = await _collect_stream(provider, messages, images=images, role="synthesis")
+        async with asyncio.timeout(max(6.0, float(timeout_s))):
+            synthesized = await _collect_stream(provider, messages, images=tuple(images_list), role="synthesis")
         synthesized = (synthesized or "").strip()
         if len(synthesized) >= 20:
             return synthesized
