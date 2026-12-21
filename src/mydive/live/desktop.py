@@ -165,6 +165,7 @@ class DesktopSession:
         self._recent_sigs: list[str] = []
         self._recent_patterns: list[tuple[str, tuple[int, int] | None]] = []
         self._stalled_scrolls = 0
+        self._last_scroll_pt: tuple[int, int] | None = None
         self._ocr_cache: tuple[int, list[str], str] | None = None
         self._prev_ocr_lines: list[str] | None = None
         self._pending_calls = 0
@@ -302,13 +303,47 @@ class DesktopSession:
             await self.send(self.ring.newest())
 
     async def act(self, ev: LiveEvent, frame: Frame):
-        from ..local_vision import diff_ocr_content
+        from ..local_vision import diff_ocr_content, ocr_hit_at
 
         lines = ev.args.get("lines")
         self._inspect_streak = 0
         truncated_multi_click = False
+        truncated_batch_note: str | None = None
         revisited_click_pt: tuple[int, int] | None = None
         prev_ocr_snapshot = list(self._ocr_cache[1]) if self._ocr_cache else None
+        if isinstance(lines, list) and lines:
+            # Strip redundant `wait` right after `scroll` (smooth scrolling + settle already wait),
+            # cap consecutive scroll steps per batch to 2 (SkyDive "scroll then check next picture"),
+            # and gracefully cap batches > 8 instead of crashing the Realtime session.
+            cleaned: list[str] = []
+            prev_was_scroll = False
+            for raw_l in lines:
+                if not isinstance(raw_l, str):
+                    continue
+                ll = raw_l.strip().lower()
+                if prev_was_scroll and ll.startswith("wait "):
+                    continue
+                cleaned.append(raw_l)
+                prev_was_scroll = ll.startswith("scroll ")
+            scroll_count = sum(1 for l in cleaned if l.strip().lower().startswith("scroll "))
+            if scroll_count > 2 and all(l.strip().lower().startswith(("scroll ", "wait ")) for l in cleaned):
+                kept: list[str] = []
+                sc = 0
+                for l in cleaned:
+                    if l.strip().lower().startswith("scroll "):
+                        if sc >= 2:
+                            break
+                        sc += 1
+                    kept.append(l)
+                cleaned = kept
+                truncated_batch_note = (
+                    "Executed first 2 scroll steps so you can check the updated screenshot & OCR before scrolling further "
+                    "(do not append redundant wait lines after scroll)."
+                )
+            elif len(cleaned) > 8:
+                cleaned = cleaned[:8]
+                truncated_batch_note = "Truncated batch to first 8 commands; inspect the updated screenshot before continuing."
+            lines = cleaned
         if isinstance(lines, list) and len(lines) > 1:
             # Prevent blind multi-item clicking in a single batch (stop after first click so
             # the model sees the resulting screen before clicking a second target).
@@ -329,6 +364,20 @@ class DesktopSession:
         )
         low_lines = [l.strip().lower() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and not l.strip().lower().startswith("wait ")]
         is_pure_scroll = bool(low_lines) and all(x.startswith("scroll ") for x in low_lines)
+        cur_scroll_pt: tuple[int, int] | None = None
+        if is_pure_scroll:
+            sp = low_lines[0].split()
+            if len(sp) >= 3:
+                with suppress(ValueError):
+                    cur_scroll_pt = (int(float(sp[1])), int(float(sp[2])))
+            if (
+                cur_scroll_pt is not None
+                and self._last_scroll_pt is not None
+                and (abs(cur_scroll_pt[0] - self._last_scroll_pt[0]) >= 60 or abs(cur_scroll_pt[1] - self._last_scroll_pt[1]) >= 60)
+            ):
+                # Model moved the scroll pointer to a new region (e.g., out of an input box into content): reset stall counter!
+                self._stalled_scrolls = 0
+            self._last_scroll_pt = cur_scroll_pt
         batch_key = (tuple(lines) if isinstance(lines, list) else lines, self.ring.changes)
         if self.previous == batch_key:
             if is_pure_scroll and self._stalled_scrolls < 3:
@@ -338,7 +387,11 @@ class DesktopSession:
                     "posted": 0,
                     "changed_after_post": False,
                     "screen": self.sent.seq if self.sent else 0,
-                    "note": "Already at the top or bottom of this scrollable area (screen did not move). Stop scrolling here and move on or finish.",
+                    "note": (
+                        "Screen did not move after scrolling at this exact coordinate. "
+                        "Check the crosshair ring: if it landed on a non-scrollable area (such as an input box, toolbar, or header), "
+                        "move the scroll point into the middle of the scrollable content area and retry; otherwise stop scrolling in this direction."
+                    ),
                     **self._scratchpad_fields(),
                     **self._time_budget_fields(),
                 }
@@ -518,6 +571,8 @@ class DesktopSession:
             payload["note"] = (
                 "Executed only the first click in this batch so you can view the updated screen before clicking another target."
             )
+        elif truncated_batch_note:
+            payload["note"] = truncated_batch_note
         if revisited_click_pt is not None:
             payload["revisit_warning"] = (
                 f"You already clicked near ({revisited_click_pt[0]}, {revisited_click_pt[1]}) earlier in this task. "
@@ -538,9 +593,29 @@ class DesktopSession:
                 **({"added_sample": odiff["added"][:8]} if odiff["added"] else {}),
             }
             if is_pure_scroll and not odiff["changed"]:
+                extra_diag = ""
+                if self.actions.last_pointer_px is not None and self.sent is not None and self.sent.width > 0 and self.sent.height > 0:
+                    lx_n = max(0, min(1000, round(self.actions.last_pointer_px[0] * 1000.0 / self.sent.width)))
+                    ly_n = max(0, min(1000, round(self.actions.last_pointer_px[1] * 1000.0 / self.sent.height)))
+                    near_txt = ocr_hit_at(cur_ocr, lx_n, ly_n, space="norm1000")
+                    pos_bits = [f"at ({lx_n}, {ly_n})"]
+                    if near_txt:
+                        pos_bits.append(f"near text {near_txt!r}")
+                    if self._front_win_info is not None:
+                        _, wy1, _, wy2 = self._front_win_info["bounds_norm1000"]
+                        wh = max(1, wy2 - wy1)
+                        rel_y = (ly_n - wy1) / wh
+                        mid_y = wy1 + int(wh * 0.45)
+                        if rel_y >= 0.70:
+                            pos_bits.append(f"in the bottom {round((1.0 - rel_y) * 100)}% of the window — often a text input box or footer; try moving scroll Y up to ~{mid_y}")
+                        elif rel_y <= 0.14:
+                            pos_bits.append(f"near the top header/toolbar of the window; try moving scroll Y down to ~{mid_y}")
+                    extra_diag = " (" + ", ".join(pos_bits) + ")"
                 payload["scroll_boundary"] = (
-                    "No new text appeared after scrolling—this scrollable area appears to have reached its edge (top/bottom). "
-                    "Stop scrolling in this direction."
+                    f"No new text appeared after scrolling{extra_diag}. "
+                    "Check the crosshair ring on the screenshot: if it landed on an input box, toolbar, or non-scrollable area, "
+                    "reposition the scroll point into the middle of the scrollable content area and retry; "
+                    "if it IS already over the scrollable content, this pane has reached its top/bottom edge—stop scrolling in this direction."
                 )
         self._prev_ocr_lines = cur_ocr or prev_ocr_snapshot
         payload.update(self._scratchpad_fields())

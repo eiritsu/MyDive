@@ -145,8 +145,10 @@ class CheckedActions:
         self.last_clamped_note = None
         if b.cfg.guide or b.cfg.dry_run:
             raise CommandFailure("当前模式只读。")
-        if not isinstance(lines, list) or not 1 <= len(lines) <= 8:
-            raise CommandFailure("每批需要 1 至 8 条指令。")
+        if not isinstance(lines, list) or not lines:
+            raise CommandFailure("每批至少需要 1 条指令。")
+        if len(lines) > 8:
+            lines = lines[:8]
         commands = []
         for i, line in enumerate(lines, 1):
             if not isinstance(line, str) or len(line) > 8192 or len(line.splitlines()) != 1 or "\n" in line or "\r" in line:
