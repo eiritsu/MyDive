@@ -507,7 +507,7 @@ class DesktopSession:
             from ..act.executor import match_installed_apps_for_text
 
             matched_apps = match_installed_apps_for_text(text)
-            app_hint = f"Matching installed apps on this Mac: {', '.join(matched_apps)}\n" if matched_apps else ""
+            app_hint = f"Matching installed apps on this {plat}: {', '.join(matched_apps)}\n" if matched_apps else ""
             self.last_observation = self.sent
             self.response_done.clear()
             await self.backend.send_text(history + app_hint + "Current user request: " + text)

@@ -126,6 +126,7 @@ def default_settings() -> dict[str, Any]:
         "mcp_http_port": 8767,
         "mcp_token": "",
         "mcp_no_auth": False,
+        "mcp_lan_share": False,
         "mcp_mode": "tools",  # tools | agent
         "api_keys": {},
     }
@@ -644,6 +645,7 @@ class DesktopRuntime:
                 and (
                     prev.get("mcp_mode") != settings.get("mcp_mode")
                     or prev.get("mcp_http_port") != settings.get("mcp_http_port")
+                    or bool(prev.get("mcp_lan_share", False)) != bool(settings.get("mcp_lan_share", False))
                 )
             ):
                 restart_mcp = True
@@ -853,12 +855,37 @@ class DesktopRuntime:
             save_settings({"mcp_token": tok})
         return tok
 
+    @staticmethod
+    def _detect_lan_ips() -> list[str]:
+        import socket
+
+        ips: list[str] = []
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("192.0.2.1", 80))
+                primary = s.getsockname()[0]
+                if primary and not primary.startswith("127."):
+                    ips.append(primary)
+        except OSError:
+            pass
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = str(info[4][0])
+                if ip and not ip.startswith(("127.", "169.254.")) and ip not in ips:
+                    ips.append(ip)
+        except OSError:
+            pass
+        return ips
+
     def mcp_status(self) -> dict[str, Any]:
         import importlib.util
         import socket
 
         settings = load_settings()
         port = int(settings.get("mcp_http_port") or 8767)
+        lan_share = bool(settings.get("mcp_lan_share", False))
+        lan_ips = self._detect_lan_ips()
+        bind_host = "0.0.0.0" if lan_share else "127.0.0.1"
         tok = self._ensure_mcp_token()
         src_dir = str(Path(__file__).resolve().parents[1])
         bin_dir = Path(sys.executable).parent
@@ -892,12 +919,17 @@ class DesktopRuntime:
                 {"name": "mydive_stop", "desc": "紧急中止正在运行的任务"},
             ]
         )
+        lan_url = f"http://{lan_ips[0]}:{port}/mcp" if lan_ips else ""
         return {
             "mcp_installed": importlib.util.find_spec("mcp") is not None,
             "running": running,
             "managed": managed,
             "mode": mode,
             "http_url": f"http://127.0.0.1:{port}/mcp",
+            "bind_host": bind_host,
+            "lan_share": lan_share,
+            "lan_ips": lan_ips,
+            "lan_url": lan_url,
             "port": port,
             "token": tok,
             "no_auth": bool(settings.get("mcp_no_auth", False)),
@@ -915,6 +947,7 @@ class DesktopRuntime:
                 return self.mcp_status()
         settings = load_settings()
         port = int(settings.get("mcp_http_port") or 8767)
+        bind_host = "0.0.0.0" if settings.get("mcp_lan_share", False) else "127.0.0.1"
         mode = str(settings.get("mcp_mode") or "tools").strip().lower()
         tok = self._ensure_mcp_token()
         env = dict(os.environ)
@@ -925,11 +958,11 @@ class DesktopRuntime:
             for k in list(env):
                 if k.upper().startswith(("PYTHON", "VIRTUAL_ENV")):
                     env.pop(k, None)
-            cmd = [sys.executable, "-I", "-B", "-X", "utf8", "-m", "mydive.cli", "mcp", "--mode", mode, "--http", f"127.0.0.1:{port}"]
+            cmd = [sys.executable, "-I", "-B", "-X", "utf8", "-m", "mydive.cli", "mcp", "--mode", mode, "--http", f"{bind_host}:{port}"]
         else:
             src_dir = str(Path(__file__).resolve().parents[1])
             env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
-            cmd = [sys.executable, "-m", "mydive.cli", "mcp", "--mode", mode, "--http", f"127.0.0.1:{port}"]
+            cmd = [sys.executable, "-m", "mydive.cli", "mcp", "--mode", mode, "--http", f"{bind_host}:{port}"]
         proc = subprocess.Popen(
             cmd,
             env=env,
@@ -1077,7 +1110,7 @@ class DesktopRuntime:
             spd = float(settings.get("speed") if settings.get("speed") is not None else 0.5)
             obs_edge, obs_q = adaptive_max_edge(display, spd)
             img = None
-            exclude = [] if settings.get("let_model_see") else ["ai.mydive.app"]
+            exclude = [] if (sys.platform != "darwin" or settings.get("let_model_see")) else ["ai.mydive.app"]
             for pref in ("auto", "mss"):
                 try:
                     backend = make_backend(pref, exclude if pref == "auto" else None)
@@ -1746,7 +1779,7 @@ class DesktopRuntime:
                 "app_response_timeout_s": resp_timeout,
                 "max_edge": max_edge,
                 "jpeg_quality": jpeg_q,
-                "exclude_bundle_ids": [] if settings.get("let_model_see") else [
+                "exclude_bundle_ids": [] if (sys.platform != "darwin" or settings.get("let_model_see")) else [
                     "ai.mydive.app", "com.mydive.desktop", "com.github.Electron",
                 ],
             }

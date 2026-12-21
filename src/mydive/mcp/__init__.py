@@ -51,7 +51,10 @@ class LocalHTTP(_BaseMCP):
             async def handle(scope, receive, send):
                 if scope["type"] == "http" and scope.get("method") != "OPTIONS":
                     tok, no_auth = _live_mcp_auth()
-                    if not no_auth:
+                    client_ip = str((scope.get("client") or ("", 0))[0] or "")
+                    is_loopback = client_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                    # Loopback no-auth only applies to 127.0.0.1 / ::1; LAN callers MUST present Bearer token.
+                    if not (no_auth and is_loopback):
                         if len(tok) < 32 or not tok.isascii() or not tok.isprintable() or " " in tok:
                             return await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(
                                 scope, receive, send
@@ -352,8 +355,8 @@ def run(http, *, mode: str | None = None):
     if not http:
         return build(mode=mode).run()
     host, port = http.rsplit(":", 1)
-    if host != "127.0.0.1":
-        raise ValueError("MCP HTTP requires 127.0.0.1")
+    if host not in ("127.0.0.1", "0.0.0.0"):
+        raise ValueError("MCP HTTP requires 127.0.0.1 or 0.0.0.0")
 
     async def serve_http():
         # A shared local brain must survive individual stateless HTTP requests.
@@ -361,7 +364,15 @@ def run(http, *, mode: str | None = None):
         try:
             srv = build(bridge, host, int(port), http=True, mode=mode)
             if _MCP_V2:
-                await srv.run_streamable_http_async(host=host, port=int(port), stateless_http=True)
+                extra = {}
+                if host == "0.0.0.0":
+                    try:
+                        from mcp.server.transport_security import TransportSecuritySettings
+
+                        extra["transport_security"] = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+                    except Exception:
+                        pass
+                await srv.run_streamable_http_async(host=host, port=int(port), stateless_http=True, **extra)
             else:
                 await srv.run_streamable_http_async()
         finally:

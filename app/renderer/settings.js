@@ -1375,10 +1375,13 @@ function renderMcpCli() {
   const port = Number(s.mcp_http_port || info?.port || 8767);
   const mcpMode = (s.mcp_mode || info?.mode || "tools") === "agent" ? "agent" : "tools";
   const noAuth = Boolean(s.mcp_no_auth ?? info?.no_auth);
+  const lanShare = Boolean(s.mcp_lan_share ?? info?.lan_share);
   const py = info?.python || "python3";
   const pyPath = info?.pythonpath || "";
   const cli = info?.cli_path || "mydive";
   const httpUrl = info?.http_url || `http://127.0.0.1:${port}/mcp`;
+  const lanUrl = info?.lan_url || (info?.lan_ips?.[0] ? `http://${info.lan_ips[0]}:${port}/mcp` : "");
+  const effectiveHttpUrl = lanShare && lanUrl ? lanUrl : httpUrl;
   const tok = info?.token || "";
 
   const stdioJson = JSON.stringify(
@@ -1395,9 +1398,9 @@ function renderMcpCli() {
     2
   );
 
-  const httpEntry = noAuth
-    ? { url: httpUrl }
-    : { url: httpUrl, headers: { Authorization: `Bearer ${tok}` } };
+  const httpEntry = noAuth && !lanShare
+    ? { url: effectiveHttpUrl }
+    : { url: effectiveHttpUrl, headers: { Authorization: `Bearer ${tok}` } };
   const httpJson = JSON.stringify({ mcpServers: { mydive: httpEntry } }, null, 2);
 
   const cliCommands = [
@@ -1442,7 +1445,7 @@ function renderMcpCli() {
         <div class="row-head">
           <div class="row-info">
             <span class="row-title">HTTP MCP 监听地址与鉴权</span>
-            <span class="row-sub mono">${esc(httpUrl)}</span>
+            <span class="row-sub mono">${esc(lanShare && lanUrl ? `${lanUrl}  (监听 0.0.0.0:${port})` : httpUrl)}</span>
           </div>
           <div class="row-actions">
             <span class="subtle">端口</span>
@@ -1451,13 +1454,29 @@ function renderMcpCli() {
         </div>
         <div class="row-head">
           <div class="row-info">
+            <span class="row-title">局域网共享（监听 0.0.0.0）</span>
+            <span class="row-sub">${
+              lanShare
+                ? lanUrl
+                  ? `已开启 · 局域网地址 <span class="mono">${esc(lanUrl)}</span>（远端访问强制校验 Bearer Token；Windows 请放行 ${port} 端口防火墙）`
+                  : `已开启监听 0.0.0.0:${port}（未检测到局域网 IPv4，远端访问强制校验 Bearer Token）`
+                : "仅允许本机 127.0.0.1 访问；开启后可从局域网其他机器的 DSH / Cursor 远程控屏。"
+            }</span>
+          </div>
+          <div class="row-actions">
+            ${lanShare && lanUrl ? `<button class="btn btn-sm" id="btnCopyLanUrl">复制地址</button>` : ""}
+            <label class="switch"><input type="checkbox" id="chkMcpLan" ${lanShare ? "checked" : ""}/><span></span></label>
+          </div>
+        </div>
+        <div class="row-head">
+          <div class="row-info">
             <span class="row-title">本机免 Token 鉴权（仅限 127.0.0.1）</span>
-            <span class="row-sub">开启后 DSH / Cursor 等本机客户端无需配置 Authorization 头，直接填 URL 即可连。</span>
+            <span class="row-sub">开启后仅本机客户端无需配置 Authorization 头；局域网来源始终要求 Bearer Token。</span>
           </div>
           <label class="switch"><input type="checkbox" id="chkMcpNoAuth" ${noAuth ? "checked" : ""}/><span></span></label>
         </div>
         ${
-          !noAuth
+          !noAuth || lanShare
             ? `<div class="row-actions" style="width:100%">
                  <input type="${mcpTokenVisible ? "text" : "password"}" id="inpMcpTok" class="mono" style="flex:1" value="${esc(tok)}" readonly />
                  <button class="btn btn-sm" id="btnToggleTok">${mcpTokenVisible ? "隐藏" : "显示"}</button>
@@ -1539,6 +1558,11 @@ function renderMcpCli() {
     if (t) { mcpSnippetTab = t; renderMcpCli(); }
   };
   $("btnCopyMcpJson").onclick = () => copyText(mcpSnippetTab === "stdio" ? stdioJson : httpJson, $("btnCopyMcpJson"));
+  $("chkMcpLan").onchange = async (e) => {
+    mcpState = null;
+    await saveSettings({ mcp_lan_share: e.target.checked });
+  };
+  if ($("btnCopyLanUrl")) $("btnCopyLanUrl").onclick = () => copyText(lanUrl, $("btnCopyLanUrl"));
   $("chkMcpNoAuth").onchange = async (e) => {
     mcpState = null;
     await saveSettings({ mcp_no_auth: e.target.checked });

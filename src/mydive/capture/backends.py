@@ -234,8 +234,6 @@ def adaptive_max_edge(display: DisplayGeometry, speed: float = 0.5) -> tuple[int
 def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = None):
     errors = []
     if sys.platform == "win32":
-        if exclude_bundle_ids:
-            raise CaptureError("--exclude-app requires macOS. Windows captures the entire selected display.")
         if prefer in ("sck", "screencapturekit"):
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
         if prefer == "auto":
