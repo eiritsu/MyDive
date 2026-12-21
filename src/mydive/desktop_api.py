@@ -2682,7 +2682,7 @@ class DesktopRuntime:
                     await asyncio.sleep(0.22)
                 final_frame = ring.newest()
                 ledger_text = ledger.render_ledger(max_chars=7500) if ledger is not None and ledger_screens > 0 else ""
-                ledger_frames = ledger.keyframes(max_frames=4) if ledger is not None and ledger_screens > 0 else []
+                ledger_frames = ledger.keyframes(max_frames=2) if ledger is not None and ledger_screens > 0 else []
                 if ledger_text or (final_frame is not None and final_frame.jpeg):
                     step_msg = (
                         f"多屏账本校准：正在基于 {ledger_screens} 屏精准 OCR 与关键帧整理完整结果..."
@@ -2690,6 +2690,8 @@ class DesktopRuntime:
                         else "语义提炼：正在结合当前画面与 OCR 整理结果摘要..."
                     )
                     self._append_step(task, step_msg)
+                    synth_t0 = brain.clock.now()
+                    prev_sum = raw_sum
                     raw_sum = await synthesize_report(
                         intent_plan,
                         raw_sum,
@@ -2702,6 +2704,14 @@ class DesktopRuntime:
                         ledger_frames=ledger_frames,
                         ledger_screens=ledger_screens,
                         route_kind=eff_route,
+                    )
+                    brain._log(
+                        "synthesis_done",
+                        changed=(raw_sum != prev_sum),
+                        ms=round((brain.clock.now() - synth_t0) * 1000, 1),
+                        ledger_screens=ledger_screens,
+                        ledger_chars=len(ledger_text),
+                        out_chars=len(raw_sum),
                     )
             steps_done = [s["text"] for s in task.get("steps", []) if s.get("text")]
             n_steps = len(steps_done)

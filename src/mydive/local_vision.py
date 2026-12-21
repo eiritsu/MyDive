@@ -450,6 +450,19 @@ def diff_ocr_content(prev_lines: list[str] | None, cur_lines: list[str] | None) 
     }
 
 
+def _strip_decor(text: str) -> str:
+    """Strip decorative emojis/symbols/punctuation while keeping letters, CJK, digits and spaces."""
+    norm = normalized(text)
+    out_chars: list[str] = []
+    for ch in norm:
+        cat = unicodedata.category(ch)
+        if cat and cat[0] in ("L", "N"):
+            out_chars.append(ch)
+        elif ch.isspace():
+            out_chars.append(" ")
+    return " ".join("".join(out_chars).split())
+
+
 def find_text_target(
     frame: Frame,
     query: str,
@@ -462,14 +475,15 @@ def find_text_target(
     """Resolve visible text `query` inside the frontmost window to exact screenshot pixels.
 
     Search order (universal across all apps):
-    1. Live AX element table (`elements`) — exact match, then substring match.
-    2. Pre-computed or fresh frontmost-window OCR — exact match, then substring match.
-    Returns:
-      {"ok": True, "x_px": int, "y_px": int, "matched": str, "source": "ax"|"ocr", "matches": int}
-      or {"ok": False, "error": str, "candidates": list[str]}
+    1. Live AX element table (`elements`) — exact/clean match, then substring match.
+    2. Pre-computed or fresh frontmost-window OCR — exact/clean match, then substring match.
+    Candidate ranking prefers exact/decor-stripped matches, avoids clicking a static top header
+    when a clickable list/result entry also matches, and prefers upper/left navigation matches
+    over incidental mentions deep inside lower-right content bodies.
     """
     q = normalized(query)
-    if not q:
+    q_clean = _strip_decor(query)
+    if not q and not q_clean:
         return {"ok": False, "error": "empty click_text target", "candidates": []}
 
     fw, fh = max(1, frame.width), max(1, frame.height)
@@ -478,39 +492,91 @@ def find_text_target(
         if info:
             win_bounds_px = info["bounds_px"]
 
+    wx1, wy1, wx2, wy2 = win_bounds_px if win_bounds_px is not None else (0, 0, fw, fh)
+    ww = max(1, wx2 - wx1)
+    wh = max(1, wy2 - wy1)
+
     def _inside_win(px: int, py: int) -> bool:
         if win_bounds_px is None:
             return True
-        wx1, wy1, wx2, wy2 = win_bounds_px
         return wx1 - 4 <= px <= wx2 + 4 and wy1 - 4 <= py <= wy2 + 4
+
+    def _is_top_header(px: int, py: int) -> bool:
+        rel_x = (px - wx1) / ww
+        rel_y = (py - wy1) / wh
+        return rel_y <= 0.13 and rel_x >= 0.25
+
+    def _rank_candidates(items: list[tuple[int, int, str, int]]) -> tuple[int, int, str, bool]:
+        # items: (cx, cy, label, tier) where tier 0 = exact, 1 = clean exact, 2 = substring
+        has_non_header = any(not _is_top_header(cx, cy) for cx, cy, _, _ in items)
+        q_len = max(1, len(q_clean or q))
+
+        def _sort_key(item: tuple[int, int, str, int]) -> tuple:
+            cx, cy, label, tier = item
+            rel_x = (cx - wx1) / ww
+            rel_y = (py_val := cy - wy1) / wh
+            _ = py_val
+            in_hdr = _is_top_header(cx, cy)
+            # If a clickable non-header match exists (e.g. search dropdown or sidebar row),
+            # penalize clicking the static top title bar.
+            hdr_penalty = 1 if (in_hdr and has_non_header) else 0
+            # Prefer upper/left navigation & search results over lower-right content mentions.
+            lower_right_penalty = 1 if (rel_x >= 0.50 and rel_y >= 0.55) else 0
+            clean_lbl = _strip_decor(label) or normalized(label)
+            len_diff = abs(len(clean_lbl) - q_len)
+            return (tier, hdr_penalty, lower_right_penalty, len_diff, cy, cx)
+
+        items.sort(key=_sort_key)
+        cx, cy, label, _ = items[0]
+        return cx, cy, label, _is_top_header(cx, cy)
+
+    compact_q = q.replace(" ", "")
+    compact_q_clean = q_clean.replace(" ", "")
+
+    def _match_tier(text: str) -> int | None:
+        nt = normalized(text)
+        nt_clean = _strip_decor(text)
+        if nt == q or (compact_q and nt.replace(" ", "") == compact_q):
+            return 0
+        if q_clean and (nt_clean == q_clean or (compact_q_clean and nt_clean.replace(" ", "") == compact_q_clean)):
+            return 1
+        if (q and q in nt) or (len(compact_q) >= 2 and compact_q in nt.replace(" ", "")):
+            return 2
+        if (q_clean and q_clean in nt_clean) or (
+            len(compact_q_clean) >= 2 and compact_q_clean in nt_clean.replace(" ", "")
+        ):
+            return 2
+        return None
 
     # 1) AX table (fastest, zero visual ambiguity when exposed)
     if elements is not None:
         raw_els = getattr(elements, "elements", None)
         if isinstance(raw_els, dict):
-            exact_ax: list[tuple[int, int, str]] = []
-            sub_ax: list[tuple[int, int, str]] = []
+            ax_picks: list[tuple[int, int, str, int]] = []
             for el in raw_els.values():
                 if not isinstance(el, dict) or el.get("enabled") is False:
                     continue
                 label = " ".join(str(el.get("label") or el.get("title") or el.get("value") or "").split())
                 if not label:
                     continue
-                nl = normalized(label)
                 cx = int(el.get("x", 0) + el.get("w", 0) // 2)
                 cy = int(el.get("y", 0) + el.get("h", 0) // 2)
                 if not (0 <= cx < fw and 0 <= cy < fh and _inside_win(cx, cy)):
                     continue
-                if nl == q:
-                    exact_ax.append((cx, cy, label))
-                elif q in nl:
-                    sub_ax.append((cx, cy, label))
-            picks = exact_ax or sub_ax
-            if picks:
-                # Prefer top-most / left-most match deterministically
-                picks.sort(key=lambda item: (item[1], item[0]))
-                cx, cy, label = picks[0]
-                return {"ok": True, "x_px": cx, "y_px": cy, "matched": label, "source": "ax", "matches": len(picks)}
+                tier = _match_tier(label)
+                if tier is not None:
+                    ax_picks.append((cx, cy, label, tier))
+            if ax_picks:
+                cx, cy, label, in_hdr = _rank_candidates(ax_picks)
+                return {
+                    "ok": True,
+                    "x_px": cx,
+                    "y_px": cy,
+                    "matched": label,
+                    "source": "ax",
+                    "matches": len(ax_picks),
+                    "in_header": in_hdr,
+                }
 
     # 2) Frontmost-window OCR (works on WeChat, Feishu, DingTalk, Electron, Qt, games, webviews)
     tokens = parse_ocr_lines(ocr_lines)
@@ -528,25 +594,26 @@ def find_text_target(
             max(0, min(fh - 1, round(ty * fh / 1000.0))),
         )
 
-    exact_ocr: list[tuple[int, int, str]] = []
-    sub_ocr: list[tuple[int, int, str]] = []
-    compact_q = q.replace(" ", "")
+    ocr_picks: list[tuple[int, int, str, int]] = []
     for tx, ty, txt in tokens:
         cx, cy = _to_px(tx, ty)
         if not _inside_win(cx, cy):
             continue
-        nt = normalized(txt)
-        if nt == q or nt.replace(" ", "") == compact_q:
-            exact_ocr.append((cx, cy, txt))
-        elif q in nt or (len(compact_q) >= 2 and compact_q in nt.replace(" ", "")):
-            sub_ocr.append((cx, cy, txt))
+        tier = _match_tier(txt)
+        if tier is not None:
+            ocr_picks.append((cx, cy, txt, tier))
 
-    picks = exact_ocr or sub_ocr
-    if picks:
-        # Prefer shortest label (closest match to query, avoiding clicking a long message bubble that happens to mention the name)
-        picks.sort(key=lambda item: (len(item[2]), item[1], item[0]))
-        cx, cy, label = picks[0]
-        return {"ok": True, "x_px": cx, "y_px": cy, "matched": label, "source": "ocr", "matches": len(picks)}
+    if ocr_picks:
+        cx, cy, label, in_hdr = _rank_candidates(ocr_picks)
+        return {
+            "ok": True,
+            "x_px": cx,
+            "y_px": cy,
+            "matched": label,
+            "source": "ocr",
+            "matches": len(ocr_picks),
+            "in_header": in_hdr,
+        }
 
     # Collect helpful nearby candidates
     cands = [f"@{tx},{ty} {txt}" for tx, ty, txt in tokens[:15]]
@@ -556,9 +623,10 @@ def find_text_target(
 class ViewportLedger:
     """App-agnostic multi-screen OCR + keyframe ledger.
 
-    Automatically records crisp on-device OCR across every screen visited and every
-    scroll step, stitching overlapping frames in chronological/spatial order without
-    relying on low-resolution realtime models to memorize earlier screens or call `note`.
+    Automatically records crisp on-device OCR on settled views and scroll steps,
+    detecting and filtering static UI chrome (sidebars, headers, toolbars whose OCR
+    coordinates stay pinned across scrolls) while stitching scrolled content in
+    chronological order without app-specific layout assumptions.
     """
 
     def __init__(self, *, max_sections: int = 24, max_keyframes: int = 6):
@@ -589,34 +657,40 @@ class ViewportLedger:
         self._sections.append({
             "label": clean_label,
             "app": clean_app,
-            "entries": [],   # list[tuple[str, str]] -> (dedup_key, formatted_line)
+            "header": "",
+            "entries": [],     # list[tuple[str, str]] -> (dedup_key, formatted_line)
             "seen": set(),
+            "static_keys": set(),
+            "last_rows": [],   # list[tuple[float, float, str, str]] -> (avg_x, avg_y, key, joined_text)
             "screens": 0,
+            "scrolls": 0,
         })
         if len(self._sections) > self._max_sections:
             del self._sections[: len(self._sections) - self._max_sections]
 
     @staticmethod
-    def _format_entries(
+    def _parse_rows(
         ocr_lines: list[str],
         win_bounds: tuple[int, int, int, int] | None,
-    ) -> list[tuple[str, str]]:
-        """Format OCR rows with window-relative horizontal band ([L]/[C]/[R]) for layout clarity."""
-        out: list[tuple[str, str]] = []
+    ) -> list[tuple[float, float, str, str, str]]:
+        """Parse OCR lines into (avg_x, avg_y, dedup_key, formatted_line, raw_joined)."""
+        out: list[tuple[float, float, str, str, str]] = []
         wx1, wy1, wx2, wy2 = win_bounds if win_bounds is not None else (0, 0, 1000, 1000)
         ww = max(1, wx2 - wx1)
+        _ = (wy1, wy2)
         for raw_line in ocr_lines:
             toks = parse_ocr_lines([raw_line])
             if not toks:
                 continue
             avg_x = sum(t[0] for t in toks) / len(toks)
+            avg_y = sum(t[1] for t in toks) / len(toks)
             rel_x = (avg_x - wx1) / ww
             band = "L" if rel_x < 0.38 else ("C" if rel_x <= 0.68 else "R")
             joined = " | ".join(t[2] for t in toks)
             key = normalized(joined)
             if not key:
                 continue
-            out.append((key, f"[{band}] {joined}"))
+            out.append((avg_x, avg_y, key, f"[{band}] {joined}", joined))
         return out
 
     def record(
@@ -630,7 +704,7 @@ class ViewportLedger:
         section_label: str = "",
         new_section: bool = False,
     ) -> int:
-        """Record one observed screen. Returns number of newly captured unique lines."""
+        """Record one settled screen. Returns number of newly captured unique lines."""
         if not ocr_lines:
             return 0
         seq = int(frame.seq) if frame is not None else (self._last_seq + 1)
@@ -650,8 +724,50 @@ class ViewportLedger:
         if section_label and not sec["label"]:
             sec["label"] = " ".join(str(section_label).split())[:80]
 
-        formatted = self._format_entries(ocr_lines, win_bounds)
-        fresh = [(k, txt) for k, txt in formatted if k not in sec["seen"]]
+        wx1, wy1, wx2, wy2 = win_bounds if win_bounds is not None else (0, 0, 1000, 1000)
+        wh = max(1, wy2 - wy1)
+        rows = self._parse_rows(ocr_lines, win_bounds)
+        if not rows:
+            return 0
+
+        # Universal static-chrome detection across scrolls:
+        # Whenever a scroll genuinely moved pane content, any OCR row whose text stayed
+        # pinned at the exact same (x, y) position before & after the scroll is static chrome
+        # (sidebar, top header, toolbar, footer). Preserve top-strip header text as section
+        # metadata, and filter static chrome out of the scrolled content stream!
+        prev_rows = sec["last_rows"]
+        if scroll_dy != 0 and prev_rows:
+            pinned_keys: set[str] = set()
+            header_parts: list[str] = []
+            for ax, ay, k, _, raw_joined in rows:
+                stayed = any(
+                    pk == k and abs(ax - px) <= 14.0 and abs(ay - py) <= 12.0
+                    for px, py, pk, _ in prev_rows
+                )
+                if stayed:
+                    pinned_keys.add(k)
+                    rel_y = (ay - wy1) / wh
+                    if rel_y <= 0.14 and len(raw_joined) <= 80:
+                        header_parts.append(raw_joined)
+            moved_or_new = len(rows) - len(pinned_keys)
+            # Only classify pinned rows as static chrome if content actually moved
+            # (at least 2 moved/new rows and >= 20% of the visible rows changed/shifted).
+            if moved_or_new >= 2 and moved_or_new >= max(2, int(len(rows) * 0.20)):
+                sec["scrolls"] += 1
+                if pinned_keys:
+                    sec["static_keys"].update(pinned_keys)
+                    sec["entries"] = [(k, txt) for k, txt in sec["entries"] if k not in sec["static_keys"]]
+                if header_parts and not sec["header"]:
+                    sec["header"] = " / ".join(dict.fromkeys(header_parts))[:120]
+
+        sec["last_rows"] = [(ax, ay, k, raw_joined) for ax, ay, k, _, raw_joined in rows]
+
+        static_keys = sec["static_keys"]
+        fresh = [
+            (k, txt)
+            for _, _, k, txt, _ in rows
+            if k not in sec["seen"] and k not in static_keys
+        ]
         if fresh:
             for k, _ in fresh:
                 sec["seen"].add(k)
@@ -664,16 +780,14 @@ class ViewportLedger:
             sec["screens"] += 1
             self._total_screens += 1
             if frame is not None and frame.jpeg:
-                tag = sec["label"] or sec["app"] or f"view-{len(self._sections)}"
+                tag = sec["header"] or sec["label"] or sec["app"] or f"view-{len(self._sections)}"
                 self._keyframes.append((seq, tag, frame))
                 if len(self._keyframes) > self._max_keyframes * 2:
-                    # Keep first frame, evenly spaced middle frames, and latest frames
                     keep = [self._keyframes[0]]
                     tail = self._keyframes[1:]
                     step = max(1, len(tail) // (self._max_keyframes - 1))
                     keep.extend(tail[::step][: self._max_keyframes - 2])
                     keep.append(self._keyframes[-1])
-                    # Deduplicate by seq preserving order
                     dedup: list[tuple[int, str, Frame]] = []
                     seen_s: set[int] = set()
                     for item in keep:
@@ -688,7 +802,6 @@ class ViewportLedger:
             return []
         if len(self._keyframes) <= max_frames:
             return [f for _, _, f in self._keyframes]
-        # Pick first, evenly spaced middle, and last frame
         idxs = {0, len(self._keyframes) - 1}
         if max_frames > 2:
             span = len(self._keyframes) - 1
@@ -697,27 +810,63 @@ class ViewportLedger:
         return [self._keyframes[i][2] for i in sorted(idxs)[:max_frames]]
 
     def render_ledger(self, *, max_chars: int = 7500) -> str:
-        """Render complete stitched multi-screen OCR evidence for grounded synthesis."""
-        blocks: list[str] = []
-        used = 0
-        for idx, sec in enumerate(self._sections, 1):
-            if not sec["entries"]:
-                continue
+        """Render complete stitched multi-screen OCR evidence for grounded synthesis.
+
+        When sections exceed `max_chars`, prioritizes scrolled / most recent sections so
+        early transient navigation/search views never crowd out actual read content.
+        """
+        non_empty = [s for s in self._sections if s["entries"]]
+        if not non_empty:
+            return ""
+        # Format every non-empty section first
+        rendered: list[tuple[int, bool, str]] = []
+        for idx, sec in enumerate(non_empty, 1):
             hdr = f"=== View {idx}"
             if sec["app"]:
                 hdr += f" | App: {sec['app']}"
-            if sec["label"]:
+            if sec["header"]:
+                hdr += f" | Header: {sec['header']}"
+            elif sec["label"]:
                 hdr += f" | Target: {sec['label']}"
-            hdr += f" ({sec['screens']} screen(s), stitched earliest->latest) ==="
-            lines = [hdr] + [txt for _, txt in sec["entries"]]
-            block = "\n".join(lines)
-            if used + len(block) > max_chars:
-                rem = max_chars - used
+            chrome_note = ", static chrome filtered" if sec["static_keys"] else ""
+            hdr += f" ({sec['screens']} screen(s){chrome_note}, earliest->latest) ==="
+            block = "\n".join([hdr] + [txt for _, txt in sec["entries"]])
+            rendered.append((idx, sec["scrolls"] > 0, block))
+
+        total_len = sum(len(b) + 2 for _, _, b in rendered)
+        if total_len <= max_chars:
+            return "\n\n".join(b for _, _, b in rendered)
+
+        # Keep scrolled sections and latest views first when budget is tight
+        selected_idxs: set[int] = set()
+        used = 0
+        # Pass 1: scrolled sections from newest to oldest
+        for idx, is_scrolled, block in reversed(rendered):
+            if not is_scrolled:
+                continue
+            if used + len(block) + 2 <= max_chars or not selected_idxs:
+                selected_idxs.add(idx)
+                used += len(block) + 2
+        # Pass 2: remaining recent sections if room left
+        for idx, is_scrolled, block in reversed(rendered):
+            if idx in selected_idxs:
+                continue
+            if used + len(block) + 2 <= max_chars:
+                selected_idxs.add(idx)
+                used += len(block) + 2
+
+        blocks: list[str] = []
+        final_used = 0
+        for idx, _, block in rendered:
+            if idx not in selected_idxs:
+                continue
+            if final_used + len(block) > max_chars:
+                rem = max_chars - final_used
                 if rem > 240:
                     blocks.append(block[:rem] + "\n...[truncated]")
                 break
             blocks.append(block)
-            used += len(block) + 2
+            final_used += len(block) + 2
         return "\n\n".join(blocks)
 
     def render_brief(self, *, max_chars: int = 1600) -> str:

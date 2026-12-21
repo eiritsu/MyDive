@@ -33,6 +33,15 @@ class CommandFailure(RuntimeError):
     """A rejected or failed batch is terminal: never replay a partial action."""
 
 
+class InvalidCommandError(CommandFailure):
+    """Recoverable syntax/range error in a model-generated command line."""
+
+    def __init__(self, line: str, reason: str):
+        self.line = line
+        self.reason = reason
+        super().__init__(f"invalid command {line!r}: {reason}")
+
+
 class FocusDriftError(RuntimeError):
     """Recoverable delivery guard: foreground app drifted before an input command landed."""
 
@@ -115,7 +124,9 @@ class CheckedActions:
         self.last_pointer_px: tuple[int, int] | None = None
         self.last_pointer_action: str = ""
         self.last_resolved_target: str | None = None
+        self.last_target_in_header: bool = False
         self.last_clamped_note: str | None = None
+        self.last_coord_note: str | None = None
         self.last_scroll_dy: int = 0
         self.last_batch_verbs: list[str] = []
 
@@ -144,7 +155,9 @@ class CheckedActions:
 
         b = self.brain
         self.last_resolved_target = None
+        self.last_target_in_header = False
         self.last_clamped_note = None
+        self.last_coord_note = None
         self.last_scroll_dy = 0
         self.last_batch_verbs = []
         if b.cfg.guide or b.cfg.dry_run:
@@ -156,15 +169,26 @@ class CheckedActions:
         commands = []
         for i, line in enumerate(lines, 1):
             if not isinstance(line, str) or len(line) > 8192 or len(line.splitlines()) != 1 or "\n" in line or "\r" in line:
-                raise CommandFailure("指令格式错误。")
+                raise InvalidCommandError(str(line)[:120], "single-line command required")
             if space == NORM1000:
                 cmd = parse_line(line, width=GRID + 1, height=GRID + 1, index=i, elements=b.table)
                 if isinstance(cmd, Command):
                     cmd = grid_to_frame(cmd, frame.width, frame.height)
+                else:
+                    # Recover gracefully when a model echoes screenshot pixel coordinates (>1000)
+                    # from an external MCP caller or observe response instead of 0-1000 grid coords.
+                    px_cmd = parse_line(line, width=frame.width, height=frame.height, index=i, elements=b.table)
+                    if isinstance(px_cmd, Command) and px_cmd.verb in ("click", "double", "move", "scroll", "drag"):
+                        cmd = px_cmd
+                        self.last_coord_note = (
+                            f"Auto-interpreted out-of-grid coordinates in {line!r} as screenshot pixels "
+                            f"({frame.width}x{frame.height}); prefer 0-1000 normalized grid in future calls."
+                        )
             else:
                 cmd = parse_line(line, width=frame.width, height=frame.height, index=i, elements=b.table)
             if not isinstance(cmd, Command) or cmd.verb not in self.allowed:
-                raise CommandFailure("指令无效或不适合当前模式。")
+                reason = getattr(cmd, "reason", None) or "unsupported or malformed command"
+                raise InvalidCommandError(line, str(reason))
             if browser is not None:
                 if len(lines) != 1 or cmd.verb != "open":
                     raise CommandFailure("浏览器访问只接受单个网址。")
@@ -220,6 +244,7 @@ class CheckedActions:
                 matched = str(found.get("matched") or cmd.args.get("text") or "")
                 src = str(found.get("source") or "ocr")
                 self.last_resolved_target = f'"{matched}" ({src})'
+                self.last_target_in_header = bool(found.get("in_header"))
                 cnt = int(cmd.args.get("count") or 1)
                 btn = str(cmd.args.get("button") or "left")
                 raw_desc = f'click {tx} {ty}  # "{matched}"'

@@ -7,7 +7,7 @@ from contextlib import suppress
 from datetime import datetime
 
 from ..brain import RunResult
-from ..desktop_engine import CheckedActions, CommandFailure, FocusDriftError, TargetNotFoundError
+from ..desktop_engine import CheckedActions, CommandFailure, FocusDriftError, InvalidCommandError, TargetNotFoundError
 from ..platforms import local_platform
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent
@@ -119,8 +119,9 @@ Core operating principles (universal across all apps):
    - If any unexpected preview, modal, or popup opens, press `escape` immediately to close it.
    - Check `ocr_diff` and the updated screenshot after each scroll; stop scrolling once your goal condition is satisfied or `ocr_diff.changed` is `false`.
 5. **Search/filter verification & thorough deliverables**:
-   - Typing into a search box only filters results—always select the matching result and verify the opened header/title matches the requested target before reading or acting.
-   - MyDive automatically records and stitches exact on-device OCR across every screen you visit and scroll into a persistent multi-screen ledger (you may still use `note(todo_items=...)` to track multi-item checklists).
+   - If the requested item/tab/chat is ALREADY open in the active window header, do NOT search or click it again—read or scroll directly. If it is ALREADY visible in a list on screen, `click "visible text"` directly instead of opening Search.
+   - Typing into a search box only filters results—select the matching result or press `return`, then inspect the updated screenshot/OCR; once the active header matches the target, do NOT click the target name again!
+   - MyDive automatically records and stitches exact on-device OCR across every settled screen you visit and scroll into a persistent multi-screen ledger (filtering out static sidebars/toolbars automatically).
    - Full-window `OCR text` is attached automatically with every screen; do NOT spam `inspect`.
    - For read/check/search/summarize goals, NEVER end with a bare "已打开/已查看"—return concrete grounded findings in `finish(status="done", summary="...")`.
    - Never send messages, delete files, pay, or quit apps unless explicitly requested by the user.
@@ -285,18 +286,6 @@ class DesktopSession:
                 action=self.actions.last_pointer_action or "click",
             )
         if ocr_lines:
-            self.ledger.record(
-                frame,
-                ocr_lines,
-                frontmost_app=str(front or ""),
-                win_bounds=win_info["bounds_norm1000"] if win_info is not None else None,
-                scroll_dy=self._pending_ledger_scroll_dy,
-                section_label=self._pending_ledger_label,
-                new_section=self._pending_ledger_new_section,
-            )
-            self._pending_ledger_scroll_dy = 0
-            self._pending_ledger_new_section = False
-            self._pending_ledger_label = ""
             note += f"\nOCR text ({ocr_scope}, exact text & @x,y in 0-1000 grid):\n" + "\n".join(ocr_lines)
         ok = await self.backend.send_frame(frame_to_send, note)
         if not ok:
@@ -306,6 +295,33 @@ class DesktopSession:
         self.frames += 1
         async with self.fresh:
             self.fresh.notify_all()
+
+    def _record_settled_ledger(
+        self,
+        frame: Frame | None,
+        ocr_lines: list[str] | None,
+        *,
+        scroll_dy: int = 0,
+        section_label: str = "",
+        new_section: bool = False,
+    ) -> None:
+        """Record ONLY settled screens (initial view + post-action views) into ViewportLedger."""
+        if not ocr_lines:
+            return
+        win_info = self._front_win_info
+        front = (win_info or {}).get("owner") or ""
+        if not front:
+            with suppress(Exception):
+                front = self.brain.frontmost_app() or ""
+        self.ledger.record(
+            frame,
+            ocr_lines,
+            frontmost_app=str(front),
+            win_bounds=win_info["bounds_norm1000"] if win_info is not None else None,
+            scroll_dy=scroll_dy,
+            section_label=section_label,
+            new_section=new_section,
+        )
 
     async def pump(self):
         interval = 1.0 / self.backend.max_fps
@@ -491,6 +507,20 @@ class DesktopSession:
             }
             await self._finish_tool_result(ev.call_id, ev.name, payload)
             return
+        except InvalidCommandError as ice:
+            payload = {
+                "posted": self.actions.count - start,
+                "changed_after_post": False,
+                "screen": self.sent.seq if self.sent else 0,
+                "invalid_command": (
+                    f"Rejected command {ice.line!r}: {ice.reason}. "
+                    "Use 0-1000 normalized grid coordinates inside Frontmost window bounds (or `click \"visible text\"`) and retry."
+                ),
+                **self._scratchpad_fields(),
+                **self._time_budget_fields(),
+            }
+            await self._finish_tool_result(ev.call_id, ev.name, payload)
+            return
         posted = self.actions.count - start
         if posted > 0:
             verbs = self.actions.last_batch_verbs
@@ -502,6 +532,7 @@ class DesktopSession:
                 self._pending_ledger_new_section = False
                 self._pending_ledger_scroll_dy = self.actions.last_scroll_dy
         if posted > 0 and isinstance(lines, list):
+            has_click_like = False
             for raw_l in lines:
                 if not isinstance(raw_l, str):
                     continue
@@ -512,15 +543,18 @@ class DesktopSession:
                     ll.startswith("press ") and any(k in ll for k in ("return", "enter", "escape"))
                 ):
                     self._typed_without_select = False
-                if ll.startswith("click "):
-                    parts = ll.split()
-                    if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
-                        pt = (int(parts[1]), int(parts[2]))
-                        if any(abs(pt[0] - vx) <= 28 and abs(pt[1] - vy) <= 28 for vx, vy in self._visited_clicks):
-                            revisited_click_pt = pt
-                        else:
-                            self._visited_clicks.append(pt)
-                            del self._visited_clicks[:-20]
+                if ll.startswith(("click ", "click_text ")):
+                    has_click_like = True
+            if has_click_like and self.actions.last_pointer_px is not None and frame is not None and frame.width > 0 and frame.height > 0:
+                pt = (
+                    max(0, min(1000, round(self.actions.last_pointer_px[0] * 1000.0 / frame.width))),
+                    max(0, min(1000, round(self.actions.last_pointer_px[1] * 1000.0 / frame.height))),
+                )
+                if any(abs(pt[0] - vx) <= 28 and abs(pt[1] - vy) <= 28 for vx, vy in self._visited_clicks):
+                    revisited_click_pt = pt
+                else:
+                    self._visited_clicks.append(pt)
+                    del self._visited_clicks[:-20]
         done_if_ok = bool(ev.args.get("done_if_ok"))
         done_summary = str(ev.args.get("summary") or "").strip()
         if done_if_ok and posted > 0 and not self.brain._stopping():
@@ -588,8 +622,15 @@ class DesktopSession:
             payload["frontmost_app"] = front_after
         if self.actions.last_resolved_target:
             payload["clicked_target"] = self.actions.last_resolved_target
+        if self.actions.last_target_in_header:
+            payload["header_note"] = (
+                "The clicked text is in the top header bar of the active window—this view is ALREADY open. "
+                "Do NOT click the title again; read the visible OCR or scroll the content area directly."
+            )
         if self.actions.last_clamped_note:
             payload["scroll_clamped"] = self.actions.last_clamped_note
+        if self.actions.last_coord_note:
+            payload["coord_note"] = self.actions.last_coord_note
         if self.brain.cfg.background:
             tpid = getattr(self.brain.executor.backend, "target_pid", None)
             if tpid:
@@ -645,6 +686,18 @@ class DesktopSession:
                     "if it IS already over the scrollable content, this pane has reached its top/bottom edge—stop scrolling in this direction."
                 )
         self._prev_ocr_lines = cur_ocr or prev_ocr_snapshot
+        # Record ONLY this settled post-action view into ViewportLedger (never transient pump frames)
+        if posted > 0 and cur_ocr:
+            self._record_settled_ledger(
+                self.sent,
+                cur_ocr,
+                scroll_dy=self._pending_ledger_scroll_dy,
+                section_label=self._pending_ledger_label,
+                new_section=self._pending_ledger_new_section,
+            )
+            self._pending_ledger_scroll_dy = 0
+            self._pending_ledger_new_section = False
+            self._pending_ledger_label = ""
         if self.ledger.screen_count >= 1:
             payload["captured_screens"] = self.ledger.screen_count
         payload.update(self._scratchpad_fields())
@@ -923,6 +976,8 @@ class DesktopSession:
             await self.backend.connect(instructions, tools)
             self.check()
             await self.send(self.ring.newest() or frame)
+            if self._ocr_cache and self._ocr_cache[1]:
+                self._record_settled_ledger(self.sent, self._ocr_cache[1], new_section=True)
             self.check()
             history = f"Prior turns:\n{context[-1500:]}\n\n" if context else ""
             from ..act.executor import match_installed_apps_for_text
