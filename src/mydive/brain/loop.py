@@ -2254,7 +2254,46 @@ class Brain:
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
     def frontmost_app(self) -> str | None:
-        """The frontmost app's name, when the client reports it (None: unknown)."""
+        """The current frontmost OS application's name (fast in-process query, <1ms)."""
+        if sys.platform == "darwin":
+            try:
+                from AppKit import NSWorkspace
+
+                app = NSWorkspace.sharedWorkspace().frontmostApplication()
+                if app is not None:
+                    name = str(app.localizedName() or "").strip()
+                    bid = str(app.bundleIdentifier() or "").strip()
+                    return name or bid or None
+            except Exception:
+                return None
+        elif sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                kernel32 = ctypes.windll.kernel32
+                hwnd = user32.GetForegroundWindow()
+                if not hwnd:
+                    return None
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if not pid.value:
+                    return None
+                hproc = kernel32.OpenProcess(0x1000, False, pid.value)
+                if not hproc:
+                    return None
+                try:
+                    buf = ctypes.create_unicode_buffer(512)
+                    size = wintypes.DWORD(len(buf))
+                    if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                        stem = os.path.splitext(os.path.basename(buf.value))[0].strip()
+                        if stem:
+                            return stem
+                finally:
+                    kernel32.CloseHandle(hproc)
+            except Exception:
+                return None
         return None
 
     def clicks_keep_app(self) -> bool:

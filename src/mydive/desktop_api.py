@@ -307,6 +307,7 @@ class DesktopRuntime:
         self._confirm_lock = threading.Lock()
         self.session_context: list[dict[str, Any]] = []
         self.last_interrupted: dict[str, Any] | None = None
+        self._mcp_waiters: dict[str, tuple[queue.Queue, dict[str, Any] | None, str]] = {}
         self.agent_cursor: dict[str, Any] = {"visible": False, "x": 0.0, "y": 0.0, "action": "hide", "label": "", "seq": 0}
 
     def stop_speak(self) -> None:
@@ -1285,6 +1286,7 @@ class DesktopRuntime:
             mode = args.get("mode") or settings.get("mode") or "drive"
             raw_to = int(args.get("timeout_s") or 0)
             timeout_s = max(10, min(3600, raw_to)) if raw_to > 0 else 0
+            poll_window_s = max(10, min(55, int(args.get("poll_window_s") or 46)))
             include_shot = bool(args.get("include_screenshot", False))
             replace = bool(args.get("replace", False))
             return_focus = bool(args.get("return_focus", True))
@@ -1306,16 +1308,46 @@ class DesktopRuntime:
                 task = self.start_task(text, mode=str(mode), display=disp_idx,
                                        delegated=True, reply=result,
                                        timeout_s=(timeout_s if timeout_s > 0 else None))
-                worker = (self._controls.get(task["id"]) or {}).get("worker")
+                tid = task["id"]
+                self._mcp_waiters[tid] = (result, caller_focus, text)
+                if len(self._mcp_waiters) > 16:
+                    for old_k in list(self._mcp_waiters.keys())[:-16]:
+                        self._mcp_waiters.pop(old_k, None)
+                worker = (self._controls.get(tid) or {}).get("worker")
+            wait_cap = timeout_s if timeout_s > 0 else poll_window_s
             timed_out = False
+            still_running = False
             try:
-                summary, failed, turns = result.get(timeout=timeout_s) if timeout_s > 0 else result.get()
+                summary, failed, turns = result.get(timeout=wait_cap)
             except queue.Empty:
+                if timeout_s <= 0:
+                    # Goal-driven mode: stay safely under the MCP host's 60s tool timeout
+                    # WITHOUT killing the running task — let the host continue via mydive_wait(task_id).
+                    still_running = True
+                    with self.lock:
+                        live_task = self.active_tasks.get(tid) or next((r for r in self.recent if r["id"] == tid), task)
+                        live_notes = list((live_task or {}).get("notes") or [])
+                        raw_steps = [s["text"] for s in (live_task or {}).get("steps", []) if s.get("text")]
+                        turns = len(self.session_context)
+                    clean_steps = [s for s in raw_steps if not s.startswith(("turn ", "gate:", "interrupted:", "posted:"))][-12:]
+                    return {
+                        "task_id": tid,
+                        "mode": task["mode"],
+                        "status": "in_progress",
+                        "ok": True,
+                        "running": True,
+                        "summary": f"任务仍在自主执行中（已耗时约 {wait_cap}s，已记录 {len(live_notes)} 项要点），请调用 mydive_wait(task_id=\"{tid}\") 继续等待直至目标完成。",
+                        "notes": live_notes,
+                        "steps": clean_steps,
+                        "session_turns": turns,
+                        "next_action": f"Call mydive_wait(task_id='{tid}') to continue waiting until the task finishes.",
+                    }
                 timed_out = True
                 with self.lock:
-                    worker = (self._controls.get(task["id"]) or {}).get("worker") or worker
-                    partial_notes = list((self.active_tasks.get(task["id"]) or {}).get("notes") or [])
-                    self.stop_task(task["id"])
+                    worker = (self._controls.get(tid) or {}).get("worker") or worker
+                    partial_notes = list((self.active_tasks.get(tid) or {}).get("notes") or [])
+                    self.stop_task(tid)
+                    self._mcp_waiters.pop(tid, None)
                     if partial_notes:
                         lines = [f"- {k}：{v}" for k, v in partial_notes]
                         summary = f"接近超时（{timeout_s}s）已收口，已采集的要点如下：\n" + "\n".join(lines)
@@ -1326,10 +1358,12 @@ class DesktopRuntime:
                 if worker is not None:
                     worker.join(timeout=3)
             else:
+                with self.lock:
+                    self._mcp_waiters.pop(tid, None)
                 if task["route"] != "realtime" and worker is not None:
                     worker.join(timeout=1)
             with self.lock:
-                done_task = next((r for r in self.recent if r["id"] == task["id"]), None)
+                done_task = next((r for r in self.recent if r["id"] == tid), None)
             raw_steps = [s["text"] for s in (done_task or {}).get("steps", []) if s.get("text")]
             clean_steps = [
                 s
@@ -1360,7 +1394,7 @@ class DesktopRuntime:
                 ok = not failed
                 summary = summary or "任务已执行完成。"
             out: dict[str, Any] = {
-                "task_id": task["id"],
+                "task_id": tid,
                 "mode": task["mode"],
                 "status": status,
                 "ok": ok,
@@ -1368,6 +1402,8 @@ class DesktopRuntime:
                 "steps": clean_steps,
                 "session_turns": turns,
             }
+            if done_task and done_task.get("notes"):
+                out["notes"] = list(done_task["notes"])
             if task.get("intent"):
                 out["intent"] = task["intent"]
             if include_shot:
@@ -1381,7 +1417,114 @@ class DesktopRuntime:
             pure_launch = task.get("route") == "instant" and bool(
                 re.fullmatch(r"(打开|启动|切换到?|open|launch)\s+[\w\u4e00-\u9fff ._-]+", text, re.I)
             )
-            if return_focus and caller_focus and not pure_launch:
+            if return_focus and caller_focus and not pure_launch and not still_running:
+                out["focus_restored"] = self._restore_caller_focus(caller_focus)
+            return out
+
+        if op == "wait_task":
+            tid = str(args.get("task_id") or "").strip()
+            poll_window_s = max(5, min(55, int(args.get("poll_window_s") or 46)))
+            include_shot = bool(args.get("include_screenshot", False))
+            return_focus = bool(args.get("return_focus", True))
+            with self.lock:
+                if not tid:
+                    tid = next(iter(self.active_tasks.keys()), "") or (self.recent[0]["id"] if self.recent else "")
+                waiter_entry = self._mcp_waiters.get(tid)
+                done_task = next((r for r in self.recent if r["id"] == tid), None)
+                active_task = self.active_tasks.get(tid)
+                turns = len(self.session_context)
+            if not tid or (done_task is None and active_task is None and waiter_entry is None):
+                return {"ok": False, "status": "not_found", "error": f"未找到任务 {tid!r}。"}
+
+            caller_focus = waiter_entry[1] if waiter_entry else None
+            summary = ""
+            failed = False
+            if done_task is not None and active_task is None:
+                summary = str(done_task.get("final_summary") or self.answer or "")
+                failed = bool(done_task.get("failed", done_task.get("state") in ("stopped", "error")))
+                with self.lock:
+                    self._mcp_waiters.pop(tid, None)
+            elif waiter_entry is not None:
+                q_wait = waiter_entry[0]
+                try:
+                    summary, failed, turns = q_wait.get(timeout=poll_window_s)
+                except queue.Empty:
+                    with self.lock:
+                        live_task = self.active_tasks.get(tid) or next((r for r in self.recent if r["id"] == tid), None)
+                        live_notes = list((live_task or {}).get("notes") or [])
+                        raw_steps = [s["text"] for s in (live_task or {}).get("steps", []) if s.get("text")]
+                        is_still_active = tid in self.active_tasks
+                        turns = len(self.session_context)
+                    if is_still_active:
+                        clean_steps = [s for s in raw_steps if not s.startswith(("turn ", "gate:", "interrupted:", "posted:"))][-12:]
+                        return {
+                            "task_id": tid,
+                            "status": "in_progress",
+                            "ok": True,
+                            "running": True,
+                            "summary": f"任务仍在执行中（已记录 {len(live_notes)} 项要点），请继续调用 mydive_wait(task_id=\"{tid}\")。",
+                            "notes": live_notes,
+                            "steps": clean_steps,
+                            "session_turns": turns,
+                            "next_action": f"Call mydive_wait(task_id='{tid}') to continue waiting.",
+                        }
+                    done_task = live_task
+                    summary = str((done_task or {}).get("final_summary") or self.answer or "")
+                    failed = bool((done_task or {}).get("failed", False))
+                with self.lock:
+                    self._mcp_waiters.pop(tid, None)
+                    done_task = next((r for r in self.recent if r["id"] == tid), done_task)
+            else:
+                # Fallback poll when no reply queue was stored
+                deadline = time.time() + poll_window_s
+                while time.time() < deadline:
+                    with self.lock:
+                        if tid not in self.active_tasks:
+                            done_task = next((r for r in self.recent if r["id"] == tid), None)
+                            break
+                    time.sleep(0.4)
+                with self.lock:
+                    if tid in self.active_tasks:
+                        live_task = self.active_tasks[tid]
+                        live_notes = list(live_task.get("notes") or [])
+                        raw_steps = [s["text"] for s in live_task.get("steps", []) if s.get("text")]
+                        clean_steps = [s for s in raw_steps if not s.startswith(("turn ", "gate:", "interrupted:", "posted:"))][-12:]
+                        return {
+                            "task_id": tid,
+                            "status": "in_progress",
+                            "ok": True,
+                            "running": True,
+                            "summary": f"任务仍在执行中（已记录 {len(live_notes)} 项要点），请继续调用 mydive_wait(task_id=\"{tid}\")。",
+                            "notes": live_notes,
+                            "steps": clean_steps,
+                            "session_turns": len(self.session_context),
+                            "next_action": f"Call mydive_wait(task_id='{tid}') to continue waiting.",
+                        }
+                summary = str((done_task or {}).get("final_summary") or self.answer or "")
+                failed = bool((done_task or {}).get("failed", False))
+
+            raw_steps = [s["text"] for s in (done_task or {}).get("steps", []) if s.get("text")]
+            clean_steps = [s for s in raw_steps if not s.startswith(("turn ", "gate:", "interrupted:", "posted:"))][-12:]
+            state = (done_task or {}).get("state") or ("error" if failed else "done")
+            ok = not failed and state not in ("stopped", "error", "asked", "unverified")
+            out = {
+                "task_id": tid,
+                "mode": (done_task or {}).get("mode", "drive"),
+                "status": state,
+                "ok": ok,
+                "summary": summary or ("任务已停止（未完成）。" if state == "stopped" else "任务已执行完成。"),
+                "steps": clean_steps,
+                "session_turns": turns,
+            }
+            if done_task and done_task.get("notes"):
+                out["notes"] = list(done_task["notes"])
+            if include_shot:
+                try:
+                    obs = self.mcp_rpc("observe", {})
+                    out["jpeg"] = obs.get("jpeg")
+                except Exception:
+                    pass
+            if return_focus and caller_focus:
                 out["focus_restored"] = self._restore_caller_focus(caller_focus)
             return out
 
@@ -1737,6 +1880,8 @@ class DesktopRuntime:
                 }
             else:
                 self.last_interrupted = None
+            task["final_summary"] = summary
+            task["failed"] = failed
             self.answer = summary
             self.answer_is_error = failed
             self._drain_queue_locked()

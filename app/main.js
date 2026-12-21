@@ -419,6 +419,8 @@ function createOverlay() {
   });
   overlayWin.setIgnoreMouseEvents(true);
   overlayWin.setAlwaysOnTop(true, "screen-saver");
+  // Exclude the cursor-following status pill from screen captures so it never blocks or pollutes OCR
+  try { overlayWin.setContentProtection(true); } catch {}
   overlayWin.loadFile(path.join(__dirname, "renderer", "overlay.html"));
 }
 

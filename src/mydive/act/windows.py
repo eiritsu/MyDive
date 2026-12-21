@@ -346,13 +346,44 @@ class WindowsBackend:
                 self._buttons_down.discard(e.button)
                 inputs.append(_mouse_input(BUTTON_UP[e.button]))
             elif e.kind == "scroll":
-                # OSEvent scroll deltas are CGEvent line units: vertical negative
-                # = down (Windows wheel negative = down), horizontal positive =
-                # left (Windows HWHEEL positive = right).
-                if e.dy:
-                    inputs.append(_mouse_input(MOUSEEVENTF_WHEEL, data=e.dy * WHEEL_DELTA))
-                if e.dx:
-                    inputs.append(_mouse_input(MOUSEEVENTF_HWHEEL, data=-e.dx * WHEEL_DELTA))
+                # Smooth eased multi-tick wheel scrolling (~90-110ms) so chats and web pages glide smoothly
+                # and hit-testing completes reliably before virtual-cursor restore.
+                import math
+
+                if inputs:
+                    self._dispatch(inputs)
+                    inputs = []
+                    time.sleep(0.010)
+                total_y = int(e.dy * WHEEL_DELTA) if e.dy else 0
+                total_x = int(-e.dx * WHEEL_DELTA) if e.dx else 0
+                steps = max(4, min(8, max(abs(e.dy), abs(e.dx)) + 2))
+                weights = [math.sin(math.pi * (i + 0.5) / steps) for i in range(steps)]
+                wsum = sum(weights) or 1.0
+
+                def _split_w(total: int) -> list[int]:
+                    if not total:
+                        return [0] * steps
+                    ints = [int(round(total * w / wsum)) for w in weights]
+                    diff = total - sum(ints)
+                    if diff:
+                        ints[steps // 2] += diff
+                    return ints
+
+                wy = _split_w(total_y)
+                wx = _split_w(total_x)
+                for idx in range(steps):
+                    tick: list[INPUT] = []
+                    if wy[idx]:
+                        tick.append(_mouse_input(MOUSEEVENTF_WHEEL, data=wy[idx]))
+                    if wx[idx]:
+                        tick.append(_mouse_input(MOUSEEVENTF_HWHEEL, data=wx[idx]))
+                    if tick:
+                        self._dispatch(tick)
+                        if idx < steps - 1:
+                            time.sleep(0.011)
+                if self.virtual_cursor:
+                    time.sleep(0.020)
+                return
             self._dispatch(inputs)
             return
         if e.kind in {"key_down", "key_up"}:

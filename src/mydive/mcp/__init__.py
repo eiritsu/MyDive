@@ -116,9 +116,10 @@ class Bridge:
 
         port = int(os.getenv("MYDIVE_BRIDGE_PORT", "8766"))
         url = f"http://127.0.0.1:{port}/api/mcp/rpc"
-        if op == "execute_task":
+        if op in ("execute_task", "wait_task"):
             raw_to = int(args.get("timeout_s") or 0)
-            req_timeout: float | None = (float(raw_to) + 15.0) if raw_to > 0 else None
+            poll_w = int(args.get("poll_window_s") or 46)
+            req_timeout: float | None = float(raw_to + 15) if raw_to > 0 else float(poll_w + 15)
         else:
             req_timeout = 30.0
         try:
@@ -228,8 +229,8 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
             return_focus: bool = True,
         ):
             """Delegate a desktop task to MyDive's semantic agent to understand intent, execute autonomously until the goal is achieved, and return grounded visual/OCR findings.
-            Default timeout_s=0 runs to goal completion with no artificial time cutoff (guarded by loop/stall detection and user stop); pass a positive timeout_s only if you explicitly want a hard time cap. display=1 targets the main display (matching mydive_observe).
-            return_focus=True automatically restores focus back to the caller app (e.g. DSH) after the task completes.
+            Default timeout_s=0 runs to goal completion with no artificial time cutoff: if a long task is still running at ~46s, this call returns status="in_progress" with task_id and live notes (WITHOUT stopping the task) so you stay safely under 60s MCP client timeouts—simply call mydive_wait(task_id=...) to continue waiting until completion!
+            display=1 targets the main display (matching mydive_observe). return_focus=True automatically restores focus back to the caller app (e.g. DSH) once the task finishes.
             For a single known click/key/type step, prefer mydive_act (~20ms, no LLM); for read-only screen checks, prefer mydive_observe (~250ms, no LLM)."""
             try:
                 res = await bridge.call(
@@ -237,6 +238,7 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
                     text=task,
                     mode=mode,
                     timeout_s=timeout_s,
+                    poll_window_s=46,
                     include_screenshot=include_screenshot,
                     replace=replace,
                     display=display,
@@ -248,6 +250,32 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
                 except Exception:
                     pass
                 raise
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+            jpeg = res.pop("jpeg", None) if isinstance(res, dict) else None
+            if jpeg:
+                return [
+                    TextContent(type="text", text=json.dumps(res, ensure_ascii=False)),
+                    ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+                ]
+            return res
+
+        @m.tool()
+        async def mydive_wait(
+            task_id: str,
+            poll_window_s: int = 46,
+            include_screenshot: bool = False,
+            return_focus: bool = True,
+        ):
+            """Continue waiting for an already-running MyDive task returned with status="in_progress" until it finishes (returns status="in_progress" again if still running after poll_window_s, never killing the task)."""
+            try:
+                res = await bridge.call(
+                    "wait_task",
+                    task_id=task_id,
+                    poll_window_s=poll_window_s,
+                    include_screenshot=include_screenshot,
+                    return_focus=return_focus,
+                )
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
             jpeg = res.pop("jpeg", None) if isinstance(res, dict) else None

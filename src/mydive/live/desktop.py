@@ -86,11 +86,16 @@ HEADLESS = ToolSpec(
 )
 NOTE = ToolSpec(
     "note",
-    "Record a concise factual finding into your persistent task scratchpad (0ms, no GUI action). Use this in multi-chat or multi-page inspection tasks right after reading each chat/page so you never forget what you already checked or revisit the same item.",
+    "Record a concise factual finding into your persistent task scratchpad (0ms, no GUI action) and/or register `todo_items` (list of all today chats/pages to visit so `remaining_items` tracks what is left and nothing is skipped).",
     {"type": "object", "properties": {
-        "item": {"type": "string", "description": "Short name of the chat, contact, tab, or section just checked (e.g. '陆文龙' or '杨总炒股群')."},
-        "finding": {"type": "string", "description": "Concise factual takeaway with timestamps/key points."},
-    }, "required": ["item", "finding"]},
+        "item": {"type": "string", "description": "Short name of the chat, contact, tab, or section just checked (e.g. '陆文龙' or '杨总炒股群'). Optional when only setting todo_items."},
+        "finding": {"type": "string", "description": "Concise factual takeaway with specific senders, timestamps, and key points."},
+        "todo_items": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional full ordered list of today's chats/items visible in the sidebar so the harness tracks `remaining_items` top-to-bottom without skipping rows.",
+        },
+    }},
 )
 FINISH = ToolSpec(
     "finish",
@@ -116,11 +121,11 @@ CRITICAL split-pane messaging/mail app rules (WeChat, Feishu/Lark, DingTalk, Sla
 - NEVER read messages from a different open chat and attribute them to the requested target chat! If the right-hand header does not match (or was clipped out of your inspect crop), check the header or click the matching search result first.
 - **Check earlier messages from today by scrolling UP the right-hand chat pane**: Inside a chat when checking today's messages, look at the timestamps in the right-hand pane. If the topmost visible message is still from today (no `昨天` / earlier date divider visible above it) and the chat is active, scroll UP (`scroll X Y 0 -8`, with X,Y inside the right message pane) 1–2 times to read earlier messages from today before moving on!
 - **Today's multi-chat overview (unless caller explicitly forbids iterating chats)**:
-  1. Read the automatically attached `OCR text` of the left conversation list (with timestamps & `@x,y` coords) to find **ALL** conversations updated today (`HH:MM` or `刚刚`, excluding `昨天` / older dates).
-  2. Walk through **ALL** today's real contacts and group chats **strictly top-to-bottom** (deprioritize/skip promotional official accounts like `公众号` / `服务号` / `订阅号` / `微信支付` unless the user specifically asked for them). If the bottom visible chat on the left sidebar is still from today (`HH:MM`), scroll DOWN the left sidebar (`scroll X Y 0 8`) once to inspect the rest of today's chats!
-  3. **Fast 1-turn-per-chat pipeline**: Because full-window `OCR text` is already attached automatically after every `click` / `scroll`, you usually do NOT need an extra `inspect` call—read the attached `OCR text` directly! Call `note(item, finding)` for the chat you just read AND `act(click ...)` for the next unvisited chat in the **SAME turn** (ONE chat click per `act` batch, no redundant `wait 700`, NEVER revisit an already-checked chat).
-  4. **Concrete details, not vague filler**: In `note` and `finish`, extract **specific facts**—who said what, key topics/decisions/numbers/links, timestamps, and pending questions/action items (NEVER write vague filler like "包含聊天内容" or "有消息"). If the topmost visible message in the right pane is still from today (no `昨天` / older date divider above it), scroll UP the right pane (`scroll X Y 0 -8`) 1–2 times first so earlier today messages are captured!
-  5. Only call `finish(status="done", summary="...")` AFTER all today's personal and group chats have been thoroughly checked (never stop halfway through today's list unless explicitly limited), returning a crisp, thorough per-chat briefing (`今日聊天要点（截至 HH:MM）`: one detailed bullet per contact/group).
+  1. Read the automatically attached `OCR text` of the left conversation list (with timestamps & `@x,y` coords) to find **ALL** conversations updated today (`HH:MM` or `刚刚`, excluding `昨天` / older dates), and register them in order via `note(todo_items=[...])` so `remaining_items` tracks every chat top-to-bottom without skipping rows!
+  2. Walk through **ALL** today's real contacts and group chats **strictly top-to-bottom** (deprioritize/skip promotional official accounts like `公众号` / `服务号` / `订阅号` / `微信支付` unless the user specifically asked for them). If the bottom visible chat on the left sidebar is still from today (`HH:MM`), scroll DOWN the left sidebar (`scroll X Y 0 8`) once and append any new today chats to `todo_items`!
+  3. **Fast 1-turn-per-chat pipeline**: Full-window `OCR text` is ALREADY attached automatically after every `click` / `scroll`—do NOT call redundant `inspect` when `OCR text` already shows the messages! Call `note(item, finding)` for the chat you just read AND `act(click ...)` for the next chat in `remaining_items` in the **SAME turn** (ONE chat click per `act` batch, no redundant `wait 700`, NEVER revisit an already-checked chat).
+  4. **Concrete details + right-pane scroll**: In `note` and `finish`, extract **specific facts**—who said what, key topics/decisions/numbers/links, timestamps, and pending questions/action items (NEVER write vague filler like "包含聊天内容" or "有消息"). If the topmost visible message in the right pane is still from today (no `昨天` / older date divider above it), scroll UP the right pane (`scroll X Y 0 -8`) 1–2 times first so earlier today messages are captured!
+  5. Only call `finish(status="done", summary="...")` AFTER `remaining_items` is empty and all today's personal and group chats have been thoroughly checked (never stop halfway through today's list unless explicitly limited), returning a crisp, thorough per-chat briefing (`今日聊天要点（截至 HH:MM）`: one detailed bullet per contact/group).
 After submitting (press return, clicking a button, or open), NEVER repeat the same click/submit/navigation while the page is loading or already showing results; call finish immediately once the goal is visibly achieved.
 For read-only observation, chat/email inspection, web search, or Q&A tasks: understand the user's real goal (follow any `Semantic intent` / `Deliverable` notes in context), read the actual visible content via screenshot + `inspect`/OCR or `browser("read")`, and call `finish(status="done", summary="...")` with concrete extracted findings—NEVER end with a bare "已打开/已查看/已搜索".
 For a deterministic single-batch GUI task, you MAY set done_if_ok=true and summary="..." inside act to complete immediately without an extra round trip.
@@ -177,12 +182,22 @@ class DesktopSession:
         self._typed_without_select = False
         self._visited_clicks: list[tuple[int, int]] = []
         self._notes: list[tuple[str, str]] = []
+        self._todo_items: list[str] = []
         self._started_at: float = 0.0
 
     def _scratchpad_fields(self) -> dict:
-        if not self._notes:
-            return {}
-        return {"checked_items": [item for item, _ in self._notes[-12:]]}
+        out: dict = {}
+        checked = [item for item, _ in self._notes]
+        if checked:
+            out["checked_items"] = checked[-16:]
+        if self._todo_items:
+            checked_low = [c.lower() for c in checked]
+            rem = [
+                t for t in self._todo_items
+                if not any(t.lower() in cl or cl in t.lower() for cl in checked_low)
+            ]
+            out["remaining_items"] = rem[:16]
+        return out
 
     def _time_budget_fields(self) -> dict:
         max_s = float(getattr(self.brain.cfg, "max_seconds", 0.0) or 0.0)
@@ -383,6 +398,13 @@ class DesktopSession:
             # never hides screen updates that already landed during the wait!
             changed = await self.ring.wait_change_after(batch_start_t, self.brain.cfg.app_response_timeout_s)
             low_check = [l.strip().lower() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and not l.strip().lower().startswith("wait ")]
+            if low_check:
+                self.brain._log(
+                    "desktop_action_settle",
+                    batch=self.actions.batch,
+                    verb=low_check[0].split()[0],
+                    changed=changed is not None,
+                )
             if low_check and all(x.startswith("scroll ") for x in low_check):
                 if changed is None:
                     self._stalled_scrolls += 1
@@ -634,6 +656,12 @@ class DesktopSession:
                         raise CommandFailure(f"已达到单任务步数上限（{max_batches} 批），可点击「继续执行」接着完成。")
                     self.ids.add(ev.call_id)
                     if ev.name == "note":
+                        raw_todos = ev.args.get("todo_items")
+                        if isinstance(raw_todos, list):
+                            for raw_t in raw_todos[:24]:
+                                ts = str(raw_t or "").strip()[:60]
+                                if ts and ts not in self._todo_items:
+                                    self._todo_items.append(ts)
                         item = str(ev.args.get("item") or "").strip()[:80]
                         finding = str(ev.args.get("finding") or "").strip()[:500]
                         if item and finding:
@@ -643,6 +671,8 @@ class DesktopSession:
                             if hasattr(self.brain, "task_notes") and isinstance(self.brain.task_notes, list):
                                 self.brain.task_notes[:] = list(self._notes)
                             self.brain.print(f"记录要点：{item}")
+                        elif isinstance(raw_todos, list) and raw_todos:
+                            self.brain.print(f"巡检清单：{len(self._todo_items)} 项")
                         self._pending_calls += 1
                         note_payload = {"ok": True, "recorded": len(self._notes), **self._scratchpad_fields(), **self._time_budget_fields()}
                         self.headless_jobs.add(asyncio.create_task(self._finish_tool_result(ev.call_id, ev.name, note_payload)))

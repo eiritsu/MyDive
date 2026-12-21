@@ -265,23 +265,61 @@ class QuartzBackend:
             time.sleep(0.004)
             return
         if e.kind == "scroll":
-            ev = Q.CGEventCreateScrollWheelEvent(self.source, Q.kCGScrollEventUnitLine, 2, e.dy, e.dx)
+            # Smooth eased multi-tick pixel scrolling (~110-140ms) for trackpad-like fluidity
+            # and reliable hit-testing on Qt/AppKit/Electron scroll views (WeChat, Feishu, Chrome).
+            import math
+
+            total_py = int(round(e.dy * 34))
+            total_px = int(round(e.dx * 34))
+            mag = max(abs(e.dy), abs(e.dx))
+            steps = max(6, min(10, mag + 2))
+            weights = [math.sin(math.pi * (i + 0.5) / steps) for i in range(steps)]
+            wsum = sum(weights) or 1.0
+
+            def _split(total: int) -> list[int]:
+                if not total:
+                    return [0] * steps
+                raw = [total * w / wsum for w in weights]
+                ints = [int(round(v)) for v in raw]
+                diff = total - sum(ints)
+                if diff:
+                    ints[steps // 2] += diff
+                return ints
+
+            ys = _split(total_py)
+            xs = _split(total_px)
+
             dst_pid = self.target_pid
+            hit_wid = None
             if self.background and e.x is not None and e.y is not None:
-                Q.CGEventSetLocation(ev, (e.x, e.y))
-                hit_pid, wid = self._window_at(e.x, e.y)
+                hit_pid, hit_wid = self._window_at(e.x, e.y)
                 if hit_pid:
                     dst_pid = hit_pid
                     self.target_pid = hit_pid
-                if wid:
-                    Q.CGEventSetIntegerValueField(ev, 91, int(wid))
-                    Q.CGEventSetIntegerValueField(ev, 92, int(wid))
             elif self.virtual_cursor and not self.background and e.x is not None and e.y is not None:
-                # WeChat/Qt/Electron hit-test wheel events against the live HID pointer location.
-                # Briefly warp while hardware association is decoupled (<1ms); Executor restores immediately.
+                # Move cursor while hardware association is decoupled AND send a tagged mouse_move
+                # so Qt/AppKit/Electron updates its hovered scroll view before the wheel ticks arrive.
                 Q.CGWarpMouseCursorPosition((float(e.x), float(e.y)))
-                Q.CGEventSetLocation(ev, (e.x, e.y))
-            self._post(ev, e.flags, pid=dst_pid)
+                mv = Q.CGEventCreateMouseEvent(self.source, Q.kCGEventMouseMoved, (float(e.x), float(e.y)), Q.kCGMouseButtonLeft)
+                self._post(mv, e.flags)
+                time.sleep(0.012)
+
+            for idx in range(steps):
+                sy, sx = ys[idx], xs[idx]
+                if sy == 0 and sx == 0:
+                    continue
+                ev = Q.CGEventCreateScrollWheelEvent(self.source, Q.kCGScrollEventUnitPixel, 2, sy, sx)
+                if e.x is not None and e.y is not None:
+                    Q.CGEventSetLocation(ev, (float(e.x), float(e.y)))
+                if self.background and hit_wid:
+                    Q.CGEventSetIntegerValueField(ev, 91, int(hit_wid))
+                    Q.CGEventSetIntegerValueField(ev, 92, int(hit_wid))
+                self._post(ev, e.flags, pid=dst_pid)
+                if idx < steps - 1:
+                    time.sleep(0.012)
+            if self.virtual_cursor and not self.background:
+                # Wait briefly so WindowServer dispatches the final wheel tick before cursor restores.
+                time.sleep(0.025)
             return
         raise ValueError(f"unknown event kind {e.kind}")
 
