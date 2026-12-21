@@ -119,7 +119,8 @@ CRITICAL split-pane messaging/mail app rules (WeChat, Feishu/Lark, DingTalk, Sla
 - Always check the `Current local date/time` provided below so you know today's exact date and time (`HH:MM`).
 - Typing a contact/group name into the search box ONLY filters the left search dropdown—it NEVER switches the right-hand message pane by itself! After typing in search, you MUST click the exact matching chat item in the search results list (or press `return` when highlighted), wait for the right pane to switch, and VERIFY the chat header title at the top of the right-hand message pane matches the target name BEFORE reading messages, sending messages, or calling `finish`.
 - NEVER read messages from a different open chat and attribute them to the requested target chat! If the right-hand header does not match (or was clipped out of your inspect crop), check the header or click the matching search result first.
-- **Check earlier messages from today by scrolling UP the right-hand chat pane**: Inside a chat when checking today's messages, look at the timestamps in the right-hand pane. If the topmost visible message is still from today (no `昨天` / earlier date divider visible above it) and the chat is active, scroll UP (`scroll X Y 0 -8`, with X,Y inside the right message pane) 1–2 times to read earlier messages from today before moving on!
+- **Check earlier messages from today by scrolling UP the right-hand chat pane (capture BOTH latest bottom messages AND earlier messages!)**: Inside a chat when checking today's messages, first read the latest today messages visible at the bottom of the right pane and record them with `note(item, finding)`. If the topmost visible message is still from today (no `昨天` / earlier date divider visible above it) and the chat is not blank, call `act(lines=['scroll X Y 0 -8'])` (you may call `note` and `act(scroll)` in the SAME turn!) 1–2 times to read earlier messages from today, then call `note(item, earlier_findings)`—repeated `note` calls for the same chat automatically MERGE instead of overwriting, so BOTH morning and afternoon messages are preserved in your final `finish` briefing!
+- **Do NOT spam `inspect`**: Full-window `OCR text` is ALREADY attached automatically after every `click` and `scroll`. Call `inspect` AT MOST ONCE per view only if a specific small text is truly missing; never call `inspect` back-to-back across multiple regions of the same screen!
 - **Today's multi-chat overview (unless caller explicitly forbids iterating chats)**:
   1. Read the automatically attached `OCR text` of the left conversation list (with timestamps & `@x,y` coords) to find **ALL** conversations updated today (`HH:MM` or `刚刚`, excluding `昨天` / older dates), and register them in order via `note(todo_items=[...])` so `remaining_items` tracks every chat top-to-bottom without skipping rows!
   2. Walk through **ALL** today's real contacts and group chats **strictly top-to-bottom** (deprioritize/skip promotional official accounts like `公众号` / `服务号` / `订阅号` / `微信支付` unless the user specifically asked for them). If the bottom visible chat on the left sidebar is still from today (`HH:MM`), scroll DOWN the left sidebar (`scroll X Y 0 8`) once and append any new today chats to `todo_items`!
@@ -188,6 +189,7 @@ class DesktopSession:
         self._chat_reached_top: bool = False
         self._chat_switched_once: bool = False
         self._chat_prev_right_texts: frozenset[str] | None = None
+        self._inspect_streak: int = 0
 
     def _is_chat_inspection_active(self, front_app: str | None = None) -> bool:
         front_low = str(front_app or "").lower()
@@ -242,9 +244,9 @@ class DesktopSession:
             )
         if self._chat_scrolls_since_click == 0:
             return (
-                f"REQUIRED BEFORE NOTE: Right chat pane has NOT been scrolled up yet and no '昨天'/earlier-date divider "
-                f"is visible in the right pane! Call act(lines=['scroll {sx} {sy} 0 -8']) NOW to scroll UP and inspect "
-                f"earlier messages from today before calling note() or switching chats.",
+                f"SCROLL UP TO CHECK EARLIER TODAY MESSAGES: Right chat pane has NOT been scrolled up yet and no '昨天'/earlier-date divider "
+                f"is visible. First save the latest visible today messages with note(item, finding), AND call act(lines=['scroll {sx} {sy} 0 -8']) "
+                f"to read earlier messages from today (repeated note() calls for the same chat auto-merge so nothing is lost).",
                 click_warn,
             )
         if self._chat_scrolls_since_click == 1:
@@ -355,6 +357,7 @@ class DesktopSession:
 
     async def act(self, ev: LiveEvent, frame: Frame):
         lines = ev.args.get("lines")
+        self._inspect_streak = 0
         truncated_multi_click = False
         revisited_click_pt: tuple[int, int] | None = None
         if isinstance(lines, list) and len(lines) > 1:
@@ -640,6 +643,23 @@ class DesktopSession:
         from ..local_vision import ocr_region_norm1000
 
         frame = self.ring.newest() or self.sent or self.last_observation
+        self._inspect_streak += 1
+        if self._inspect_streak >= 2 and self._ocr_cache and frame is not None and self._ocr_cache[0] == frame.seq:
+            # Suppress redundant back-to-back region inspects when full-window OCR for this exact frame is already attached.
+            payload = {
+                "ok": True,
+                "scope": self._ocr_cache[2],
+                "screen": frame.seq,
+                "ocr_lines": self._ocr_cache[1],
+                "note": (
+                    "Full-window OCR for this exact screen is ALREADY provided above—do NOT call inspect again on the same screen. "
+                    "Call note(item, finding), scroll, click the next item, or finish(status='done', summary='...') now."
+                ),
+                **self._scratchpad_fields(),
+                **self._time_budget_fields(),
+            }
+            await self._finish_tool_result(ev.call_id, ev.name, payload)
+            return
         raw_reg = ev.args.get("region")
         region: tuple[int, int, int, int] | None = None
         if isinstance(raw_reg, list) and len(raw_reg) == 4:
@@ -755,11 +775,19 @@ class DesktopSession:
                                 if ts and ts not in self._todo_items:
                                     self._todo_items.append(ts)
                         item = str(ev.args.get("item") or "").strip()[:80]
-                        finding = str(ev.args.get("finding") or "").strip()[:500]
+                        finding = str(ev.args.get("finding") or "").strip()[:600]
                         if item and finding:
-                            # Upsert by item name so re-reads don't duplicate
+                            # Merge findings for the same chat/item (e.g. bottom afternoon messages + scrolled-up morning messages)
+                            # instead of overwriting earlier notes from the same chat.
+                            existing = next((v for k, v in self._notes if k == item), "")
+                            if existing and finding not in existing and existing not in finding:
+                                merged = f"{existing} | {finding}"[:1100]
+                            elif existing and finding in existing:
+                                merged = existing
+                            else:
+                                merged = finding
                             self._notes = [(k, v) for k, v in self._notes if k != item]
-                            self._notes.append((item, finding))
+                            self._notes.append((item, merged))
                             if hasattr(self.brain, "task_notes") and isinstance(self.brain.task_notes, list):
                                 self.brain.task_notes[:] = list(self._notes)
                             self.brain.print(f"记录要点：{item}")
