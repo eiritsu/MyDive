@@ -1665,7 +1665,7 @@ class DesktopRuntime:
             _preflight(live)
             from .act.backend import make_input_backend
             from .act.executor import Executor
-            from .capture.backends import fit_size
+            from .capture.backends import adaptive_max_edge, fit_size
             from .capture.displays import pick_display
             from .clock import SessionClock
             from .commands import Command, parse_line
@@ -1673,10 +1673,34 @@ class DesktopRuntime:
 
             disp_idx = int(args.get("display") or settings.get("display") or 1)
             display = pick_display(disp_idx)
-            w, h = fit_size(int(display.width_pt * display.scale), int(display.height_pt * display.scale), 1280)
+            spd = float(settings.get("speed") if settings.get("speed") is not None else 0.5)
+            obs_edge, _ = adaptive_max_edge(display, spd)
+            w, h = fit_size(int(display.width_pt * display.scale), int(display.height_pt * display.scale), obs_edge)
             frame = Frame(seq=1, t=0.0, width=w, height=h, jpeg=b"", display=display)
-            exec_backend = make_input_backend(live)
-            executor = Executor(exec_backend, SessionClock(), live=live)
+            use_virtual_cursor = bool(settings.get("virtual_cursor", True))
+
+            def on_act_pointer(px: float, py: float, action: str, label: str = "") -> None:
+                with self.lock:
+                    seq = int(self.agent_cursor.get("seq", 0)) + 1
+                    self.agent_cursor = {
+                        "visible": action != "hide",
+                        "x": round(float(px), 1),
+                        "y": round(float(py), 1),
+                        "action": action,
+                        "label": label,
+                        "seq": seq,
+                        "ts": time.time(),
+                    }
+                self.broadcast()
+
+            exec_backend = make_input_backend(live, virtual_cursor=use_virtual_cursor)
+            executor = Executor(
+                exec_backend,
+                SessionClock(),
+                live=live,
+                virtual_cursor=use_virtual_cursor,
+                pointer_callback=on_act_pointer if use_virtual_cursor else None,
+            )
 
             async def _run_lines() -> list[str]:
                 out_lines: list[str] = []
@@ -1697,6 +1721,23 @@ class DesktopRuntime:
                     return asyncio.run(_run_lines())
                 finally:
                     executor.release_all()
+                    if use_virtual_cursor and live:
+                        def _hide_later() -> None:
+                            time.sleep(0.45)
+                            with self.lock:
+                                if not self.active_tasks and time.time() - float(self.agent_cursor.get("ts") or 0) >= 0.4:
+                                    seq = int(self.agent_cursor.get("seq", 0)) + 1
+                                    self.agent_cursor = {
+                                        "visible": False,
+                                        "x": float(self.agent_cursor.get("x") or 0.0),
+                                        "y": float(self.agent_cursor.get("y") or 0.0),
+                                        "action": "hide",
+                                        "label": "",
+                                        "seq": seq,
+                                        "ts": time.time(),
+                                    }
+                                    self.broadcast()
+                        threading.Thread(target=_hide_later, daemon=True).start()
 
         if op == "decide":
             from .decide.base import Question
