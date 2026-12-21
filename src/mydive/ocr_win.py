@@ -47,7 +47,7 @@ async def _recognize(frame: Frame) -> list[dict]:
     engine = OcrEngine.try_create_from_user_profile_languages()
     if engine is None:
         raise RuntimeError("No Windows OCR language pack available for the user profile")
-    with Image.open(io.BytesIO(frame.jpeg), formats=("JPEG",)) as image:
+    with Image.open(io.BytesIO(frame.jpeg), formats=("JPEG", "PNG")) as image:
         if image.size != (frame.width, frame.height):
             raise RuntimeError("Windows OCR frame dimensions do not match the JPEG")
         # Gray8 is accepted by OcrEngine and needs just one byte per pixel.

@@ -164,24 +164,40 @@ def ocr_region_norm1000(
 
     cropped_frame: Frame | None = None
     target = frame
+    crop_w, crop_h = px2 - px1, py2 - py1
     if px1 > 0 or py1 > 0 or px2 < fw or py2 < fh:
         with Image.open(io.BytesIO(frame.jpeg)) as img:
             sub = img.crop((px1, py1, px2, py2)).convert("RGB")
-            sub_jpeg = encode_jpeg(sub, 90)
-            target = Frame(sub_jpeg, sub.width, sub.height, frame.t, display=frame.display)
             if return_crop:
-                cropped_frame = target
+                cropped_frame = Frame(encode_jpeg(sub, 90), sub.width, sub.height, frame.t, display=frame.display)
+            # Upscale cropped UI regions up to 2x (capped at 2400px) and pass lossless PNG
+            # to OCR so tiny 11pt timestamps/CJK text avoid double-JPEG smearing.
+            ocr_img = sub
+            max_side = max(sub.width, sub.height)
+            if 0 < max_side < 2200:
+                scale = min(2.0, 2400.0 / max_side)
+                if scale > 1.05:
+                    ocr_img = sub.resize(
+                        (max(1, round(sub.width * scale)), max(1, round(sub.height * scale))),
+                        Image.Resampling.LANCZOS,
+                    )
+            png_buf = io.BytesIO()
+            ocr_img.save(png_buf, format="PNG")
+            target = Frame(png_buf.getvalue(), ocr_img.width, ocr_img.height, frame.t, display=frame.display)
     elif return_crop:
         cropped_frame = frame
 
     rows = ocr(target)
+    tw, th = max(1, target.width), max(1, target.height)
     pts: list[tuple[int, int, str]] = []
     for row in rows:
         title = " ".join(str(row.get("title") or "").split())
         if not title:
             continue
-        cx = max(0, min(1000, round((px1 + row["x"] + row["w"] / 2.0) * 1000 / fw)))
-        cy = max(0, min(1000, round((py1 + row["y"] + row["h"] / 2.0) * 1000 / fh)))
+        rx = (row["x"] + row["w"] / 2.0) * crop_w / tw
+        ry = (row["y"] + row["h"] / 2.0) * crop_h / th
+        cx = max(0, min(1000, round((px1 + rx) * 1000 / fw)))
+        cy = max(0, min(1000, round((py1 + ry) * 1000 / fh)))
         pts.append((cy, cx, title))
 
     pts.sort(key=lambda p: (p[0], p[1]))

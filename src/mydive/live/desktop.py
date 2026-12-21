@@ -144,6 +144,8 @@ class DesktopSession:
         self._recent_sigs: list[str] = []
         self._recent_patterns: list[tuple[str, tuple[int, int] | None]] = []
         self._ocr_cache: tuple[int, list[str], str] | None = None
+        self._pending_calls = 0
+        self._reply_lock = asyncio.Lock()
 
     def check(self):
         if self.brain._stopping():
@@ -177,9 +179,9 @@ class DesktopSession:
                 with suppress(Exception):
                     from ..local_vision import ocr_region_norm1000
 
-                    async with asyncio.timeout(1.6):
+                    async with asyncio.timeout(2.8):
                         ocr_lines, _, ocr_scope = await asyncio.to_thread(
-                            ocr_region_norm1000, frame, None, frontmost_only=True, limit=85
+                            ocr_region_norm1000, frame, None, frontmost_only=True, limit=95
                         )
                     self._ocr_cache = (frame.seq, ocr_lines, ocr_scope)
             if ocr_lines:
@@ -310,18 +312,51 @@ class DesktopSession:
                 payload["target_pid"] = int(tpid)
         if 0 < max_batches < 999 and len(self.ids) >= max_batches - 1:
             payload["note"] = "Action budget almost reached; call finish(status, summary) now with what you observed."
-        await self.backend.send_tool_result(ev.call_id, ev.name, payload)
+        await self._finish_tool_result(ev.call_id, ev.name, payload)
 
     async def next_event(self):
         async for ev in self.backend.events():
+            if ev.kind == "error" and "already_has_active_response" in (ev.text or "").lower():
+                continue
             if ev.kind in {"error", "closed", "interrupted", "tool_cancel"}:
-                raise CommandFailure("实时会话中断，已停止后续操作。请检查所选模型和连接。")
+                detail = f"（{ev.text[:80]}）" if ev.text else ""
+                raise CommandFailure(f"实时会话中断{detail}，已停止后续操作。请检查所选模型和连接。")
             if ev.kind == "turn_complete":
                 self.response_done.set()
             if ev.kind in {"tool_call", "transcript_out", "turn_complete"}:
                 yield ev
         raise CommandFailure("实时连接已关闭，任务未完成。")
 
+    async def _finish_tool_result(
+        self,
+        call_id: str,
+        name: str,
+        payload: dict,
+        *,
+        pre_frame: tuple[Frame, str] | None = None,
+    ) -> None:
+        """Send tool output safely even when OpenAI Realtime fires multiple tool calls in one turn.
+
+        Only the last in-flight tool call triggers `response.create`, preventing
+        `conversation_already_has_active_response` protocol errors.
+        """
+        async with self._reply_lock:
+            if self.openai:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(3.0):
+                        await self.response_done.wait()
+            self.check()
+            self._pending_calls = max(0, self._pending_calls - 1)
+            trigger = self._pending_calls == 0
+            if pre_frame is not None:
+                with suppress(Exception):
+                    await self.backend.send_frame(pre_frame[0], pre_frame[1])
+            if self.openai:
+                if trigger:
+                    self.response_done.clear()
+                await self.backend.send_tool_result(call_id, name, payload, trigger_response=trigger)
+            else:
+                await self.backend.send_tool_result(call_id, name, payload)
     async def _run_inspect(self, ev: LiveEvent) -> None:
         from ..local_vision import ocr_region_norm1000
 
@@ -337,7 +372,7 @@ class DesktopSession:
         if frame is not None:
             self.brain.print(f"高清识别：{f'区域 {list(region)}' if region else '前台窗口'}")
             try:
-                async with asyncio.timeout(3.0):
+                async with asyncio.timeout(3.5):
                     lines, crop_frame, scope = await asyncio.to_thread(
                         ocr_region_norm1000,
                         frame,
@@ -354,16 +389,11 @@ class DesktopSession:
                 }
             except Exception as exc:
                 payload = {"ok": False, "error": str(exc)[:180]}
-        if self.openai:
-            with suppress(TimeoutError):
-                async with asyncio.timeout(3.0):
-                    await self.response_done.wait()
-        self.check()
+        pre_frame = None
         if want_zoom and crop_frame is not None and region is not None:
-            with suppress(Exception):
-                zoom_note = f"Zoomed high-res crop of region {list(region)} on screen {frame.seq} (click coordinates remain in full-screen 0-1000 grid)"
-                await self.backend.send_frame(crop_frame, zoom_note)
-        await self.backend.send_tool_result(ev.call_id, ev.name, payload)
+            zoom_note = f"Zoomed high-res crop of region {list(region)} on screen {frame.seq} (click coordinates remain in full-screen 0-1000 grid)"
+            pre_frame = (crop_frame, zoom_note)
+        await self._finish_tool_result(ev.call_id, ev.name, payload, pre_frame=pre_frame)
 
     async def _run_headless(self, ev: LiveEvent) -> None:
         from ..headless_tools import run_browser_op, run_parallel_ops
@@ -379,12 +409,7 @@ class DesktopSession:
             self.brain.print(f"并发执行({len(ops)})：{kinds}")
             results = await run_parallel_ops(ops, background=self.brain.cfg.background)
             payload = {"ok": all(r.get("ok") for r in results) if results else False, "results": results}
-        if self.openai:
-            with suppress(TimeoutError):
-                async with asyncio.timeout(3.0):
-                    await self.response_done.wait()
-        self.check()
-        await self.backend.send_tool_result(ev.call_id, ev.name, payload)
+        await self._finish_tool_result(ev.call_id, ev.name, payload)
 
     async def converse(self) -> RunResult:
         stream = self.next_event()
@@ -435,6 +460,7 @@ class DesktopSession:
                         raise CommandFailure(f"已达到单任务步数上限（{max_batches} 批），可点击「继续执行」接着完成。")
                     self.ids.add(ev.call_id)
                     if ev.name == "inspect":
+                        self._pending_calls += 1
                         self.headless_jobs.add(asyncio.create_task(self._run_inspect(ev)))
                     elif ev.name in ("browser", "headless"):
                         if ev.name == "headless" and self.guide:
@@ -442,11 +468,12 @@ class DesktopSession:
                             ops = [o for o in (ev.args.get("ops") or []) if isinstance(o, dict)]
                             if any(o.get("kind") in ("run_cmd", "open_url") for o in ops):
                                 raise CommandFailure("引导模式下仅允许只读查询，不能执行命令或写入。")
+                        self._pending_calls += 1
                         self.headless_jobs.add(asyncio.create_task(self._run_headless(ev)))
                     elif ev.name == "act":
                         if self.job is not None or self.guide:
                             raise CommandFailure("出现重叠或只读模式下的桌面操作，已停止。")
-                        self.response_done.clear()
+                        self._pending_calls += 1
                         basis = self.sent or self.last_observation
                         self.job = asyncio.create_task(self.act(ev, basis))
                     else:
@@ -482,6 +509,7 @@ class DesktopSession:
             matched_apps = match_installed_apps_for_text(text)
             app_hint = f"Matching installed apps on this Mac: {', '.join(matched_apps)}\n" if matched_apps else ""
             self.last_observation = self.sent
+            self.response_done.clear()
             await self.backend.send_text(history + app_hint + "Current user request: " + text)
             tasks = [asyncio.create_task(self.pump()), asyncio.create_task(self.converse())]
             ready, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

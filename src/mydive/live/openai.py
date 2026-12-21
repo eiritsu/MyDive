@@ -185,14 +185,17 @@ class OpenAIRealtimeBackend:
         )
         await self._send({"type": "response.create"})
 
-    async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
+    async def send_tool_result(
+        self, call_id: str, name: str, result: dict, *, trigger_response: bool = True
+    ) -> None:
         await self._send(
             {
                 "type": "conversation.item.create",
                 "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps(result)},
             }
         )
-        await self._send({"type": "response.create"})
+        if trigger_response:
+            await self._send({"type": "response.create"})
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         while True:

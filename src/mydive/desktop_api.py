@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -965,6 +966,101 @@ class DesktopRuntime:
             return self.start_mcp_http()
         return self.mcp_status()
 
+    @staticmethod
+    def _mac_frontmost_bundle() -> str:
+        """Query the real-time macOS frontmost app bundle ID (NSWorkspace caches on headless threads)."""
+        import subprocess
+
+        try:
+            front = subprocess.run(
+                ["lsappinfo", "front"], capture_output=True, text=True, timeout=1.5
+            )
+            asn = (front.stdout or "").strip()
+            if not asn:
+                return ""
+            info = subprocess.run(
+                ["lsappinfo", "info", "-only", "bundleid", "-app", asn],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            m = re.search(r'"CFBundleIdentifier"\s*=\s*"([^"]+)"', info.stdout or "")
+            return m.group(1).strip() if m else ""
+        except Exception:
+            return ""
+
+    @classmethod
+    def _capture_caller_focus(cls) -> dict[str, Any] | None:
+        """Record the active foreground app before a delegated MCP task switches windows."""
+        try:
+            if sys.platform == "darwin":
+                bid = cls._mac_frontmost_bundle()
+                if not bid or bid in ("ai.mydive.app", "com.mydive.desktop"):
+                    return None
+                return {"bundle": bid}
+            if sys.platform == "win32":
+                import win32gui
+                import win32process
+
+                hwnd = win32gui.GetForegroundWindow()
+                if not hwnd:
+                    return None
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pid <= 0 or pid == os.getpid():
+                    return None
+                return {"pid": int(pid), "hwnd": int(hwnd)}
+        except Exception:
+            return None
+        return None
+
+    @classmethod
+    def _restore_caller_focus(cls, caller: dict[str, Any] | None) -> bool:
+        """Bring the caller app (e.g. DSH) back to the foreground if the task switched away."""
+        if not caller:
+            return False
+        try:
+            if sys.platform == "darwin":
+                import subprocess
+
+                bid = str(caller.get("bundle") or "").strip()
+                if not bid:
+                    return False
+                if cls._mac_frontmost_bundle() == bid:
+                    return False
+                res = subprocess.run(["open", "-b", bid], capture_output=True, timeout=2.5)
+                return res.returncode == 0
+            elif sys.platform == "win32":
+                import win32con
+                import win32gui
+                import win32process
+
+                hwnd = int(caller.get("hwnd") or 0)
+                if not hwnd or not win32gui.IsWindow(hwnd):
+                    return False
+                cur_hwnd = win32gui.GetForegroundWindow()
+                if cur_hwnd == hwnd:
+                    return False
+                if win32gui.IsIconic(hwnd):
+                    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                cur_tid = win32process.GetWindowThreadProcessId(cur_hwnd)[0] if cur_hwnd else 0
+                tgt_tid = win32process.GetWindowThreadProcessId(hwnd)[0]
+                attached = False
+                try:
+                    if cur_tid and tgt_tid and cur_tid != tgt_tid:
+                        win32process.AttachThreadInput(cur_tid, tgt_tid, True)
+                        attached = True
+                    win32gui.SetForegroundWindow(hwnd)
+                    return True
+                finally:
+                    if attached:
+                        try:
+                            win32process.AttachThreadInput(cur_tid, tgt_tid, False)
+                        except Exception:
+                            pass
+        except Exception:
+            return False
+        return False
+
     def mcp_rpc(self, op: str, args: dict[str, Any]) -> Any:
         import base64
 
@@ -1040,7 +1136,9 @@ class DesktopRuntime:
             timeout_s = max(10, min(300, int(args.get("timeout_s") or 45)))
             include_shot = bool(args.get("include_screenshot", False))
             replace = bool(args.get("replace", False))
+            return_focus = bool(args.get("return_focus", True))
             disp_idx = int(args.get("display") or settings.get("display") or 1)
+            caller_focus = self._capture_caller_focus() if return_focus else None
             if replace:
                 with self.lock:
                     prev_workers = [
@@ -1113,6 +1211,13 @@ class DesktopRuntime:
                     out["jpeg"] = obs.get("jpeg")
                 except Exception:
                     pass
+            # Restore caller window (e.g. DSH) after the task finishes unless this was
+            # a pure one-shot app-launch fastpath (e.g. "打开微信").
+            pure_launch = task.get("route") == "instant" and bool(
+                re.fullmatch(r"(打开|启动|切换到?|open|launch)\s+[\w\u4e00-\u9fff ._-]+", text, re.I)
+            )
+            if return_focus and caller_focus and not pure_launch:
+                out["focus_restored"] = self._restore_caller_focus(caller_focus)
             return out
 
         if op == "reset_session":

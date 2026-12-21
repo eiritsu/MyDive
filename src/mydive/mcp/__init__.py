@@ -218,9 +218,11 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
             include_screenshot: bool = False,
             replace: bool = False,
             display: int = 1,
+            return_focus: bool = True,
         ):
             """Delegate a multi-step desktop task to MyDive to execute autonomously and return the result.
             Default timeout_s=45 stays safely below 60s MCP client timeouts. display=1 targets the main display (matching mydive_observe).
+            return_focus=True automatically restores focus back to the caller app (e.g. DSH) after the task completes.
             For a single known click/key/type step, prefer mydive_act (~20ms); for read-only screen checks, prefer mydive_observe (~250ms)."""
             try:
                 res = await bridge.call(
@@ -231,6 +233,7 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
                     include_screenshot=include_screenshot,
                     replace=replace,
                     display=display,
+                    return_focus=return_focus,
                 )
             except asyncio.CancelledError:
                 try:

@@ -49,7 +49,7 @@ def recognize(frame: Frame) -> list[dict]:
             request = Vision.VNRecognizeTextRequest.alloc().init()
             request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
             request.setRecognitionLanguages_(["zh-Hans", "zh-Hant", "en-US"])
-            request.setUsesLanguageCorrection_(False)  # Preserve UI labels and identifiers.
+            request.setUsesLanguageCorrection_(True)
             data = NSData.dataWithBytes_length_(frame.jpeg, len(frame.jpeg))
             handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
             ok, error = handler.performRequests_error_([request], None)
