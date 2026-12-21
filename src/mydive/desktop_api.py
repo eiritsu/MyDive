@@ -1505,6 +1505,9 @@ class DesktopRuntime:
             }
             if done_task and done_task.get("notes"):
                 out["notes"] = list(done_task["notes"])
+            if done_task and done_task.get("ocr_ledger"):
+                out["ocr_ledger"] = str(done_task["ocr_ledger"])
+                out["captured_screens"] = int(done_task.get("ledger_screens") or 0)
             if task.get("intent"):
                 out["intent"] = task["intent"]
             if include_shot:
@@ -1619,6 +1622,9 @@ class DesktopRuntime:
             }
             if done_task and done_task.get("notes"):
                 out["notes"] = list(done_task["notes"])
+            if done_task and done_task.get("ocr_ledger"):
+                out["ocr_ledger"] = str(done_task["ocr_ledger"])
+                out["captured_screens"] = int(done_task.get("ledger_screens") or 0)
             if include_shot:
                 try:
                     obs = self.mcp_rpc("observe", {})
@@ -2662,6 +2668,12 @@ class DesktopRuntime:
             is_rt_only = str(settings.get("execution_strategy") or "smart").strip().lower() == "realtime"
             ledger = getattr(brain, "viewport_ledger", None)
             ledger_screens = int(ledger.screen_count) if ledger is not None else 0
+            ledger_text = ledger.render_ledger(max_chars=7500) if ledger is not None and ledger_screens > 0 else ""
+            if ledger_text:
+                with self.lock:
+                    if self.active_tasks.get(tid) is task:
+                        task["ocr_ledger"] = ledger_text[:6000]
+                        task["ledger_screens"] = ledger_screens
             eff_route = str(task.get("route") or route.kind or "")
             if (
                 not is_rt_only
@@ -2681,17 +2693,17 @@ class DesktopRuntime:
                     capturer.trigger_now()
                     await asyncio.sleep(0.22)
                 final_frame = ring.newest()
-                ledger_text = ledger.render_ledger(max_chars=7500) if ledger is not None and ledger_screens > 0 else ""
                 ledger_frames = ledger.keyframes(max_frames=2) if ledger is not None and ledger_screens > 0 else []
                 if ledger_text or (final_frame is not None and final_frame.jpeg):
                     step_msg = (
-                        f"多屏账本校准：正在基于 {ledger_screens} 屏精准 OCR 与关键帧整理完整结果..."
+                        f"多屏账本校准：正在基于 {ledger_screens} 屏精准 OCR 整理完整结果..."
                         if ledger_screens >= 2
                         else "语义提炼：正在结合当前画面与 OCR 整理结果摘要..."
                     )
                     self._append_step(task, step_msg)
                     synth_t0 = brain.clock.now()
                     prev_sum = raw_sum
+                    synth_diag: dict[str, Any] = {}
                     raw_sum = await synthesize_report(
                         intent_plan,
                         raw_sum,
@@ -2699,11 +2711,12 @@ class DesktopRuntime:
                         provider,
                         source=str(task.get("source") or "desktop"),
                         language=cfg.stt_language,
-                        timeout_s=24.0 if ledger_screens >= 2 else 14.0,
+                        timeout_s=28.0 if ledger_screens >= 2 else 16.0,
                         ledger_text=ledger_text,
                         ledger_frames=ledger_frames,
                         ledger_screens=ledger_screens,
                         route_kind=eff_route,
+                        diag=synth_diag,
                     )
                     brain._log(
                         "synthesis_done",
@@ -2712,6 +2725,8 @@ class DesktopRuntime:
                         ledger_screens=ledger_screens,
                         ledger_chars=len(ledger_text),
                         out_chars=len(raw_sum),
+                        mode=synth_diag.get("mode", ""),
+                        err=synth_diag.get("err", ""),
                     )
             steps_done = [s["text"] for s in task.get("steps", []) if s.get("text")]
             n_steps = len(steps_done)

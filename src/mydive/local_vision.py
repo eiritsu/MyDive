@@ -506,25 +506,33 @@ def find_text_target(
         rel_y = (py - wy1) / wh
         return rel_y <= 0.13 and rel_x >= 0.25
 
+    def _is_lower_right_input_zone(px: int, py: int) -> bool:
+        rel_x = (px - wx1) / ww
+        rel_y = (py - wy1) / wh
+        return rel_x >= 0.45 and rel_y >= 0.65
+
     def _rank_candidates(items: list[tuple[int, int, str, int]]) -> tuple[int, int, str, bool]:
         # items: (cx, cy, label, tier) where tier 0 = exact, 1 = clean exact, 2 = substring
         has_non_header = any(not _is_top_header(cx, cy) for cx, cy, _, _ in items)
+        has_upper_or_left = any(
+            not _is_top_header(cx, cy) and not _is_lower_right_input_zone(cx, cy)
+            for cx, cy, _, _ in items
+        )
         q_len = max(1, len(q_clean or q))
 
         def _sort_key(item: tuple[int, int, str, int]) -> tuple:
             cx, cy, label, tier = item
-            rel_x = (cx - wx1) / ww
-            rel_y = (py_val := cy - wy1) / wh
-            _ = py_val
             in_hdr = _is_top_header(cx, cy)
             # If a clickable non-header match exists (e.g. search dropdown or sidebar row),
             # penalize clicking the static top title bar.
             hdr_penalty = 1 if (in_hdr and has_non_header) else 0
-            # Prefer upper/left navigation & search results over lower-right content mentions.
-            lower_right_penalty = 1 if (rel_x >= 0.50 and rel_y >= 0.55) else 0
+            # When an upper/left navigation/list item ALSO matches, strongly deprioritize
+            # matches inside the lower-right input/body zone (e.g. chat compose placeholder
+            # or a message bubble mentioning the target name) BEFORE exact-vs-substring tier!
+            lower_right_penalty = 1 if (_is_lower_right_input_zone(cx, cy) and has_upper_or_left) else 0
             clean_lbl = _strip_decor(label) or normalized(label)
             len_diff = abs(len(clean_lbl) - q_len)
-            return (tier, hdr_penalty, lower_right_penalty, len_diff, cy, cx)
+            return (hdr_penalty, lower_right_penalty, tier, len_diff, cy, cx)
 
         items.sort(key=_sort_key)
         cx, cy, label, _ = items[0]
@@ -549,12 +557,18 @@ def find_text_target(
         return None
 
     # 1) AX table (fastest, zero visual ambiguity when exposed)
+    # Exclude editable input fields (draft/placeholder text) unless the user explicitly targets an input/search box.
+    wants_input = any(w in (q_clean or q) for w in ("搜索", "search", "输入", "input", "查找", "find", "地址", "url"))
+    editable_roles = {"AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "Edit", "Document"}
     if elements is not None:
         raw_els = getattr(elements, "elements", None)
         if isinstance(raw_els, dict):
             ax_picks: list[tuple[int, int, str, int]] = []
             for el in raw_els.values():
                 if not isinstance(el, dict) or el.get("enabled") is False:
+                    continue
+                role = str(el.get("role") or "")
+                if not wants_input and role in editable_roles:
                     continue
                 label = " ".join(str(el.get("label") or el.get("title") or el.get("value") or "").split())
                 if not label:

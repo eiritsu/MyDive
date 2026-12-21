@@ -74,7 +74,34 @@ _QUOTED_NAME_RE = re.compile(r"[\"“「『]([^\"”」』]{2,24})[\"”」』]"
 _DAILY_OVERVIEW_RE = re.compile(r"(今天|今日|最近|最新|未读|全部|所有).{0,8}(聊天|消息|记录|对话|邮件)", re.I)
 
 
-_NO_ITERATE_RE = re.compile(r"(不要遍历|不遍历|无需遍历|只看当前|仅看当前|只查看当前|仅查看首页)", re.I)
+_NO_ITERATE_RE = re.compile(
+    r"(不要遍历|不遍历|无需遍历|只看当前|仅看当前|只查看当前|仅查看首页|只读最新一屏|只看最新一屏|只读当前|仅读当前)",
+    re.I,
+)
+_GENERIC_CHAT_WORDS = (
+    "今天", "今日", "最近", "最新", "未读", "全部", "所有", "聊天", "消息", "记录", "对话", "群聊", "的", "里", "中", "上",
+)
+
+
+def _extract_specific_chat_target(raw: str) -> str:
+    """Return explicit single chat/group/contact target if mentioned, else empty string."""
+    quoted = _QUOTED_NAME_RE.findall(raw)
+    if quoted:
+        return quoted[0].strip()
+    # Pattern like `微信🐦三兄弟（3）` / `微信三兄弟` / `飞书产品研发群`
+    m = re.search(
+        r"(?:微信|wechat|飞书|lark|feishu|钉钉|dingtalk|slack)\s*([^\s,，。；;：:()（）]{2,20})(?:[（(]\d+[）)])?",
+        raw,
+        re.I,
+    )
+    if m:
+        cand = m.group(1).strip("「」『』\"'“”")
+        if cand and not any(cand.startswith(g) for g in _GENERIC_CHAT_WORDS):
+            return cand
+    m2 = re.search(r"(?:进入群聊|打开群聊|群[「“\"'])([^\s,，。；;」”\"']{2,20})", raw)
+    if m2:
+        return m2.group(1).strip()
+    return ""
 
 
 def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, source: str = "desktop") -> IntentPlan:
@@ -85,8 +112,8 @@ def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, s
     has_search = bool(_SEARCH_RE.search(raw))
     has_inspect = bool(_INSPECT_RE.search(raw))
     is_chat_task = bool(_CHAT_APP_RE.search(raw))
-    quoted = _QUOTED_NAME_RE.findall(raw)
-    has_specific_chat = bool(quoted) or bool(re.search(r"(进入群聊|打开群聊|群[「“\"']|给.{1,16}(发|看))", raw))
+    specific_target = _extract_specific_chat_target(raw)
+    has_specific_chat = bool(specific_target) or bool(re.search(r"(进入群聊|打开群聊|群[「“\"']|给.{1,16}(发|看))", raw))
     forbid_iterate = bool(_NO_ITERATE_RE.search(raw))
 
     if has_search:
@@ -105,15 +132,21 @@ def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, s
             source_llm=False,
         )
     if has_inspect and is_chat_task and has_specific_chat:
-        target_label = f"「{quoted[0]}」" if quoted else "目标会话"
+        target_label = f"「{specific_target}」" if specific_target else "目标会话"
+        single_screen_only = bool(re.search(r"(只读最新一屏|只看最新一屏|只读当前|仅看当前)", raw))
+        scroll_subgoal = (
+            "若窗口内出现“跳转到最新消息/回到底部”提示先点至最新底部，仅读取最新一屏完整内容（不向上翻历史）"
+            if single_screen_only
+            else "若窗口内出现“跳转到最新消息”提示先回到底部最新处；再按时间检查并向上逐屏滚动至昨天或更早日期分隔"
+        )
         return IntentPlan(
             raw_task=raw,
             kind="inspect_report",
             core_goal=f"进入{target_label}并核对标题后完整读取今日聊天要点（截至 {now_hhmm}）：{raw}",
             subgoals=[
-                f"打开目标应用{apps_hint}并搜索{target_label}",
-                f"必须点击搜索结果或回车真正切入{target_label}，并核对右侧聊天窗口顶部标题一致（绝不读取旧窗口）",
-                "检查右侧聊天窗消息时间：若顶部仍为今天消息（未见昨天或更早日期分隔），在右侧聊天区向上滚动 1–2 次补全今天更早的消息",
+                f"打开目标应用{apps_hint}并定位{target_label}（已在顶栏打开则无需重新搜索）",
+                f"核对当前会话顶部标题与{target_label}一致（绝不读取其他会话）",
+                scroll_subgoal,
                 "整理清晰要点回报用户（发送人、时间、核心内容）",
             ],
             deliverable=f"确认右侧聊天顶部标题为{target_label}后再输出今天可见的消息要点（截至 {now_hhmm}）；严禁把其他会话内容误报给用户。",
@@ -416,13 +449,19 @@ async def synthesize_report(
     *,
     source: str = "desktop",
     language: str = "zh",
-    timeout_s: float = 16.0,
+    timeout_s: float = 28.0,
     ledger_text: str = "",
     ledger_frames: list[Frame] | None = None,
     ledger_screens: int = 0,
     route_kind: str = "",
+    diag: dict[str, Any] | None = None,
 ) -> str:
-    """Generate a grounded, content-rich summary from multi-screen ViewportLedger + keyframes."""
+    """Generate a grounded, content-rich summary from multi-screen ViewportLedger + keyframes.
+
+    When `ledger_text` already holds rich on-device OCR (>=240 chars), runs text-first
+    without attaching heavy high-res images so third-party /responses proxies finish in ~3-8s
+    instead of timing out on multimodal prefill.
+    """
     if provider is None:
         return raw_summary
     if not ledger_text and (frame is None or not frame.jpeg):
@@ -444,12 +483,12 @@ async def synthesize_report(
         f"用户原始请求：{plan.raw_task}",
         f"语义目标：{plan.core_goal}",
         f"交付标准：{plan.deliverable}",
-        f"执行器初步回报（仅供参考，须以多屏 OCR 账本和截屏为准核正）：\n{raw_summary or '（无）'}",
+        f"执行器初步回报（仅供参考，须以多屏 OCR 账本为准核正补全）：\n{raw_summary or '（无）'}",
         f"语言偏好：{language or 'zh'}",
     ]
     if ledger_text:
         user_parts.append(
-            f"自动录制的多屏精准本机 OCR 账本（共 {max(1, ledger_screens)} 屏，已按滚动方向去重拼接；[L]/[C]/[R] 为窗口内左/中/右位置）：\n{ledger_text}"
+            f"自动录制的多屏精准本机 OCR 账本（共 {max(1, ledger_screens)} 屏，已过滤静态栏并按滚动方向去重拼接；[L]/[C]/[R] 为窗口内左/中/右位置）：\n{ledger_text}"
         )
     elif ocr_lines:
         user_parts.append("当前画面本机 OCR 文字（带 @x,y 坐标）：\n" + "\n".join(ocr_lines[:80]))
@@ -460,8 +499,11 @@ async def synthesize_report(
         Message("system", sys_prompt),
         Message("user", "\n\n".join(user_parts)),
     ]
+    # Text-first when rich on-device OCR ledger is already captured: avoids 20-30s
+    # high-detail image prefill timeouts while keeping 100% verbatim OCR fidelity.
+    use_text_first = len(ledger_text.strip()) >= 240
     images_list: list[Frame] = []
-    if supports_img:
+    if supports_img and not use_text_first:
         seen_seq: set[int] = set()
         for kf in (ledger_frames or []):
             if kf is not None and kf.jpeg and kf.seq not in seen_seq:
@@ -469,13 +511,22 @@ async def synthesize_report(
                 seen_seq.add(kf.seq)
         if frame is not None and frame.jpeg and frame.seq not in seen_seq:
             images_list.append(frame)
-        images_list = images_list[-4:]
+        images_list = images_list[-2:]
+    if diag is not None:
+        diag["mode"] = "text" if not images_list else f"vision({len(images_list)})"
     try:
-        async with asyncio.timeout(max(6.0, float(timeout_s))):
+        async with asyncio.timeout(max(8.0, float(timeout_s))):
             synthesized = await _collect_stream(provider, messages, images=tuple(images_list), role="synthesis")
         synthesized = (synthesized or "").strip()
         if len(synthesized) >= 20:
+            if diag is not None:
+                diag["ok"] = True
             return synthesized
-    except Exception:
-        pass
+        if diag is not None:
+            diag["ok"] = False
+            diag["err"] = f"short_reply({len(synthesized)})"
+    except Exception as exc:
+        if diag is not None:
+            diag["ok"] = False
+            diag["err"] = f"{type(exc).__name__}: {str(exc)[:120]}"
     return raw_summary
