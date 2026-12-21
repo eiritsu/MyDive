@@ -33,9 +33,9 @@ const EFFORT_OPTIONS = [
 ];
 
 const SPEED_PROFILES = [
-  { val: 0, title: "谨慎", badge: "高分自适应 · 1.0s", desc: "按屏幕高分采样（1.5× 逻辑像素）并充分等待稳定。" },
-  { val: 0.5, title: "均衡", badge: "清晰自适应 · 0.65s", desc: "按屏幕分辨率自适应（1.25× 逻辑像素），兼顾小字清晰度与速度。" },
-  { val: 1, title: "极速", badge: "1:1 逻辑像素 · 0.45s", desc: "保持 1:1 清晰度同时缩短等待，显著提升每轮速度。" },
+  { val: 0, title: "谨慎", desc: "按屏幕高分采样（1.5× 逻辑像素）并充分等待稳定。" },
+  { val: 0.5, title: "均衡", desc: "按屏幕分辨率自适应（1.25× 逻辑像素），兼顾小字清晰度与速度。" },
+  { val: 1, title: "极速", desc: "保持 1:1 清晰度同时缩短等待，显著提升每轮速度。" },
 ];
 
 let voiceFilter = ""; // "" = default installed only | "zh" | "multi" | "western"
@@ -585,7 +585,6 @@ function renderControl() {
           <button class="tile-card clickable ${Math.abs(spd - p.val) < 0.2 ? "active" : ""}" data-speed="${p.val}">
             <div class="tile-head">
               <span class="tile-name">${p.title}</span>
-              <span class="pill ${Math.abs(spd - p.val) < 0.2 ? "accent" : ""}">${p.badge}</span>
             </div>
             <div class="row-sub">${p.desc}</div>
           </button>`).join("")}
