@@ -407,20 +407,18 @@ class Executor:
                 await asyncio.sleep(0.04)
 
         saved_cursor: tuple[float, float] | None = None
-        skip_mac_scroll_restore = sys.platform == "darwin" and verb == "scroll"
         should_restore = (
             self.live
             and self.virtual_cursor
             and not self.background
             and has_mouse_act
-            and not skip_mac_scroll_restore
             and hasattr(self.backend, "save_physical_cursor")
             and hasattr(self.backend, "restore_physical_cursor")
         )
         if should_restore:
-            is_atomic_click = verb in ("click", "double", "el_press", "el_focus", "el_type")
+            is_atomic_act = verb in ("click", "double", "scroll", "el_press", "el_focus", "el_type")
             try:
-                saved_cursor = self.backend.save_physical_cursor(decouple=is_atomic_click)
+                saved_cursor = self.backend.save_physical_cursor(decouple=is_atomic_act)
             except TypeError:
                 saved_cursor = self.backend.save_physical_cursor()
         try:

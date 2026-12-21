@@ -170,6 +170,7 @@ class DesktopSession:
         self.last_observation = None
         self._recent_sigs: list[str] = []
         self._recent_patterns: list[tuple[str, tuple[int, int] | None]] = []
+        self._stalled_scrolls = 0
         self._ocr_cache: tuple[int, list[str], str] | None = None
         self._pending_calls = 0
         self._reply_lock = asyncio.Lock()
@@ -290,22 +291,42 @@ class DesktopSession:
         sig = " | ".join(
             l.strip() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and not l.strip().lower().startswith("wait ")
         )
+        low_lines = [l.strip().lower() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and not l.strip().lower().startswith("wait ")]
+        is_pure_scroll = bool(low_lines) and all(x.startswith("scroll ") for x in low_lines)
         batch_key = (tuple(lines) if isinstance(lines, list) else lines, self.ring.changes)
         if self.previous == batch_key:
+            if is_pure_scroll and self._stalled_scrolls < 3:
+                self._stalled_scrolls += 1
+                self.check()
+                payload = {
+                    "posted": 0,
+                    "changed_after_post": False,
+                    "screen": self.sent.seq if self.sent else 0,
+                    "note": "Already at the top or bottom of this scroll area (screen did not move). Do NOT scroll further here—record your note and move to the next item or finish.",
+                    **self._scratchpad_fields(),
+                    **self._time_budget_fields(),
+                }
+                await self._finish_tool_result(ev.call_id, ev.name, payload)
+                return
             raise CommandFailure("画面未更新，已阻止重复操作。")
         if sig:
-            self._recent_sigs.append(sig)
-            del self._recent_sigs[:-6]
-            if self._recent_sigs.count(sig) >= 3:
-                raise CommandFailure("检测到连续重复执行相同操作，已自动停止。可点击「继续执行」或切换接管模式重试。")
-            # Also catch alternating open/cmd+t/cmd+l batches typing the exact same text 3 times
-            typed = [l.strip() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and l.strip().lower().startswith("type ")]
-            if typed:
-                t_key = typed[-1]
-                if sum(1 for s in self._recent_sigs if t_key in s) >= 3:
-                    raise CommandFailure("检测到多次重复输入相同内容仍未生效，已自动停止避免死循环。")
+            if not is_pure_scroll:
+                self._stalled_scrolls = 0
+                # Switching to a new chat/page (click/open/double) starts a fresh context;
+                # don't count later scrolls or actions in a new view as repeating an old view's action.
+                if any(x.startswith(("click ", "double ", "open ")) for x in low_lines):
+                    self._recent_sigs = [s for s in self._recent_sigs if not s.lower().startswith("scroll ")]
+                self._recent_sigs.append(sig)
+                del self._recent_sigs[:-6]
+                if self._recent_sigs.count(sig) >= 3:
+                    raise CommandFailure("检测到连续重复执行相同操作，已自动停止。可点击「继续执行」或切换接管模式重试。")
+                # Also catch alternating open/cmd+t/cmd+l batches typing the exact same text 3 times
+                typed = [l.strip() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and l.strip().lower().startswith("type ")]
+                if typed:
+                    t_key = typed[-1]
+                    if sum(1 for s in self._recent_sigs if t_key in s) >= 3:
+                        raise CommandFailure("检测到多次重复输入相同内容仍未生效，已自动停止避免死循环。")
             # Pattern-level loop guard (catches tweaked address-bar retries and near-identical click loops)
-            low_lines = [l.strip().lower() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and not l.strip().lower().startswith("wait ")]
             pat: tuple[str, tuple[int, int] | None] = ("other", None)
             if any(x in ("press cmd+l", "press ctrl+l") for x in low_lines) and any(x.startswith("type ") for x in low_lines):
                 pat = ("addr_search", None)
@@ -361,6 +382,14 @@ class DesktopSession:
             # Measure changes since the start of this batch so a trailing `wait MS`
             # never hides screen updates that already landed during the wait!
             changed = await self.ring.wait_change_after(batch_start_t, self.brain.cfg.app_response_timeout_s)
+            low_check = [l.strip().lower() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and not l.strip().lower().startswith("wait ")]
+            if low_check and all(x.startswith("scroll ") for x in low_check):
+                if changed is None:
+                    self._stalled_scrolls += 1
+                    if self._stalled_scrolls >= 4:
+                        raise CommandFailure("连续多次滚动画面未变化（可能已到顶部或底部），已停止滚动。")
+                else:
+                    self._stalled_scrolls = 0
             # Adaptive settle: after navigation/submit, wait briefly ONLY while the screen
             # is still actively changing (max ~0.36s instead of a blind 0.8s sleep).
             last_line = lines[-1].strip().lower() if isinstance(lines, list) and lines else ""

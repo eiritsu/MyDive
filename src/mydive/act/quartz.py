@@ -267,7 +267,7 @@ class QuartzBackend:
         if e.kind == "scroll":
             ev = Q.CGEventCreateScrollWheelEvent(self.source, Q.kCGScrollEventUnitLine, 2, e.dy, e.dx)
             dst_pid = self.target_pid
-            if (self.background or self.virtual_cursor) and e.x is not None and e.y is not None:
+            if self.background and e.x is not None and e.y is not None:
                 Q.CGEventSetLocation(ev, (e.x, e.y))
                 hit_pid, wid = self._window_at(e.x, e.y)
                 if hit_pid:
@@ -276,12 +276,11 @@ class QuartzBackend:
                 if wid:
                     Q.CGEventSetIntegerValueField(ev, 91, int(wid))
                     Q.CGEventSetIntegerValueField(ev, 92, int(wid))
-                if not self.background and dst_pid:
-                    # Deliver scroll directly to the window under (x, y) without moving the real cursor at all.
-                    Q.CGEventSetFlags(ev, e.flags)
-                    self._tag(ev)
-                    Q.CGEventPostToPid(int(dst_pid), ev)
-                    return
+            elif self.virtual_cursor and not self.background and e.x is not None and e.y is not None:
+                # WeChat/Qt/Electron hit-test wheel events against the live HID pointer location.
+                # Briefly warp while hardware association is decoupled (<1ms); Executor restores immediately.
+                Q.CGWarpMouseCursorPosition((float(e.x), float(e.y)))
+                Q.CGEventSetLocation(ev, (e.x, e.y))
             self._post(ev, e.flags, pid=dst_pid)
             return
         raise ValueError(f"unknown event kind {e.kind}")
