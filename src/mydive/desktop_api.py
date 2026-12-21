@@ -1303,7 +1303,7 @@ class DesktopRuntime:
             result = queue.Queue(maxsize=1)
             with self.lock:
                 task = self.start_task(text, mode=str(mode), display=disp_idx,
-                                       delegated=True, reply=result)
+                                       delegated=True, reply=result, timeout_s=timeout_s)
                 worker = (self._controls.get(task["id"]) or {}).get("worker")
             timed_out = False
             try:
@@ -1312,8 +1312,15 @@ class DesktopRuntime:
                 timed_out = True
                 with self.lock:
                     worker = (self._controls.get(task["id"]) or {}).get("worker") or worker
+                    partial_notes = list((self.active_tasks.get(task["id"]) or {}).get("notes") or [])
                     self.stop_task(task["id"])
-                    summary, failed, turns = "", True, len(self.session_context)
+                    if partial_notes:
+                        lines = [f"- {k}：{v}" for k, v in partial_notes]
+                        summary = f"接近超时（{timeout_s}s）已收口，已采集的要点如下：\n" + "\n".join(lines)
+                        failed = False
+                    else:
+                        summary, failed = "", True
+                    turns = len(self.session_context)
                 if worker is not None:
                     worker.join(timeout=3)
             else:
@@ -1329,9 +1336,13 @@ class DesktopRuntime:
             ][-12:]
             state = done_task["state"] if done_task else "done"
             if timed_out:
-                status = "timeout"
-                ok = False
-                summary = f"执行超时（{timeout_s}s）已自动停止；已完成 {len(clean_steps)} 步，可调用 mydive_observe 核对当前屏幕状态。"
+                if not failed and summary:
+                    status = "partial"
+                    ok = True
+                else:
+                    status = "timeout"
+                    ok = False
+                    summary = f"执行超时（{timeout_s}s）已自动停止；已完成 {len(clean_steps)} 步，可调用 mydive_observe 核对当前屏幕状态。"
             elif state == "stopped":
                 status = "stopped"
                 ok = False
@@ -1603,7 +1614,7 @@ class DesktopRuntime:
             self.broadcast()
 
     def start_task(self, text: str, mode: str | None = None, display: int | None = None,
-                   *, delegated: bool = False, reply: queue.Queue | None = None) -> dict[str, Any]:
+                   *, delegated: bool = False, reply: queue.Queue | None = None, timeout_s: float | None = None) -> dict[str, Any]:
         prompt = text.strip()
         if not prompt:
             raise ValueError("请输入任务内容。")
@@ -1638,6 +1649,8 @@ class DesktopRuntime:
                 "display": int(display or settings.get("display") or 1),
                 "state": "active",
                 "started": time.time(),
+                "timeout_s": float(timeout_s) if timeout_s else None,
+                "notes": [],
                 "steps": [],
             }
             has_drive = any(t["mode"] == "drive" for t in self.active_tasks.values())
@@ -2088,7 +2101,11 @@ class DesktopRuntime:
         except (TypeError, ValueError):
             batch_limit = 50
         effective_turns = 999 if batch_limit <= 0 else max(5, batch_limit)
-        effective_seconds = 600.0 if batch_limit <= 0 else max(180.0, float(effective_turns) * 12.0)
+        task_timeout_s = float(task.get("timeout_s") or 0.0)
+        if task_timeout_s > 0:
+            effective_seconds = task_timeout_s
+        else:
+            effective_seconds = 600.0 if batch_limit <= 0 else max(180.0, float(effective_turns) * 12.0)
 
         from .model_meta import resolve_max_tokens
 
@@ -2130,6 +2147,7 @@ class DesktopRuntime:
             ),
         )
         brain.capturer = capturer
+        brain.task_notes = task["notes"]
         try:
             task_text = task["title"]
             from .act.executor import match_installed_apps_for_text
@@ -2153,6 +2171,9 @@ class DesktopRuntime:
 
             intent_plan = None
             if semantic_enabled and task["mode"] != "guide":
+                # Keep Realtime cold start snappy: don't burn 6s waiting on a slow external Planner proxy
+                # when Realtime itself will drive execution; fall back quickly to the upgraded heuristic plan.
+                intent_timeout = 1.8 if route.kind == "realtime" else 6.0
                 intent_plan = await understand_intent(
                     task_text,
                     provider,
@@ -2160,7 +2181,7 @@ class DesktopRuntime:
                     matched_apps=matched_apps,
                     source=str(task.get("source") or "desktop"),
                     language=cfg.stt_language,
-                    timeout_s=6.0,
+                    timeout_s=intent_timeout,
                 )
                 with self.lock:
                     if self.active_tasks.get(tid) is task:

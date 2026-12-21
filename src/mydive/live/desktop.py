@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from datetime import datetime
 
 from ..brain import RunResult
 from ..desktop_engine import CheckedActions, CommandFailure
@@ -77,6 +78,14 @@ HEADLESS = ToolSpec(
         },
     }, "required": ["ops"]},
 )
+NOTE = ToolSpec(
+    "note",
+    "Record a concise factual finding into your persistent task scratchpad (0ms, no GUI action). Use this in multi-chat or multi-page inspection tasks right after reading each chat/page so you never forget what you already checked or revisit the same item.",
+    {"type": "object", "properties": {
+        "item": {"type": "string", "description": "Short name of the chat, contact, tab, or section just checked (e.g. '陆文龙' or '杨总炒股群')."},
+        "finding": {"type": "string", "description": "Concise factual takeaway with timestamps/key points."},
+    }, "required": ["item", "finding"]},
+)
 FINISH = ToolSpec(
     "finish",
     "End the task. Use done when finished, asked only when user clarification is genuinely required, failed when blocked.",
@@ -96,9 +105,15 @@ When `OCR text` (@x,y) is attached with the screenshot, trust those exact text s
 If any text or icon looks too small or unclear, call `inspect(region=[x1,y1,x2,y2])` to get exact on-device OCR and a crisp zoomed view BEFORE guessing or saying it is unreadable.
 Verify target recipient before sending messages, deleting, or paying. Never type secrets.
 CRITICAL split-pane messaging/mail app rules (WeChat, Feishu/Lark, DingTalk, Slack, Mail):
-- Typing a contact/group name into the search box ONLY filters the left search dropdown—it NEVER switches the right-hand message pane by itself! After typing in search and waiting, you MUST click the exact matching chat item in the search results list (or press `return` when highlighted), wait for the right pane to switch, and VERIFY the chat header title at the top of the right-hand message pane matches the target name BEFORE reading messages, sending messages, or calling `finish`.
+- Always check the `Current local date/time` provided below so you know today's exact date and time (`HH:MM`).
+- Typing a contact/group name into the search box ONLY filters the left search dropdown—it NEVER switches the right-hand message pane by itself! After typing in search, you MUST click the exact matching chat item in the search results list (or press `return` when highlighted), wait for the right pane to switch, and VERIFY the chat header title at the top of the right-hand message pane matches the target name BEFORE reading messages, sending messages, or calling `finish`.
 - NEVER read messages from a different open chat and attribute them to the requested target chat! If the right-hand header does not match (or was clipped out of your inspect crop), check the header or click the matching search result first.
-- When asked to review today's or recent chat history across an app WITHOUT naming a single specific chat (e.g. "查看今天的聊天记录"), do NOT stop after reading only the currently open chat: inspect the left conversation list, identify conversations updated today (showing `HH:MM` or `刚刚` timestamps, excluding `昨天` or older dates), click through the key today chats whose previews are truncated or important (typically 3-8 chats), and present a crisp per-contact/group bullet briefing (`今日聊天要点（截至 HH:MM）`: sender/group, core takeaway, time, pending items).
+- **Check earlier messages from today by scrolling UP the right-hand chat pane**: Inside a chat when checking today's messages, look at the timestamps in the right-hand pane. If the topmost visible message is still from today (no `昨天` / earlier date divider visible above it) and the chat is active, scroll UP (`scroll X Y 0 -8`, with X,Y inside the right message pane) 1–2 times to read earlier messages from today before moving on!
+- **Today's multi-chat overview (unless caller explicitly forbids iterating chats)**:
+  1. Inspect the left conversation list once to identify chats updated today (`HH:MM` or `刚刚`, excluding `昨天` / older dates).
+  2. Skip trivial chats whose sidebar preview is already complete (e.g. single emoji, "没事", "[图片]"). Click only the key active/unread/truncated today chats (typically 2–5 chats).
+  3. **ONE chat click per `act` batch + record in `note`**: NEVER click multiple different chats in one batch, NEVER add redundant `wait 700` after a simple click (the harness waits automatically for the screen to update), call `note(item, finding)` right after reading each chat so `checked_items` tracks your progress, and NEVER click a chat you already inspected!
+  4. When done (or when `urgent_wrap_up` appears), call `finish(status="done", summary="...")` with a crisp per-chat briefing (`今日聊天要点（截至 HH:MM）`: sender/group, core takeaway, key times, action items).
 After submitting (press return, clicking a button, or open), NEVER repeat the same click/submit/navigation while the page is loading or already showing results; call finish immediately once the goal is visibly achieved.
 For read-only observation, chat/email inspection, web search, or Q&A tasks: understand the user's real goal (follow any `Semantic intent` / `Deliverable` notes in context), read the actual visible content via screenshot + `inspect`/OCR or `browser("read")`, and call `finish(status="done", summary="...")` with concrete extracted findings—NEVER end with a bare "已打开/已查看/已搜索".
 For a deterministic single-batch GUI task, you MAY set done_if_ok=true and summary="..." inside act to complete immediately without an extra round trip.
@@ -113,14 +128,14 @@ def _commands_hint(plat: str) -> str:
         f"- press #N | type #N \"text\" | focus #N (exact AX element commands when Elements list is present—prefer over clicks!)\n"
         f'- press {mod}+t (new browser tab) | press {mod}+l (focus address bar) | press {mod}+f (search in app) | press return | press {mod}+a | press backspace\n'
         f'- type "text" | wait MS (e.g. wait 800)\n'
-        f"- click X Y | double X Y | move X Y | drag X1 Y1 X2 Y2 | scroll X Y DX DY (X,Y in 0..1000; DY in small line units -15..15, positive scrolls down)\n"
+        f"- click X Y | double X Y | move X Y | drag X1 Y1 X2 Y2 | scroll X Y DX DY (X,Y in 0..1000; DY in line units -15..15: negative DY like -8 scrolls UP to see earlier chat history, positive DY like 8 scrolls DOWN)\n"
         f"IMPORTANT accuracy rules:\n"
         f"1. When asked to open an installed desktop app (even with spaces or slight spelling differences), call open \"AppName\" DIRECTLY first—do NOT search for it in Finder or Google.\n"
         f"2. Check Frontmost app first: if the target app is not frontmost, call open \"App\" before pressing shortcuts or typing.\n"
         f"3. STRONGLY prefer open \"App\" / open \"https://...\", keyboard shortcuts ({mod}+t, {mod}+l, {mod}+f, return), and AX element commands (press #N / type #N) over pixel clicking. Only use click X Y when no shortcut or #N element applies, and aim at the exact visual center—never guess rough coordinates.\n"
         f"4. In browsers (Firefox, Chrome, Safari, Edge): open the browser if not frontmost, then press {mod}+t for a new tab (or {mod}+l for address bar), type URL/query, and press return—or open \"https://...\" directly.\n"
-        f"5. In messaging apps (WeChat, Feishu, DingTalk, Slack): use press {mod}+f to focus search, type the target name and wait, then on the NEXT screenshot click the matching search result (or press return) and confirm the right-hand chat header title matches before reading or sending.\n"
-        f"6. Stop a batch before any step that depends on a new page, focus change, or search results."
+        f"5. In messaging apps (WeChat, Feishu, DingTalk, Slack): use press {mod}+f to focus search, type the target name and wait, then on the NEXT screenshot click the matching search result (or press return) and confirm the right-hand chat header title matches before reading or sending. Click AT MOST ONE chat per act batch, NEVER revisit an already-checked chat, and scroll UP the right message pane (`scroll X Y 0 -8`) when earlier today messages may be above the visible area.\n"
+        f"6. Do NOT append redundant `wait 700` after a plain click—MyDive automatically waits for the UI to settle and sends you the fresh screenshot. Stop a batch before any step that depends on a new page, focus change, or search results."
     )
 
 
@@ -152,6 +167,32 @@ class DesktopSession:
         self._pending_calls = 0
         self._reply_lock = asyncio.Lock()
         self._typed_without_select = False
+        self._visited_clicks: list[tuple[int, int]] = []
+        self._notes: list[tuple[str, str]] = []
+        self._started_at: float = 0.0
+
+    def _scratchpad_fields(self) -> dict:
+        if not self._notes:
+            return {}
+        return {"checked_items": [item for item, _ in self._notes[-12:]]}
+
+    def _time_budget_fields(self) -> dict:
+        max_s = float(getattr(self.brain.cfg, "max_seconds", 0.0) or 0.0)
+        if max_s <= 0 or self._started_at <= 0:
+            return {}
+        elapsed = max(0.0, self.brain.clock.now() - self._started_at)
+        remaining = max(0.0, max_s - elapsed)
+        out: dict = {"elapsed_s": round(elapsed, 1)}
+        if max_s <= 180.0:
+            out["remaining_s"] = round(remaining, 1)
+            wrap_threshold = max(10.0, min(14.0, max_s * 0.28))
+            if remaining <= wrap_threshold:
+                out["urgent_wrap_up"] = (
+                    f"TIME BUDGET ALMOST UP ({round(remaining, 1)}s left before timeout). "
+                    "STOP clicking or scrolling further and call finish(status='done', summary='...') IMMEDIATELY "
+                    "with all concrete findings you have already observed!"
+                )
+        return out
 
     def check(self):
         if self.brain._stopping():
@@ -219,6 +260,25 @@ class DesktopSession:
 
     async def act(self, ev: LiveEvent, frame: Frame):
         lines = ev.args.get("lines")
+        truncated_multi_click = False
+        revisited_click_pt: tuple[int, int] | None = None
+        if isinstance(lines, list) and len(lines) > 1:
+            # Harness guard: prevent blind multi-chat switching in a single batch
+            # (e.g. `click A -> wait 700 -> click B -> wait 700 -> click C`), which skips
+            # screenshots of intermediate chats. Stop after the first click when followed
+            # by another distinct click (ignoring wait between them).
+            click_indices = [
+                idx for idx, l in enumerate(lines)
+                if isinstance(l, str) and l.strip().lower().startswith("click ")
+            ]
+            if len(click_indices) >= 2:
+                has_type_between = any(
+                    isinstance(l, str) and l.strip().lower().startswith(("type ", "press "))
+                    for l in lines[click_indices[0] + 1 : click_indices[1]]
+                )
+                if not has_type_between:
+                    lines = lines[: click_indices[0] + 1]
+                    truncated_multi_click = True
         sig = " | ".join(
             l.strip() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and not l.strip().lower().startswith("wait ")
         )
@@ -274,6 +334,15 @@ class DesktopSession:
                     ll.startswith("press ") and any(k in ll for k in ("return", "enter", "escape"))
                 ):
                     self._typed_without_select = False
+                if ll.startswith("click "):
+                    parts = ll.split()
+                    if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+                        pt = (int(parts[1]), int(parts[2]))
+                        if any(abs(pt[0] - vx) <= 28 and abs(pt[1] - vy) <= 28 for vx, vy in self._visited_clicks):
+                            revisited_click_pt = pt
+                        else:
+                            self._visited_clicks.append(pt)
+                            del self._visited_clicks[:-20]
         done_if_ok = bool(ev.args.get("done_if_ok"))
         done_summary = str(ev.args.get("summary") or "").strip()
         if done_if_ok and posted > 0 and not self.brain._stopping():
@@ -327,12 +396,25 @@ class DesktopSession:
             tpid = getattr(self.brain.executor.backend, "target_pid", None)
             if tpid:
                 payload["target_pid"] = int(tpid)
+        if truncated_multi_click:
+            payload["note"] = (
+                "Executed only the first click in this batch so you can view the newly opened screen "
+                "before clicking another item (avoid batching multiple chat clicks together)."
+            )
+        if revisited_click_pt is not None:
+            payload["revisit_warning"] = (
+                f"You already clicked near ({revisited_click_pt[0]}, {revisited_click_pt[1]}) earlier in this task! "
+                "Do NOT revisit the same chat/item again. Scroll UP the right-hand message pane (`scroll X Y 0 -8`) "
+                "if you need earlier today messages, move to an UNVISITED item, or call finish(status='done', summary='...') now."
+            )
         if self._typed_without_select:
             payload["warning"] = (
                 "Text was typed without pressing return or clicking a search result afterward. "
                 "In split-pane apps (WeChat/Feishu/DingTalk/Mail), typing in the search box does NOT switch the right-hand chat pane—"
                 "click the matching search result (or press return) and verify the right-hand chat header matches before reading or finishing."
             )
+        payload.update(self._scratchpad_fields())
+        payload.update(self._time_budget_fields())
         if 0 < max_batches < 999 and len(self.ids) >= max_batches - 1:
             payload["note"] = "Action budget almost reached; call finish(status, summary) now with what you observed."
         await self._finish_tool_result(ev.call_id, ev.name, payload)
@@ -415,6 +497,8 @@ class DesktopSession:
                         "Reminder: your last action typed text without clicking a search result or pressing return. "
                         "Verify the active chat/page header title matches the requested target before reporting these messages as the target chat."
                     )
+                payload.update(self._scratchpad_fields())
+                payload.update(self._time_budget_fields())
             except Exception as exc:
                 payload = {"ok": False, "error": str(exc)[:180]}
         pre_frame = None
@@ -489,7 +573,20 @@ class DesktopSession:
                     if 0 < max_batches < 999 and len(self.ids) >= max_batches:
                         raise CommandFailure(f"已达到单任务步数上限（{max_batches} 批），可点击「继续执行」接着完成。")
                     self.ids.add(ev.call_id)
-                    if ev.name == "inspect":
+                    if ev.name == "note":
+                        item = str(ev.args.get("item") or "").strip()[:80]
+                        finding = str(ev.args.get("finding") or "").strip()[:300]
+                        if item and finding:
+                            # Upsert by item name so re-reads don't duplicate
+                            self._notes = [(k, v) for k, v in self._notes if k != item]
+                            self._notes.append((item, finding))
+                            if hasattr(self.brain, "task_notes") and isinstance(self.brain.task_notes, list):
+                                self.brain.task_notes[:] = list(self._notes)
+                            self.brain.print(f"记录要点：{item}")
+                        self._pending_calls += 1
+                        note_payload = {"ok": True, "recorded": len(self._notes), **self._scratchpad_fields(), **self._time_budget_fields()}
+                        self.headless_jobs.add(asyncio.create_task(self._finish_tool_result(ev.call_id, ev.name, note_payload)))
+                    elif ev.name == "inspect":
                         self._pending_calls += 1
                         self.headless_jobs.add(asyncio.create_task(self._run_inspect(ev)))
                     elif ev.name in ("browser", "headless"):
@@ -517,8 +614,12 @@ class DesktopSession:
             await stream.aclose()
 
     async def run(self, text: str, frame: Frame, context: str) -> RunResult:
+        self._started_at = self.brain.clock.now()
         plat = local_platform()
-        instructions = PROMPT + f"OS: {plat}. Screen: {frame.width}x{frame.height}.\n"
+        now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M (%a, %z)")
+        max_s = float(getattr(self.brain.cfg, "max_seconds", 0.0) or 0.0)
+        budget_line = f"Time budget: {int(max_s)}s (call finish BEFORE timeout with your findings).\n" if 0 < max_s <= 180.0 else ""
+        instructions = PROMPT + f"OS: {plat}. Screen: {frame.width}x{frame.height}. Current local date/time: {now_str}.\n" + budget_line
         if self.brain.cfg.background:
             instructions += (
                 "Mode: BACKGROUND. Input events are delivered directly to the target app process without moving the user's real cursor or stealing focus. "
@@ -526,7 +627,7 @@ class DesktopSession:
                 "Do NOT repeat the same command if the page does not respond—report clearly via finish(failed, ...) instead.\n"
             )
         instructions += "Read only. Explain, never act." if self.guide else _commands_hint(plat)
-        tools = [INSPECT, BROWSER, HEADLESS, FINISH] if self.guide else [ACT, INSPECT, BROWSER, HEADLESS, FINISH]
+        tools = [INSPECT, NOTE, BROWSER, HEADLESS, FINISH] if self.guide else [ACT, INSPECT, NOTE, BROWSER, HEADLESS, FINISH]
         tasks = []
         try:
             await self.backend.connect(instructions, tools)
@@ -540,7 +641,9 @@ class DesktopSession:
             app_hint = f"Matching installed apps on this {plat}: {', '.join(matched_apps)}\n" if matched_apps else ""
             self.last_observation = self.sent
             self.response_done.clear()
-            await self.backend.send_text(history + app_hint + "Current user request: " + text)
+            await self.backend.send_text(
+                f"Current local date/time: {now_str}\n" + history + app_hint + "Current user request: " + text
+            )
             tasks = [asyncio.create_task(self.pump()), asyncio.create_task(self.converse())]
             ready, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             if tasks[0] in ready:

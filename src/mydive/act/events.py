@@ -107,14 +107,21 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
 
     if v == "scroll":
         x, y = mapping.to_global(a["x"], a["y"])
-        # Model gives pixel deltas in screenshot space (positive dy = content moves
-        # down the page, i.e. scroll down). CGEvent line units: negative = down.
-        lines_y = -round(a["dy"] / SCROLL_PX_PER_LINE) if a["dy"] else 0
-        lines_x = -round(a["dx"] / SCROLL_PX_PER_LINE) if a["dx"] else 0
-        if a["dy"] and lines_y == 0:
-            lines_y = -1 if a["dy"] > 0 else 1
-        if a["dx"] and lines_x == 0:
-            lines_x = -1 if a["dx"] > 0 else 1
+        # Small deltas (|d| <= 30) are already in scroll line units (positive = scroll down,
+        # negative = scroll up); larger deltas (|d| > 30) are pixel deltas converted at 40px/line.
+        # CGEvent / Windows wheel units: negative = down, positive = up.
+        def _to_lines(val: int) -> int:
+            if not val:
+                return 0
+            if abs(val) > 30:
+                lines = int(round(val / SCROLL_PX_PER_LINE)) or (1 if val > 0 else -1)
+            else:
+                lines = int(val)
+            lines = max(-15, min(15, lines))
+            return -lines
+
+        lines_y = _to_lines(int(a["dy"]))
+        lines_x = _to_lines(int(a["dx"]))
         return [OSEvent("mouse_move", x, y, flags=f), OSEvent("scroll", x, y, dx=lines_x, dy=lines_y, flags=f)]
 
     if v == "type":

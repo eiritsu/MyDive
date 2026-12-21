@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -73,15 +74,20 @@ _QUOTED_NAME_RE = re.compile(r"[\"“「『]([^\"”」』]{2,24})[\"”」』]"
 _DAILY_OVERVIEW_RE = re.compile(r"(今天|今日|最近|最新|未读|全部|所有).{0,8}(聊天|消息|记录|对话|邮件)", re.I)
 
 
+_NO_ITERATE_RE = re.compile(r"(不要遍历|不遍历|无需遍历|只看当前|仅看当前|只查看当前|仅查看首页)", re.I)
+
+
 def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, source: str = "desktop") -> IntentPlan:
     """Fast (<1ms) deterministic fallback classifier so execution never blocks on LLM errors."""
     raw = " ".join(str(task_text or "").split())
+    now_hhmm = datetime.now().astimezone().strftime("%H:%M")
     apps_hint = f"（本机已安装应用：{', '.join(matched_apps)}）" if matched_apps else ""
     has_search = bool(_SEARCH_RE.search(raw))
     has_inspect = bool(_INSPECT_RE.search(raw))
     is_chat_task = bool(_CHAT_APP_RE.search(raw))
     quoted = _QUOTED_NAME_RE.findall(raw)
     has_specific_chat = bool(quoted) or bool(re.search(r"(进入群聊|打开群聊|群[「“\"']|给.{1,16}(发|看))", raw))
+    forbid_iterate = bool(_NO_ITERATE_RE.search(raw))
 
     if has_search:
         return IntentPlan(
@@ -103,29 +109,45 @@ def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, s
         return IntentPlan(
             raw_task=raw,
             kind="inspect_report",
-            core_goal=f"进入{target_label}并核对标题后提取真实聊天要点：{raw}",
+            core_goal=f"进入{target_label}并核对标题后完整读取今日聊天要点（截至 {now_hhmm}）：{raw}",
             subgoals=[
                 f"打开目标应用{apps_hint}并搜索{target_label}",
                 f"必须点击搜索结果或回车真正切入{target_label}，并核对右侧聊天窗口顶部标题一致（绝不读取旧窗口）",
-                "读取当前会话中可见的今日/最新消息内容、发送人与时间，整理清晰要点回报用户",
+                "检查右侧聊天窗消息时间：若顶部仍为今天消息（未见昨天或更早日期分隔），在右侧聊天区向上滚动 1–2 次补全今天更早的消息",
+                "整理清晰要点回报用户（发送人、时间、核心内容）",
             ],
-            deliverable=f"确认右侧聊天顶部标题为{target_label}后再输出真实可见的消息要点（发送人、时间、核心内容）；严禁把其他会话内容误报给用户。",
+            deliverable=f"确认右侧聊天顶部标题为{target_label}后再输出今天可见的消息要点（截至 {now_hhmm}）；严禁把其他会话内容误报给用户。",
             needs_content_report=True,
             follow_up_hint="" if source == "mcp" else "如需翻看更早记录或代为回复，请告诉我。",
             source_llm=False,
         )
     if has_inspect and is_chat_task and _DAILY_OVERVIEW_RE.search(raw):
+        if forbid_iterate:
+            return IntentPlan(
+                raw_task=raw,
+                kind="inspect_report",
+                core_goal=f"快速读取左侧今日会话列表与右侧当前会话今日消息（截至 {now_hhmm}，不遍历所有会话）：{raw}",
+                subgoals=[
+                    f"打开目标应用{apps_hint}并查看左侧今日（HH:MM / 刚刚）会话列表预览",
+                    "读取右侧当前已打开会话的今日消息；若顶部仍为今天消息则向上滚动右侧 1 次补全今日记录（不重复点击其他会话）",
+                    f"输出《今日聊天要点（截至 {now_hhmm}）》并立即结束",
+                ],
+                deliverable=f"严格遵守不遍历约束，输出左侧今日会话列表摘要与右侧当前会话今日消息要点（截至 {now_hhmm}）。",
+                needs_content_report=True,
+                follow_up_hint="" if source == "mcp" else "如需点开某条会话查看详情，请告诉我。",
+                source_llm=False,
+            )
         return IntentPlan(
             raw_task=raw,
             kind="inspect_report",
-            core_goal=f"巡检今日所有有更新的会话并整理《今日聊天要点》：{raw}",
+            core_goal=f"巡检今日活跃会话并整理《今日聊天要点（截至 {now_hhmm}）》：{raw}",
             subgoals=[
-                f"打开目标应用{apps_hint}并查看左侧会话列表",
-                "识别今天/最近有更新（显示 HH:MM 或 刚刚，排除昨天及更早日期）的关键会话",
-                "逐个点击预览不全或有未读的今日会话（通常 3–8 个）读取核心内容、时间与待办",
-                "按「联系人/群：核心事项、关键时间与待办」输出精炼的《今日聊天要点》",
+                f"打开目标应用{apps_hint}并识别左侧今天有更新（HH:MM / 刚刚，排除昨天及更早）的会话",
+                "跳过预览已完整的简单消息，仅对关键/未读/截断的今日会话逐个点进（每批只点 1 个，绝不重复点已看过会话）",
+                "在右侧活跃聊天区检查时间戳：若顶部仍是今天消息，向上滚动右侧 1 次补全今天更早内容",
+                f"在时间预算内按「联系人/群：核心事项、时间与待办」输出《今日聊天要点（截至 {now_hhmm}）》",
             ],
-            deliverable="输出覆盖多个今日活跃会话的《今日聊天要点（截至当前时间）》，每条包含联系人/群、核心内容、时间或待回应事项；禁止只看当前打开的单个窗口就结束。",
+            deliverable=f"输出覆盖今日关键活跃会话的《今日聊天要点（截至 {now_hhmm}）》，包含联系人/群、核心内容、时间与待办；禁止重复点击同一会话或拖到超时。",
             needs_content_report=True,
             follow_up_hint="" if source == "mcp" else "如需深入查看某一条会话或代为回复，请告诉我。",
             source_llm=False,
@@ -237,7 +259,9 @@ async def understand_intent(
     if provider is None or (len(raw) <= 10 and not base.needs_content_report and _PURE_ACTION_PREFIX_RE.search(raw)):
         return base
 
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M (%a, %z)")
     ctx_lines = [
+        f"当前本机时间: {now_str}",
         f"调用来源: {source} ({'外部 Agent 宿主代理，需返回客观结构化结果、不要闲聊' if source == 'mcp' else '桌面端用户直接交互'})",
         f"用户语言: {language or 'zh'}",
         f"用户原始输入: {raw}",
