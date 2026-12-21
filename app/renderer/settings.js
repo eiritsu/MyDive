@@ -1611,23 +1611,76 @@ function renderMcpCli() {
 
 // MARK: - 5. Shortcuts, Permissions & Privacy Workspace
 
+const CODE_TO_ACCEL_KEY = {
+  Space: "Space",
+  Escape: "Escape",
+  Tab: "Tab",
+  Enter: "Return",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Backquote: "`",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+};
+
+let shortcutNotice = "";
+let shortcutNoticeIsErr = false;
+
 function keyEventToAccel(e) {
   const mods = [];
-  if (e.metaKey || e.ctrlKey) mods.push("CommandOrControl");
+  if (meta?.platform === "darwin") {
+    if (e.metaKey) mods.push("CommandOrControl");
+    if (e.ctrlKey) mods.push("Control");
+  } else if (e.ctrlKey || e.metaKey) {
+    mods.push("CommandOrControl");
+  }
   if (e.altKey) mods.push("Alt");
   if (e.shiftKey) mods.push("Shift");
-  if (!mods.length) return null;
-  if (new Set(["Meta", "Control", "Alt", "Shift"]).has(e.key)) return null;
-  const key = e.key === " " ? "Space" : e.key === "Escape" ? "Escape" : e.key.length === 1 ? e.key.toUpperCase() : e.key;
+  const code = e.code || "";
+  if (new Set(["Meta", "Control", "Alt", "Shift"]).has(e.key) || /^(Meta|Control|Alt|Shift)(Left|Right)$/.test(code)) {
+    return null;
+  }
+  let key = "";
+  if (/^Key([A-Z])$/.test(code)) key = code.slice(3);
+  else if (/^Digit([0-9])$/.test(code)) key = code.slice(5);
+  else if (/^F([1-9]|1[0-2])$/.test(code)) key = code;
+  else if (CODE_TO_ACCEL_KEY[code]) key = CODE_TO_ACCEL_KEY[code];
+  else if (e.key === " ") key = "Space";
+  else if (e.key === "Escape") key = "Escape";
+  else if (e.key && e.key.length === 1 && /^[a-zA-Z0-9]$/.test(e.key)) key = e.key.toUpperCase();
+  if (!key) return null;
+  // Function keys F1-F12 may be bound standalone; all other keys require at least one modifier.
+  if (!mods.length && !/^F([1-9]|1[0-2])$/.test(key)) return null;
   return [...mods, key].join("+");
+}
+
+function normAccelKey(acc) {
+  return String(acc || "").trim().toLowerCase();
 }
 
 function renderSystem() {
   const s = state?.settings || {};
+  const stMap = meta?.shortcutStatus || {};
   const shortcutRows = [
-    ["shortcut_voice", "全局语音输入（一键开始 / 结束）", s.shortcut_voice || "Alt+Space"],
-    ["shortcut_open", "唤起任务面板", s.shortcut_open || "CommandOrControl+Shift+Space"],
-    ["shortcut_stop", "全局紧急停止", s.shortcut_stop || "CommandOrControl+Shift+Escape"],
+    ["shortcut_voice", "全局语音输入（一键开始 / 结束）", s.shortcut_voice ?? "Alt+Space", stMap.voiceOk],
+    ["shortcut_open", "唤起任务面板", s.shortcut_open ?? "CommandOrControl+Shift+Space", stMap.openOk],
+    ["shortcut_stop", "全局紧急停止", s.shortcut_stop ?? "CommandOrControl+Shift+Escape", stMap.stopOk],
   ];
 
   $("paneBody").innerHTML = `
@@ -1639,17 +1692,29 @@ function renderSystem() {
       <div class="card">
         ${shortcutRows
           .map(
-            ([field, title, val]) => `
+            ([field, title, val, ok]) => {
+              const badge = !val
+                ? `<span class="pill">未设置</span>`
+                : ok === false
+                  ? `<span class="pill" style="color:var(--danger);border-color:color-mix(in srgb,var(--danger) 40%,transparent)">冲突未生效</span>`
+                  : `<span class="pill accent">已生效</span>`;
+              return `
           <div class="row">
-            <div class="row-info"><span class="row-title">${title}</span></div>
-            <div class="row-actions">
-              <span class="keycap" id="kc_${field}">${esc(formatAccel(val))}</span>
-              <button class="btn btn-sm" data-record="${field}">修改</button>
+            <div class="row-info">
+              <span class="row-title">${title}</span>
             </div>
-          </div>`
+            <div class="row-actions">
+              ${badge}
+              <span class="keycap" id="kc_${field}">${val ? esc(formatAccel(val)) : "未设置"}</span>
+              <button class="btn btn-sm" data-record="${field}">修改</button>
+              <button class="btn btn-sm" data-clear-shortcut="${field}" ${val ? "" : "disabled"}>清除</button>
+            </div>
+          </div>`;
+            }
           )
           .join("")}
-        <div class="row-note">点击「修改」后直接按下新组合键（需含 ⌘ / Ctrl / ⌥ 修饰键），按 Esc 取消录制。</div>
+        ${shortcutNotice ? `<div class="row-note" style="${shortcutNoticeIsErr ? "color:var(--danger)" : "color:var(--accent)"}">${esc(shortcutNotice)}</div>` : ""}
+        <div class="row-note">点击「修改」后直接按下新组合键（支持自动覆盖内部重复快捷键；录制时会临时暂停旧快捷键防止拦截），按 Esc 取消录制。</div>
       </div>
     </div>
 
@@ -1693,48 +1758,112 @@ function renderSystem() {
 
   releasePermissions = mountPermissions($("permissions"), meta);
 
+  const labelByField = {
+    shortcut_voice: "全局语音输入",
+    shortcut_open: "唤起任务面板",
+    shortcut_stop: "全局紧急停止",
+  };
+  const okKeyByField = {
+    shortcut_voice: "voiceOk",
+    shortcut_open: "openOk",
+    shortcut_stop: "stopOk",
+  };
+
+  async function applyShortcutPatch(patch, activeField = "", overwrittenLabel = "") {
+    const cur = state?.settings || {};
+    const nextOpen = "shortcut_open" in patch ? patch.shortcut_open : (cur.shortcut_open ?? "CommandOrControl+Shift+Space");
+    const nextVoice = "shortcut_voice" in patch ? patch.shortcut_voice : (cur.shortcut_voice ?? "Alt+Space");
+    const nextStop = "shortcut_stop" in patch ? patch.shortcut_stop : (cur.shortcut_stop ?? "CommandOrControl+Shift+Escape");
+    const res = await window.mydive.setShortcuts({ open: nextOpen, voice: nextVoice, stop: nextStop });
+    if (meta) meta.shortcutStatus = { openOk: res.openOk, voiceOk: res.voiceOk, stopOk: res.stopOk };
+    const newVal = activeField ? patch[activeField] : "";
+    const activeOk = activeField ? res[okKeyByField[activeField]] : true;
+    if (activeField && newVal && activeOk === false) {
+      shortcutNoticeIsErr = true;
+      shortcutNotice = `快捷键 ${formatAccel(newVal)} 已被系统或其他软件占用（例如窗口菜单 / 截图 / 输入法），未生效；请换一个组合键或关闭冲突软件。`;
+    } else if (overwrittenLabel) {
+      shortcutNoticeIsErr = false;
+      shortcutNotice = `已生效并自动覆盖原「${overwrittenLabel}」的快捷键（原功能已设为未设置）。`;
+    } else {
+      const conflicts = [];
+      if (nextVoice && res.voiceOk === false) conflicts.push(`语音(${formatAccel(nextVoice)})`);
+      if (nextOpen && res.openOk === false) conflicts.push(`面板(${formatAccel(nextOpen)})`);
+      if (nextStop && res.stopOk === false) conflicts.push(`急停(${formatAccel(nextStop)})`);
+      if (conflicts.length) {
+        shortcutNoticeIsErr = true;
+        shortcutNotice = `以下快捷键被系统或其他软件占用未生效：${conflicts.join("、")}，建议点击「修改」更换。`;
+      } else {
+        shortcutNoticeIsErr = false;
+        shortcutNotice = "";
+      }
+    }
+    await saveSettings(patch);
+  }
+
   if (state) {
     document.querySelectorAll("[data-record]").forEach((btn) => {
-      btn.onclick = () => {
+      btn.onclick = async () => {
         keyCaptureStop?.();
         const field = btn.dataset.record;
         const kc = $(`kc_${field}`);
         btn.textContent = "请按键…";
         kc.textContent = "等待组合键";
+        // Suspend registered global shortcuts while recording so existing bindings cannot swallow the new keypress.
+        await window.mydive.suspendShortcuts?.().catch(() => {});
+        const cur = state?.settings || {};
+        const restoreExisting = () => window.mydive.setShortcuts({
+          open: cur.shortcut_open ?? "CommandOrControl+Shift+Space",
+          voice: cur.shortcut_voice ?? "Alt+Space",
+          stop: cur.shortcut_stop ?? "CommandOrControl+Shift+Escape",
+        }).catch(() => {});
         const onKey = async (e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-            stop();
+          if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+            stop(true);
             return render();
           }
           const acc = keyEventToAccel(e);
           if (!acc) return;
-          stop();
-          await window.mydive.setShortcuts({
-            open: field === "shortcut_open" ? acc : s.shortcut_open,
-            voice: field === "shortcut_voice" ? acc : s.shortcut_voice,
-            stop: field === "shortcut_stop" ? acc : s.shortcut_stop,
-          });
-          await saveSettings({ [field]: acc });
+          stop(false);
+          const patch = { [field]: acc };
+          const overwritten = [];
+          for (const other of ["shortcut_voice", "shortcut_open", "shortcut_stop"]) {
+            if (other === field) continue;
+            const otherVal = cur[other] ?? (other === "shortcut_voice" ? "Alt+Space" : other === "shortcut_open" ? "CommandOrControl+Shift+Space" : "CommandOrControl+Shift+Escape");
+            if (otherVal && normAccelKey(otherVal) === normAccelKey(acc)) {
+              patch[other] = "";
+              overwritten.push(labelByField[other]);
+            }
+          }
+          await applyShortcutPatch(patch, field, overwritten.join("、"));
         };
-        const stop = () => {
+        const stop = (restore = true) => {
           window.removeEventListener("keydown", onKey, true);
           keyCaptureStop = null;
+          if (restore) restoreExisting();
         };
-        keyCaptureStop = stop;
+        keyCaptureStop = () => stop(true);
         window.addEventListener("keydown", onKey, true);
       };
     });
 
+    document.querySelectorAll("[data-clear-shortcut]").forEach((btn) => {
+      btn.onclick = async () => {
+        keyCaptureStop?.();
+        const field = btn.dataset.clearShortcut;
+        await applyShortcutPatch({ [field]: "" }, field);
+      };
+    });
+
     $("btnResetShortcuts").onclick = async () => {
+      keyCaptureStop?.();
       const def = {
         shortcut_open: "CommandOrControl+Shift+Space",
         shortcut_voice: "Alt+Space",
         shortcut_stop: "CommandOrControl+Shift+Escape",
       };
-      await window.mydive.setShortcuts({ open: def.shortcut_open, voice: def.shortcut_voice, stop: def.shortcut_stop });
-      await saveSettings(def);
+      await applyShortcutPatch(def);
     };
     $("chkSeeSelf").onchange = (e) => saveSettings({ let_model_see: e.target.checked });
     $("chkMemory").onchange = (e) => saveSettings({ memory_enabled: e.target.checked });

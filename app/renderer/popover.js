@@ -467,9 +467,13 @@ $("modeSegments").onclick = async (event) => {
 };
 
 metaReady.then(({ bridgeURL, shortcut, voiceShortcut, stopShortcut }) => {
-  $("shortcutKey").textContent = shortcut || "⌘⇧Space";
-  $("voiceKey").textContent = voiceShortcut || "⌥Space";
-  $("stopHint").textContent = `${stopShortcut || "⌘⇧Esc"} 急停`;
+  const applyShortcutHints = ({ shortcut: sOpen, voiceShortcut: sVoice, stopShortcut: sStop }) => {
+    $("shortcutKey").textContent = sOpen || "未设置";
+    $("voiceKey").textContent = sVoice || "未设置";
+    $("stopHint").textContent = sStop ? `${sStop} 急停` : "急停未设";
+  };
+  applyShortcutHints({ shortcut, voiceShortcut, stopShortcut });
+  window.mydive.onShortcutsUpdated?.(applyShortcutHints);
   $("btnSettings").innerHTML = icon("sliders", 15);
   $("btnSettings").onclick = () => window.mydive.openSettings("general");
   $("routeLine").onclick = () => window.mydive.openSettings("models");

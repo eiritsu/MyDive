@@ -22,6 +22,8 @@ contextBridge.exposeInMainWorld("mydive", {
   onPopoverShown: (fn) => ipcRenderer.on("popover-shown", () => fn()),
   onToggleVoice: (fn) => ipcRenderer.on("toggle-voice", () => fn()),
   onSettingsTab: (fn) => ipcRenderer.on("settings-tab", (_e, tab) => fn(tab)),
+  onShortcutsUpdated: (fn) => ipcRenderer.on("shortcuts-updated", (_e, payload) => fn(payload)),
+  suspendShortcuts: () => ipcRenderer.invoke("suspend-shortcuts"),
   setShortcuts: (cfg) => ipcRenderer.invoke("set-shortcuts", cfg),
   setLoginItem: (on) => ipcRenderer.invoke("set-login-item", Boolean(on)),
   copyText: (text) => ipcRenderer.invoke("copy-text", String(text ?? "")),

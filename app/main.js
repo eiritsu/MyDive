@@ -18,6 +18,7 @@ let setupWin = null;
 let shortcutOpen = "CommandOrControl+Shift+Space";
 let shortcutVoice = "Alt+Space";
 let shortcutStop = "CommandOrControl+Shift+Escape";
+let shortcutStatus = { openOk: null, voiceOk: null, stopOk: null };
 let recordingVoice = false;
 let popoverMovedByUser = false;
 let buddyFollowCursor = true;
@@ -497,18 +498,26 @@ function triggerVoiceFromShortcut() {
 
 function registerShortcuts({ open, voice, stop } = {}) {
   globalShortcut.unregisterAll();
-  if (open !== undefined) shortcutOpen = open || "";
-  if (voice !== undefined) shortcutVoice = voice || "";
-  if (stop !== undefined) shortcutStop = stop || "";
-  let openOk = false, voiceOk = false, stopOk = false;
+  if (open !== undefined) shortcutOpen = String(open || "").trim();
+  if (voice !== undefined) shortcutVoice = String(voice || "").trim();
+  if (stop !== undefined) shortcutStop = String(stop || "").trim();
+  let openOk = null, voiceOk = null, stopOk = null;
   if (shortcutOpen) {
-    try { openOk = globalShortcut.register(shortcutOpen, togglePopover); } catch {}
+    try { openOk = globalShortcut.register(shortcutOpen, togglePopover); } catch { openOk = false; }
   }
   if (shortcutVoice) {
-    try { voiceOk = globalShortcut.register(shortcutVoice, triggerVoiceFromShortcut); } catch {}
+    try { voiceOk = globalShortcut.register(shortcutVoice, triggerVoiceFromShortcut); } catch { voiceOk = false; }
   }
   if (shortcutStop) {
-    try { stopOk = globalShortcut.register(shortcutStop, stopRunningTask); } catch {}
+    try { stopOk = globalShortcut.register(shortcutStop, stopRunningTask); } catch { stopOk = false; }
+  }
+  shortcutStatus = { openOk, voiceOk, stopOk };
+  if (popoverWin && !popoverWin.isDestroyed()) {
+    popoverWin.webContents.send("shortcuts-updated", {
+      shortcut: formatAccel(shortcutOpen),
+      voiceShortcut: formatAccel(shortcutVoice),
+      stopShortcut: formatAccel(shortcutStop),
+    });
   }
   return { open: shortcutOpen, voice: shortcutVoice, stop: shortcutStop, openOk, voiceOk, stopOk };
 }
@@ -549,8 +558,13 @@ ipcMain.handle("get-meta", () => ({
   shortcut: formatAccel(shortcutOpen),
   voiceShortcut: formatAccel(shortcutVoice),
   stopShortcut: formatAccel(shortcutStop),
+  shortcutStatus,
   loginItem: app.getLoginItemSettings().openAtLogin,
 }));
+ipcMain.handle("suspend-shortcuts", () => {
+  globalShortcut.unregisterAll();
+  return true;
+});
 ipcMain.handle("set-shortcuts", (_e, cfg) => registerShortcuts(cfg));
 ipcMain.handle("set-login-item", (_e, openAtLogin) => {
   try {
