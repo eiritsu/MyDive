@@ -2003,20 +2003,31 @@ def make_handler(runtime: DesktopRuntime):
             self._cors_origin = origin
             return True
 
-        def end_headers(self) -> None:
+        def _send_packet(self, body: bytes = b"") -> None:
+            """Flush HTTP status, headers, and body in a single socket write.
+
+            Some Windows WFP/LSP security filters (e.g. DGS/Huorong) drop the
+            second send() on localhost sockets when headers and body are split.
+            """
             if self._cors_origin is not None:
                 self.send_header("Access-Control-Allow-Origin", self._cors_origin)
             self.send_header("Vary", "Origin")
-            super().end_headers()
+            buf = getattr(self, "_headers_buffer", [])
+            buf.append(b"\r\n")
+            if body:
+                buf.append(body)
+            payload = b"".join(buf)
+            self._headers_buffer = []
+            self.wfile.write(payload)
 
         def _send_json(self, code: int, data: Any) -> None:
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            self._send_packet(raw)
 
         def _read_json(self) -> dict[str, Any]:
             n = int(self.headers.get("Content-Length") or 0)
@@ -2028,7 +2039,8 @@ def make_handler(runtime: DesktopRuntime):
             self.send_response(204)
             self.send_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.end_headers()
+            self.send_header("Connection", "close")
+            self._send_packet()
 
         def do_GET(self):
             path = urlsplit(self.path).path
@@ -2084,15 +2096,14 @@ def make_handler(runtime: DesktopRuntime):
                 self._send_json(200, asyncio.run(cdp_status()))
                 return
             if path == "/api/events":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
                 with runtime.lock:
                     initial = json.dumps(runtime.snapshot(), ensure_ascii=False)
                     q = runtime.subscribe()
                 try:
-                    self.wfile.write(f"data: {initial}\n\n".encode("utf-8"))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self._send_packet(f"data: {initial}\n\n".encode("utf-8"))
                     self.wfile.flush()
                     while True:
                         try:
@@ -2389,9 +2400,14 @@ def make_handler(runtime: DesktopRuntime):
     return Handler
 
 
+class _BridgeHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = sys.platform != "win32"
+    daemon_threads = True
+
+
 def serve_desktop(host: str = "127.0.0.1", port: int = 8766) -> int:
     runtime = DesktopRuntime()
-    server = ThreadingHTTPServer((host, port), make_handler(runtime))
+    server = _BridgeHTTPServer((host, port), make_handler(runtime))
     print(f"mydive desktop bridge listening on http://{host}:{port}", flush=True)
     try:
         server.serve_forever()

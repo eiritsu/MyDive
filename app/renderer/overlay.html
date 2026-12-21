@@ -115,8 +115,16 @@
       }
 
       window.mydive.onBuddyVoice((v) => { voiceState = v; refresh(); });
+      let lastSseAt = 0;
       const es = new EventSource(`${bridgeURL}/api/events`);
-      es.onmessage = (e) => { try { lastState = JSON.parse(e.data); refresh(); } catch {} };
+      es.onmessage = (e) => { lastSseAt = Date.now(); try { lastState = JSON.parse(e.data); refresh(); } catch {} };
+      setInterval(async () => {
+        if (Date.now() - lastSseAt < 2200) return;
+        try {
+          const res = await fetch(`${bridgeURL}/api/state`, { cache: "no-store" });
+          if (res.ok) { lastState = await res.json(); refresh(); }
+        } catch {}
+      }, 1500);
     })();
   </script>
 </body>

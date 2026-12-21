@@ -473,12 +473,25 @@ metaReady.then(({ bridgeURL, shortcut, voiceShortcut, stopShortcut }) => {
   window.mydive.onPopoverShown(() => input.focus());
   window.mydive.onToggleVoice(() => toggleVoice());
   new ResizeObserver(() => window.mydive.resizePopover(Math.ceil($("root").getBoundingClientRect().height) + 10)).observe($("root"));
+  let lastSseAt = 0;
   const es = new EventSource(`${bridgeURL}/api/events`);
-  es.onmessage = (e) => render(JSON.parse(e.data));
+  es.onmessage = (e) => {
+    lastSseAt = Date.now();
+    render(JSON.parse(e.data));
+  };
   es.onerror = () => {
+    if (Date.now() - lastSseAt < 4000) return;
     connected = false;
     syncRun();
     $("statusLabel").textContent = "重连中";
     $("statusDot").className = "dot hold";
   };
+  // Safety fallback poll when a local firewall/WFP driver drops subsequent SSE chunks.
+  setInterval(async () => {
+    if (Date.now() - lastSseAt < 2200) return;
+    try {
+      const res = await fetch(`${bridgeURL}/api/state`, { cache: "no-store" });
+      if (res.ok) render(await res.json());
+    } catch {}
+  }, 1500);
 });
