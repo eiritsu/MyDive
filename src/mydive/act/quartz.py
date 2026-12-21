@@ -265,14 +265,15 @@ class QuartzBackend:
             time.sleep(0.004)
             return
         if e.kind == "scroll":
-            # Smooth eased multi-tick pixel scrolling (~110-140ms) for trackpad-like fluidity
-            # and reliable hit-testing on Qt/AppKit/Electron scroll views (WeChat, Feishu, Chrome).
+            # Smooth eased multi-tick pixel scrolling (~120-165ms) for trackpad-like fluidity
+            # and substantial viewport travel (~62pt/line, so dy=-8 moves ~1 full chat pane)
+            # with reliable hit-testing on Qt/AppKit/Electron scroll views (WeChat, Feishu, Chrome).
             import math
 
-            total_py = int(round(e.dy * 34))
-            total_px = int(round(e.dx * 34))
+            total_py = int(round(e.dy * 62))
+            total_px = int(round(e.dx * 62))
             mag = max(abs(e.dy), abs(e.dx))
-            steps = max(6, min(10, mag + 2))
+            steps = max(8, min(12, mag + 2))
             weights = [math.sin(math.pi * (i + 0.5) / steps) for i in range(steps)]
             wsum = sum(weights) or 1.0
 
@@ -316,7 +317,7 @@ class QuartzBackend:
                     Q.CGEventSetIntegerValueField(ev, 92, int(hit_wid))
                 self._post(ev, e.flags, pid=dst_pid)
                 if idx < steps - 1:
-                    time.sleep(0.012)
+                    time.sleep(0.011)
             if self.virtual_cursor and not self.background:
                 # Wait briefly so WindowServer dispatches the final wheel tick before cursor restores.
                 time.sleep(0.025)

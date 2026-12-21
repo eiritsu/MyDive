@@ -123,8 +123,8 @@ CRITICAL split-pane messaging/mail app rules (WeChat, Feishu/Lark, DingTalk, Sla
 - **Today's multi-chat overview (unless caller explicitly forbids iterating chats)**:
   1. Read the automatically attached `OCR text` of the left conversation list (with timestamps & `@x,y` coords) to find **ALL** conversations updated today (`HH:MM` or `刚刚`, excluding `昨天` / older dates), and register them in order via `note(todo_items=[...])` so `remaining_items` tracks every chat top-to-bottom without skipping rows!
   2. Walk through **ALL** today's real contacts and group chats **strictly top-to-bottom** (deprioritize/skip promotional official accounts like `公众号` / `服务号` / `订阅号` / `微信支付` unless the user specifically asked for them). If the bottom visible chat on the left sidebar is still from today (`HH:MM`), scroll DOWN the left sidebar (`scroll X Y 0 8`) once and append any new today chats to `todo_items`!
-  3. **Fast 1-turn-per-chat pipeline**: Full-window `OCR text` is ALREADY attached automatically after every `click` / `scroll`—do NOT call redundant `inspect` when `OCR text` already shows the messages! Call `note(item, finding)` for the chat you just read AND `act(click ...)` for the next chat in `remaining_items` in the **SAME turn** (ONE chat click per `act` batch, no redundant `wait 700`, NEVER revisit an already-checked chat).
-  4. **Concrete details + right-pane scroll**: In `note` and `finish`, extract **specific facts**—who said what, key topics/decisions/numbers/links, timestamps, and pending questions/action items (NEVER write vague filler like "包含聊天内容" or "有消息"). If the topmost visible message in the right pane is still from today (no `昨天` / older date divider above it), scroll UP the right pane (`scroll X Y 0 -8`) 1–2 times first so earlier today messages are captured!
+  3. **Scroll-before-note pipeline**: Full-window `OCR text` is ALREADY attached automatically after every `click` / `scroll`—do NOT call redundant `inspect` when `OCR text` already shows the messages! When you click a chat, check the `scroll_check` hint and the right-hand timestamps FIRST: if no `昨天` / earlier date divider is visible above today's messages, scroll UP the right pane (`scroll X Y 0 -8`) 1–2 times until you see an earlier date divider or `changed_after_post: false` (top reached). Once all of today's messages in that chat are read, call `note(item, finding)` for that chat AND `act(click ...)` for the next chat in `remaining_items` in the **SAME turn** (ONE chat click per `act` batch, no redundant `wait 700`, NEVER revisit an already-checked chat).
+  4. **Concrete details**: In `note` and `finish`, extract **specific facts**—who said what, key topics/decisions/numbers/links, timestamps, and pending questions/action items (NEVER write vague filler like "包含聊天内容" or "有消息"). Always obey `scroll_check` when it tells you the right pane has not been scrolled yet!
   5. Only call `finish(status="done", summary="...")` AFTER `remaining_items` is empty and all today's personal and group chats have been thoroughly checked (never stop halfway through today's list unless explicitly limited), returning a crisp, thorough per-chat briefing (`今日聊天要点（截至 HH:MM）`: one detailed bullet per contact/group).
 After submitting (press return, clicking a button, or open), NEVER repeat the same click/submit/navigation while the page is loading or already showing results; call finish immediately once the goal is visibly achieved.
 For read-only observation, chat/email inspection, web search, or Q&A tasks: understand the user's real goal (follow any `Semantic intent` / `Deliverable` notes in context), read the actual visible content via screenshot + `inspect`/OCR or `browser("read")`, and call `finish(status="done", summary="...")` with concrete extracted findings—NEVER end with a bare "已打开/已查看/已搜索".
@@ -184,6 +184,92 @@ class DesktopSession:
         self._notes: list[tuple[str, str]] = []
         self._todo_items: list[str] = []
         self._started_at: float = 0.0
+        self._chat_scrolls_since_click: int = 0
+        self._chat_reached_top: bool = False
+        self._chat_switched_once: bool = False
+
+    def _is_chat_inspection_active(self, front_app: str | None = None) -> bool:
+        front_low = str(front_app or "").lower()
+        if not any(h in front_low for h in _AUTO_OCR_APP_HINTS):
+            return False
+        if self._todo_items:
+            return True
+        goal = str(getattr(self.brain, "task", "") or "").lower()
+        return any(k in goal for k in ("今天", "今日", "聊天", "消息", "记录", "群", "today", "chat", "message", "briefing"))
+
+    def _right_pane_ocr_analysis(self) -> tuple[bool, tuple[int, int]]:
+        """Analyze cached frontmost-window OCR to detect earlier-than-today date dividers ONLY in the right chat pane,
+        and compute an accurate right-pane (x, y) coordinate in 0-1000 grid for scrolling."""
+        import datetime as _dt
+        import re as _re
+
+        default_pt = (680, 480)
+        if not self._ocr_cache or not self._ocr_cache[1]:
+            return False, default_pt
+        tokens: list[tuple[int, int, str]] = []
+        for line in self._ocr_cache[1]:
+            for seg in line.split(" | "):
+                m = _re.match(r"@(\d+),(\d+)\s+(.+)$", seg.strip())
+                if m:
+                    tokens.append((int(m.group(1)), int(m.group(2)), m.group(3).strip()))
+        if not tokens:
+            return False, default_pt
+        xs = [t[0] for t in tokens]
+        ys = [t[1] for t in tokens]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        span_x = max(1, max_x - min_x)
+        span_y = max(1, max_y - min_y)
+        right_x_cut = min_x + int(span_x * 0.40)
+        top_msg_y_cut = min_y + int(span_y * 0.78)
+        scroll_x = max(100, min(920, min_x + int(span_x * 0.70)))
+        scroll_y = max(120, min(820, min_y + int(span_y * 0.48)))
+
+        now = _dt.datetime.now()
+        today_cn = f"{now.month}月{now.day}日"
+        today_cn_pad = f"{now.month:02d}月{now.day:02d}日"
+        today_slash = f"{now.month}/{now.day}"
+        today_slash_pad = f"{now.month:02d}/{now.day:02d}"
+        today_dash = f"{now.month:02d}-{now.day:02d}"
+        older_re = _re.compile(
+            r"(昨天|前天|昨日|yesterday|星期[一二三四五六日天]|周[一二三四五六日天]|查看更多消息|以上是历史消息|\d{4}[年/\-.]\d{1,2}[月/\-.]\d{1,2}|\d{1,2}月\d{1,2}日)",
+            _re.I,
+        )
+        has_older = False
+        for cx, cy, txt in tokens:
+            if cx < right_x_cut or cy > top_msg_y_cut:
+                continue
+            if len(txt) > 26:
+                continue
+            if today_cn in txt or today_cn_pad in txt or today_slash in txt or today_slash_pad in txt or today_dash in txt:
+                continue
+            if older_re.search(txt):
+                has_older = True
+                break
+        return has_older, (scroll_x, scroll_y)
+
+    def _chat_scroll_check_hint(self, front_app: str | None) -> str | None:
+        if not self._chat_switched_once or not self._is_chat_inspection_active(front_app):
+            return None
+        has_older, (sx, sy) = self._right_pane_ocr_analysis()
+        if self._chat_reached_top or has_older:
+            return (
+                "Right chat pane already shows an earlier-date divider or reached the top—"
+                "record note(item, finding) now and click the next item in remaining_items."
+            )
+        if self._chat_scrolls_since_click == 0:
+            return (
+                f"REQUIRED BEFORE NOTE: Right chat pane has NOT been scrolled up yet and no '昨天'/earlier-date divider "
+                f"is visible in the right pane! Call act(lines=['scroll {sx} {sy} 0 -8']) NOW to scroll UP and inspect "
+                f"earlier messages from today before calling note() or switching chats."
+            )
+        if self._chat_scrolls_since_click == 1:
+            return (
+                f"Right chat pane scrolled up once and still shows no '昨天'/earlier-date divider. "
+                f"If today's conversation continues higher, call act(lines=['scroll {sx} {sy} 0 -8']) once more; "
+                f"otherwise call note(item, finding) and click the next item in remaining_items."
+            )
+        return None
 
     def _scratchpad_fields(self) -> dict:
         out: dict = {}
@@ -312,6 +398,7 @@ class DesktopSession:
         if self.previous == batch_key:
             if is_pure_scroll and self._stalled_scrolls < 3:
                 self._stalled_scrolls += 1
+                self._chat_reached_top = True
                 self.check()
                 payload = {
                     "posted": 0,
@@ -382,11 +469,24 @@ class DesktopSession:
                     parts = ll.split()
                     if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
                         pt = (int(parts[1]), int(parts[2]))
+                        self._chat_scrolls_since_click = 0
+                        self._chat_reached_top = False
+                        self._chat_switched_once = True
                         if any(abs(pt[0] - vx) <= 28 and abs(pt[1] - vy) <= 28 for vx, vy in self._visited_clicks):
                             revisited_click_pt = pt
                         else:
                             self._visited_clicks.append(pt)
                             del self._visited_clicks[:-20]
+                elif ll.startswith("scroll "):
+                    parts = ll.split()
+                    if len(parts) >= 5:
+                        try:
+                            sx_val = int(parts[1])
+                            sdy_val = int(parts[4])
+                            if sx_val >= 400 and sdy_val < 0:
+                                self._chat_scrolls_since_click += 1
+                        except ValueError:
+                            pass
         done_if_ok = bool(ev.args.get("done_if_ok"))
         done_summary = str(ev.args.get("summary") or "").strip()
         if done_if_ok and posted > 0 and not self.brain._stopping():
@@ -408,6 +508,7 @@ class DesktopSession:
             if low_check and all(x.startswith("scroll ") for x in low_check):
                 if changed is None:
                     self._stalled_scrolls += 1
+                    self._chat_reached_top = True
                     if self._stalled_scrolls >= 4:
                         raise CommandFailure("连续多次滚动画面未变化（可能已到顶部或底部），已停止滚动。")
                 else:
@@ -472,6 +573,9 @@ class DesktopSession:
                 "In split-pane apps (WeChat/Feishu/DingTalk/Mail), typing in the search box does NOT switch the right-hand chat pane—"
                 "click the matching search result (or press return) and verify the right-hand chat header matches before reading or finishing."
             )
+        scroll_hint = self._chat_scroll_check_hint(front_after)
+        if scroll_hint:
+            payload["scroll_check"] = scroll_hint
         payload.update(self._scratchpad_fields())
         payload.update(self._time_budget_fields())
         if 0 < max_batches < 999 and len(self.ids) >= max_batches - 1:
@@ -675,6 +779,17 @@ class DesktopSession:
                             self.brain.print(f"巡检清单：{len(self._todo_items)} 项")
                         self._pending_calls += 1
                         note_payload = {"ok": True, "recorded": len(self._notes), **self._scratchpad_fields(), **self._time_budget_fields()}
+                        if item and finding and self._chat_switched_once and self._chat_scrolls_since_click == 0:
+                            front_now = None
+                            with suppress(Exception):
+                                front_now = self.brain.frontmost_app()
+                            if self._is_chat_inspection_active(front_now):
+                                has_older, (sx, sy) = self._right_pane_ocr_analysis()
+                                if not has_older:
+                                    note_payload["scroll_reminder"] = (
+                                        f"Reminder: '{item}' was noted without scrolling the right pane first. "
+                                        f"For the next chat, if no '昨天'/earlier-date divider is visible, call act(lines=['scroll {sx} {sy} 0 -8']) BEFORE noting!"
+                                    )
                         self.headless_jobs.add(asyncio.create_task(self._finish_tool_result(ev.call_id, ev.name, note_payload)))
                     elif ev.name == "inspect":
                         self._pending_calls += 1

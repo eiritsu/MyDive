@@ -38,11 +38,21 @@ let captureURL = "";
 const captureToken = crypto.randomBytes(16).toString("hex");
 function setOwnWindowsProtection(protect) {
   if (!IS_MAC) return;
-  for (const win of [popoverWin, overlayWin, settingsWin]) {
+  // Never unprotect overlayWin or agentCursorWin: the floating status pill and virtual cursor
+  // must stay excluded from screen captures / OCR even when `let_model_see` is enabled.
+  for (const win of [popoverWin, settingsWin]) {
     try {
       if (win && !win.isDestroyed() && win._mydiveProtected !== protect) {
         win.setContentProtection(protect);
         win._mydiveProtected = protect;
+      }
+    } catch {}
+  }
+  for (const alwaysHidden of [overlayWin, agentCursorWin]) {
+    try {
+      if (alwaysHidden && !alwaysHidden.isDestroyed() && alwaysHidden._mydiveProtected !== true) {
+        alwaysHidden.setContentProtection(true);
+        alwaysHidden._mydiveProtected = true;
       }
     } catch {}
   }
