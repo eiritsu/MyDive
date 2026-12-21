@@ -407,16 +407,22 @@ class Executor:
                 await asyncio.sleep(0.04)
 
         saved_cursor: tuple[float, float] | None = None
+        skip_mac_scroll_restore = sys.platform == "darwin" and verb == "scroll"
         should_restore = (
             self.live
             and self.virtual_cursor
             and not self.background
             and has_mouse_act
+            and not skip_mac_scroll_restore
             and hasattr(self.backend, "save_physical_cursor")
             and hasattr(self.backend, "restore_physical_cursor")
         )
         if should_restore:
-            saved_cursor = self.backend.save_physical_cursor()
+            is_atomic_click = verb in ("click", "double", "el_press", "el_focus", "el_type")
+            try:
+                saved_cursor = self.backend.save_physical_cursor(decouple=is_atomic_click)
+            except TypeError:
+                saved_cursor = self.backend.save_physical_cursor()
         try:
             for index, ev in enumerate(res.events, 1):
                 if self.killswitch.stopped:
@@ -425,7 +431,7 @@ class Executor:
                 if ev.kind == "sleep":
                     await asyncio.sleep(ev.ms / 1000.0)
                     continue
-                if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
+                if self.live and not self.virtual_cursor and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
                     await asyncio.sleep(0.015)  # let the target see hover before the press
                 if self.killswitch.stopped:
                     res.error = "stopped by kill switch"

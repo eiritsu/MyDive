@@ -111,12 +111,15 @@ class QuartzBackend:
         p = self.Q.CGEventGetLocation(self.Q.CGEventCreate(None))
         return p.x, p.y
 
-    def save_physical_cursor(self) -> tuple[float, float] | None:
+    def save_physical_cursor(self, *, decouple: bool = False) -> tuple[float, float] | None:
         if self.background:
             return None
         try:
             p = self.Q.CGEventGetLocation(self.Q.CGEventCreate(None))
-            return float(p.x), float(p.y)
+            pt = (float(p.x), float(p.y))
+            if decouple:
+                self.Q.CGAssociateMouseAndMouseCursorPosition(False)
+            return pt
         except Exception:
             return None
 
@@ -124,10 +127,15 @@ class QuartzBackend:
         if pt is None or self.background:
             return
         try:
+            self.Q.CGAssociateMouseAndMouseCursorPosition(False)
             self.Q.CGWarpMouseCursorPosition((float(pt[0]), float(pt[1])))
-            self.Q.CGAssociateMouseAndMouseCursorPosition(True)
         except Exception:
             pass
+        finally:
+            try:
+                self.Q.CGAssociateMouseAndMouseCursorPosition(True)
+            except Exception:
+                pass
 
     def _mouse_types(self, button: str):
         Q = self.Q
@@ -259,7 +267,7 @@ class QuartzBackend:
         if e.kind == "scroll":
             ev = Q.CGEventCreateScrollWheelEvent(self.source, Q.kCGScrollEventUnitLine, 2, e.dy, e.dx)
             dst_pid = self.target_pid
-            if self.background and e.x is not None and e.y is not None:
+            if (self.background or self.virtual_cursor) and e.x is not None and e.y is not None:
                 Q.CGEventSetLocation(ev, (e.x, e.y))
                 hit_pid, wid = self._window_at(e.x, e.y)
                 if hit_pid:
@@ -268,6 +276,12 @@ class QuartzBackend:
                 if wid:
                     Q.CGEventSetIntegerValueField(ev, 91, int(wid))
                     Q.CGEventSetIntegerValueField(ev, 92, int(wid))
+                if not self.background and dst_pid:
+                    # Deliver scroll directly to the window under (x, y) without moving the real cursor at all.
+                    Q.CGEventSetFlags(ev, e.flags)
+                    self._tag(ev)
+                    Q.CGEventPostToPid(int(dst_pid), ev)
+                    return
             self._post(ev, e.flags, pid=dst_pid)
             return
         raise ValueError(f"unknown event kind {e.kind}")
