@@ -242,22 +242,19 @@ class DesktopSession:
                 "do NOT scroll further here; record note(item, finding) now and click the next item in remaining_items.",
                 click_warn,
             )
-        max_auto_scrolls = 3 if len(self._todo_items) > 1 else 6
         if self._chat_scrolls_since_click == 0:
             return (
-                f"SCROLL UP TO CHECK EARLIER TODAY MESSAGES: Right chat pane has NOT been scrolled up yet and no centered '昨天'/earlier-date divider "
-                f"is visible. First save the latest visible today messages with note(item, finding), AND call act(lines=['scroll {sx} {sy} 0 -8']) "
-                f"to read earlier messages from today (repeated note() calls for the same chat auto-merge so nothing is lost).",
+                f"Right chat pane status: no centered '昨天'/earlier-date divider detected yet and pane has not been scrolled up. "
+                f"Save visible today messages with note(item, finding), and if earlier today messages may exist above, "
+                f"call act(lines=['scroll {sx} {sy} 0 -8']) (repeated note() calls for the same chat auto-merge).",
                 click_warn,
             )
-        if self._chat_scrolls_since_click < max_auto_scrolls:
-            return (
-                f"KEEP SCROLLING UP ({self._chat_scrolls_since_click}/{max_auto_scrolls}): Still NO centered '昨天'/earlier-date divider visible in the right pane "
-                f"and new today messages are still appearing above! Save any newly visible messages with note(item, finding) AND call act(lines=['scroll {sx} {sy} 0 -8']) "
-                f"again until an earlier-date divider appears or the top is reached.",
-                click_warn,
-            )
-        return None, click_warn
+        return (
+            f"Right chat pane status: still NO centered '昨天'/earlier-date divider detected and new messages appeared above. "
+            f"Judge from the screenshot & OCR timestamps: if earlier today messages still continue above, save new items via note(item, finding) "
+            f"and call act(lines=['scroll {sx} {sy} 0 -8']) again; stop scrolling as soon as today's messages are complete or an earlier date appears.",
+            click_warn,
+        )
 
     def _scratchpad_fields(self) -> dict:
         out: dict = {}
