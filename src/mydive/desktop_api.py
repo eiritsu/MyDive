@@ -3214,12 +3214,26 @@ def serve_desktop(host: str = "127.0.0.1", port: int = 8766) -> int:
     if bool(load_settings().get("mcp_http_autostart", False)):
         threading.Thread(target=lambda: runtime.start_mcp_http(persist=False), daemon=True).start()
 
-    def _on_signal(_signum, _frame):
+    _shutting_down = threading.Event()
+
+    def _shutdown_worker() -> None:
         try:
-            runtime.stop_mcp_http()
+            runtime.stop_mcp_http(persist=False)
         except Exception:
             pass
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def _on_signal(_signum, _frame):
+        # Never acquire locks or wait on subprocesses directly inside a signal handler
+        # (can deadlock the main thread and leave port 8766 wedged).
+        if not _shutting_down.is_set():
+            _shutting_down.set()
+            threading.Thread(target=_shutdown_worker, daemon=True).start()
 
     for sig_name in ("SIGTERM", "SIGINT"):
         sig = getattr(signal, sig_name, None)
