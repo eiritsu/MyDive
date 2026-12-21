@@ -1,0 +1,342 @@
+"""Semantic intent understanding, derived-goal planning, and post-action visual/OCR synthesis.
+
+Architecture:
+- Keeps fastpath atomic commands and MCP `tools` mode 100% zero-LLM.
+- For Desktop interactive tasks and MCP `agent` (`mydive_execute`) tasks:
+  1. `understand_intent()` parses the user's raw utterance into core goal, derived subgoals,
+     and explicit completion/deliverable criteria (with a <1ms heuristic fallback on timeout).
+  2. `synthesize_report()` runs after read/search/inspect tasks when the executor returned a
+     shallow action-only summary ("已打开..." / "已搜索..."), combining the final frame and
+     on-device OCR (Apple Vision / WinRT) to deliver concrete, grounded findings.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from .types import Frame, Message
+
+_SEARCH_RE = re.compile(
+    r"(搜索|搜一下|搜下|查一下|查下|查询|谷歌|google|bing|百度|知乎|小红书|search\s+for|look\s+up|find\s+out)",
+    re.I,
+)
+_INSPECT_RE = re.compile(
+    r"(查看|看看|看一下|看下|读一下|读下|阅读|总结|汇总|整理|归纳|分析|对比|比较|了解|核对|"
+    r"最新消息|聊天记录|未读|邮件|日程|待办|通知|摘要|详情|进展|内容|是什么|有什么|有哪些|怎么样|"
+    r"check|read|view|summarize|summary|compare|analyze|latest\s+messages?|chat\s+history|inbox|unread)",
+    re.I,
+)
+_PURE_ACTION_PREFIX_RE = re.compile(
+    r"^(打开|启动|关闭|退出|切换|最小化|最大化|放大|缩小|滚|滑动|点击|双击|复制|粘贴|截图|静音|音量|"
+    r"open|launch|close|quit|switch|click|scroll|copy|paste|mute)\b",
+    re.I,
+)
+_SHALLOW_SUMMARY_RE = re.compile(
+    r"^(已打开|已在.{0,24}(搜索|打开|查看|进入)|已查看|已完成|已切换|已进入|已导航|已访问|done\b|opened\b|searched\b)",
+    re.I,
+)
+
+
+@dataclass
+class IntentPlan:
+    raw_task: str
+    kind: str  # inspect_report | search_report | action | clarify
+    core_goal: str
+    subgoals: list[str] = field(default_factory=list)
+    deliverable: str = ""
+    needs_content_report: bool = False
+    clarify_question: str = ""
+    follow_up_hint: str = ""
+    source_llm: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "core_goal": self.core_goal,
+            "subgoals": list(self.subgoals),
+            "deliverable": self.deliverable,
+            "needs_content_report": self.needs_content_report,
+            "source_llm": self.source_llm,
+        }
+
+
+def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, source: str = "desktop") -> IntentPlan:
+    """Fast (<1ms) deterministic fallback classifier so execution never blocks on LLM errors."""
+    raw = " ".join(str(task_text or "").split())
+    apps_hint = f"（本机已安装应用：{', '.join(matched_apps)}）" if matched_apps else ""
+    has_search = bool(_SEARCH_RE.search(raw))
+    has_inspect = bool(_INSPECT_RE.search(raw))
+
+    if has_search:
+        return IntentPlan(
+            raw_task=raw,
+            kind="search_report",
+            core_goal=f"完成检索并提炼关键结果：{raw}",
+            subgoals=[
+                f"打开或切换到目标浏览器/应用{apps_hint}并执行检索",
+                "等待结果页完整加载，读取关键条目、数据、原因与结论",
+                "向用户输出基于页面真实内容的结构化摘要",
+            ],
+            deliverable="停留在结果页，并基于实际看到的内容提炼核心事实与要点（禁止仅回复「已搜索」）。",
+            needs_content_report=True,
+            follow_up_hint="" if source == "mcp" else "如需打开具体链接或继续深入检索，可随时告诉我。",
+            source_llm=False,
+        )
+    if has_inspect:
+        return IntentPlan(
+            raw_task=raw,
+            kind="inspect_report",
+            core_goal=f"进入目标界面并提取核心信息向用户汇报：{raw}",
+            subgoals=[
+                f"打开或切换到目标应用{apps_hint}并定位到对应页面/列表",
+                "读取屏幕中可见的最新/未读记录、关键文字或状态细节",
+                "整理清晰摘要反馈给用户（禁止只打开窗口就结束）",
+            ],
+            deliverable="输出屏幕中实际看到的最新记录/内容要点；若未登录或无内容需如实说明。",
+            needs_content_report=True,
+            follow_up_hint="" if source == "mcp" else "如需点开具体会话、查看详情或代为回复，请告诉我。",
+            source_llm=False,
+        )
+    return IntentPlan(
+        raw_task=raw,
+        kind="action",
+        core_goal=raw,
+        subgoals=[f"直接执行用户目标{apps_hint}并确认界面生效"],
+        deliverable="确认操作已真实生效后结束。",
+        needs_content_report=False,
+        source_llm=False,
+    )
+
+
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    s = (text or "").strip()
+    if not s:
+        return None
+    # Strip markdown code fences if present
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.I)
+        s = re.sub(r"\s*```$", "", s)
+    start = s.find("{")
+    end = s.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        obj = json.loads(s[start : end + 1])
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+async def _collect_stream(provider: Any, messages: list[Message], *, images: tuple[Frame, ...] = (), max_tokens: int = 360) -> str:
+    parts: list[str] = []
+    async for delta in provider.stream(messages, images=images, max_tokens=max_tokens):
+        if delta:
+            parts.append(str(delta))
+    return "".join(parts).strip()
+
+
+_INTENT_SYSTEM = """你是 MyDive 桌面智能体的「语义理解与意图规划大脑」。
+你的职责不是直接输出键鼠坐标，而是在手脚执行前，快速理解用户真实目的、衍生隐含需求，并给出清晰的执行与交付标准。
+
+请严格只输出一个 JSON 对象（不要 markdown 代码块、不要多余解释），字段如下：
+{
+  "kind": "inspect_report | search_report | action | clarify",
+  "core_goal": "一句话精准概括用户真正想达成的目的（包含隐含诉求）",
+  "subgoals": ["子目标1", "子目标2", "子目标3"],
+  "deliverable": "什么才算真正完成任务（读取/查看/搜索类任务必须要求提取并总结屏幕真实内容，不能只打开页面就结束）",
+  "needs_content_report": true 或 false,
+  "clarify_question": "仅当 kind=clarify 时填写简短追问，否则为空字符串",
+  "follow_up_hint": "任务完成后可附带的一句自然延伸建议（MCP 代理调用时留空）"
+}
+
+判定原则：
+1. 查看聊天记录、看邮件、查日程、搜索资料、对比分析、了解新闻/召回等任务：用户真正要的是**看到并理解里面的核心信息**，绝不只是「打开窗口/搜索一下」；必须设 kind 为 inspect_report 或 search_report，needs_content_report=true，并在 deliverable 写明要提取哪些具体要点（如发件人、时间、未读主题、核心原因/数据等）。
+2. 纯操作任务（如打开某应用、调亮度、新建文档、点击某按钮）：设 kind="action"，needs_content_report=false。
+3. 严禁衍生任何用户未明确要求的高危/破坏性操作（不要自动发送消息、删除文件、付款、提交表单）。
+4. 仅当请求极度缺失关键信息且根本无法开始执行时（例如只说「帮我发条消息」却既没说发给谁也没说发什么），才设 kind="clarify"；只要目标明确（如「在飞书中查看最近的聊天记录」「搜索尊驾召回」），绝不要设 clarify！
+5. 如果调用来源是 mcp（外部 Agent 宿主代理调用）：尽量直接执行而不是 clarify，且 follow_up_hint 必须留空字符串。"""
+
+
+async def understand_intent(
+    task_text: str,
+    provider: Any | None,
+    *,
+    history: list[str] | None = None,
+    matched_apps: list[str] | None = None,
+    source: str = "desktop",
+    language: str = "zh",
+    timeout_s: float = 6.0,
+) -> IntentPlan:
+    """Semantically parse the user's request and derive goal + acceptance criteria."""
+    base = heuristic_intent(task_text, matched_apps, source=source)
+    raw = base.raw_task
+    if not raw:
+        return base
+    # Skip LLM round-trip for very short pure-action commands like "打开微信" / "关闭标签页"
+    if provider is None or (len(raw) <= 10 and not base.needs_content_report and _PURE_ACTION_PREFIX_RE.search(raw)):
+        return base
+
+    ctx_lines = [
+        f"调用来源: {source} ({'外部 Agent 宿主代理，需返回客观结构化结果、不要闲聊' if source == 'mcp' else '桌面端用户直接交互'})",
+        f"用户语言: {language or 'zh'}",
+        f"用户原始输入: {raw}",
+    ]
+    if matched_apps:
+        ctx_lines.append(f"本机已匹配安装的应用: {', '.join(matched_apps)}")
+    if history:
+        ctx_lines.append("最近会话上下文:\n" + "\n".join(f"- {h}" for h in history[-3:]))
+
+    messages = [
+        Message("system", _INTENT_SYSTEM),
+        Message("user", "\n".join(ctx_lines)),
+    ]
+    try:
+        async with asyncio.timeout(max(2.0, float(timeout_s))):
+            reply = await _collect_stream(provider, messages, images=(), max_tokens=360)
+        obj = _extract_json_object(reply)
+        if not obj:
+            return base
+        kind = str(obj.get("kind") or base.kind).strip().lower()
+        if kind not in ("inspect_report", "search_report", "action", "clarify"):
+            kind = base.kind
+        # Never stall MCP host calls or clear info/search tasks with clarify
+        if kind == "clarify" and (source == "mcp" or base.needs_content_report or not str(obj.get("clarify_question") or "").strip()):
+            kind = base.kind
+        core_goal = str(obj.get("core_goal") or base.core_goal).strip()[:240]
+        raw_subs = obj.get("subgoals")
+        subgoals = (
+            [str(s).strip()[:160] for s in raw_subs if str(s).strip()][:4]
+            if isinstance(raw_subs, list)
+            else base.subgoals
+        )
+        deliverable = str(obj.get("deliverable") or base.deliverable).strip()[:240]
+        needs_report = bool(obj.get("needs_content_report", False)) or kind in ("inspect_report", "search_report") or base.needs_content_report
+        clarify_q = str(obj.get("clarify_question") or "").strip()[:240] if kind == "clarify" else ""
+        follow_up = "" if source == "mcp" else str(obj.get("follow_up_hint") or base.follow_up_hint).strip()[:140]
+        return IntentPlan(
+            raw_task=raw,
+            kind=kind,
+            core_goal=core_goal or base.core_goal,
+            subgoals=subgoals or base.subgoals,
+            deliverable=deliverable or base.deliverable,
+            needs_content_report=needs_report,
+            clarify_question=clarify_q,
+            follow_up_hint=follow_up,
+            source_llm=True,
+        )
+    except Exception:
+        return base
+
+
+def format_intent_notes(plan: IntentPlan, *, source: str = "desktop") -> list[str]:
+    """Build compact prompt notes injected into Planner and Realtime context."""
+    notes = [f"Semantic intent (user's real goal): {plan.core_goal}"]
+    if plan.subgoals:
+        steps = "; ".join(f"{i + 1}) {s}" for i, s in enumerate(plan.subgoals))
+        notes.append(f"Derived subgoals: {steps}")
+    if plan.deliverable:
+        notes.append(f"Deliverable / acceptance criteria: {plan.deliverable}")
+    if plan.needs_content_report:
+        notes.append(
+            "IMPORTANT: Do NOT finish with a bare '已打开/已查看/已搜索' summary. "
+            "Read the actual visible screen/OCR content and write concrete extracted findings in answer/done."
+        )
+    if source == "mcp":
+        notes.append("Caller is an external MCP agent host: return concise, factual, structured findings with no small talk.")
+    return notes
+
+
+def needs_post_synthesis(plan: IntentPlan, raw_summary: str) -> bool:
+    """True when the task requires reporting screen content but the executor only gave a shallow action ack."""
+    if not plan.needs_content_report:
+        return False
+    s = (raw_summary or "").strip()
+    if not s:
+        return True
+    # If the model already returned a substantial multi-line / detailed answer (>120 chars with structure), keep it.
+    if len(s) >= 120 and ("\n" in s or "：" in s or ":" in s or "1." in s or "-" in s):
+        return False
+    if len(s) < 95 or _SHALLOW_SUMMARY_RE.match(s):
+        return True
+    return False
+
+
+_SYNTHESIS_SYSTEM_DESKTOP = """你是 MyDive 桌面助手的「结果提炼与语义交付大脑」。
+手脚刚刚替用户执行完桌面操作，下面会给你：用户原始请求、语义理解目标、当前真实截屏与本机 OCR 识别文本。
+请严格基于截屏与 OCR 里**实际可见**的真实信息，向用户交付清晰、有用的结果：
+1. 绝对忠实于画面与 OCR 事实，**严禁编造**未看到的消息、数字或结论；如果页面停在登录页、空白页或报错页，请如实告知。
+2. 聊天/消息类任务（如飞书、微信、钉钉、邮件）：优先提炼顶部未读或最近会话的发件人、时间与关键内容，以及当前打开窗口里最新几条消息的要点；**注意保护隐私，不要原文照抄任何密码、密钥或验证码**。
+3. 搜索/调研类任务：直接提炼搜索结果页里的核心结论、编号/车型/时间/原因等关键事实，分点列出（3–6 条精炼要点）。
+4. 语言简洁自然（中文为主，除非用户使用其他语言），结尾可附带 1 句贴合用户意图的自然跟进建议（如「需要我点开某条未读会话或帮你回复吗？」）。"""
+
+_SYNTHESIS_SYSTEM_MCP = """You are MyDive's result synthesis layer returning structured desktop findings to an external MCP agent host.
+Based strictly on the attached final screenshot and on-device OCR text:
+1. Extract and summarize ONLY concrete, observable facts relevant to the user's goal (e.g. unread/latest chat senders, timestamps, key snippets, search result facts/numbers/URLs, or login/error blockers).
+2. NEVER hallucinate unseen content, and NEVER output passwords, tokens, or secrets if any appear on screen.
+3. Keep the response concise, factual, and structured (bullet points). Do NOT include conversational greetings or follow-up questions."""
+
+
+def _run_local_ocr_lines(frame: Frame) -> list[str]:
+    try:
+        from .local_vision import ocr_region_norm1000
+
+        lines, _, _ = ocr_region_norm1000(frame, frontmost_only=True, limit=90)
+        if len(lines) < 6:
+            lines, _, _ = ocr_region_norm1000(frame, frontmost_only=False, limit=90)
+        return lines[:90]
+    except Exception:
+        return []
+
+
+async def synthesize_report(
+    plan: IntentPlan,
+    raw_summary: str,
+    frame: Frame | None,
+    provider: Any | None,
+    *,
+    source: str = "desktop",
+    language: str = "zh",
+    timeout_s: float = 12.0,
+) -> str:
+    """Generate a grounded, content-rich summary from the final screen + local OCR."""
+    if provider is None or frame is None or not frame.jpeg:
+        return raw_summary
+    if not needs_post_synthesis(plan, raw_summary):
+        return raw_summary
+
+    ocr_lines = await asyncio.to_thread(_run_local_ocr_lines, frame)
+    supports_img = bool(getattr(provider, "supports_images", False))
+    if not supports_img and not ocr_lines:
+        return raw_summary
+
+    sys_prompt = _SYNTHESIS_SYSTEM_MCP if source == "mcp" else _SYNTHESIS_SYSTEM_DESKTOP
+    user_parts = [
+        f"用户原始请求：{plan.raw_task}",
+        f"语义目标：{plan.core_goal}",
+        f"交付标准：{plan.deliverable}",
+        f"执行器初步回报：{raw_summary or '（无）'}",
+        f"语言偏好：{language or 'zh'}",
+    ]
+    if ocr_lines:
+        user_parts.append("当前画面本机 OCR 文字（带 @x,y 坐标）：\n" + "\n".join(ocr_lines[:80]))
+    if source != "mcp" and plan.follow_up_hint:
+        user_parts.append(f"参考延伸方向（可选）：{plan.follow_up_hint}")
+
+    messages = [
+        Message("system", sys_prompt),
+        Message("user", "\n\n".join(user_parts)),
+    ]
+    images = (frame,) if supports_img else ()
+    try:
+        async with asyncio.timeout(max(4.0, float(timeout_s))):
+            synthesized = await _collect_stream(provider, messages, images=images, max_tokens=700)
+        synthesized = (synthesized or "").strip()
+        if len(synthesized) >= 20:
+            return synthesized
+    except Exception:
+        pass
+    return raw_summary

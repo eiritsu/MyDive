@@ -96,7 +96,7 @@ When `OCR text` (@x,y) is attached with the screenshot, trust those exact text s
 If any text or icon looks too small or unclear, call `inspect(region=[x1,y1,x2,y2])` to get exact on-device OCR and a crisp zoomed view BEFORE guessing or saying it is unreadable.
 Verify target recipient before sending messages, deleting, or paying. Never type secrets.
 After submitting (press return, clicking a button, or open), NEVER repeat the same click/submit/navigation while the page is loading or already showing results; call finish immediately once the goal is visibly achieved.
-For read-only observation or Q&A tasks, call `finish(status="done", summary="...")` with your complete answer.
+For read-only observation, chat/email inspection, web search, or Q&A tasks: understand the user's real goal (follow any `Semantic intent` / `Deliverable` notes in context), read the actual visible content via screenshot + `inspect`/OCR or `browser("read")`, and call `finish(status="done", summary="...")` with concrete extracted findings—NEVER end with a bare "已打开/已查看/已搜索".
 For a deterministic single-batch GUI task, you MAY set done_if_ok=true and summary="..." inside act to complete immediately without an extra round trip.
 """
 

@@ -579,6 +579,13 @@ function renderControl() {
           </div>
           <label class="switch"><input type="checkbox" id="chkFastpath" ${s.fastpath_enabled !== false ? "checked" : ""}/><span></span></label>
         </div>
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">语义意图理解与结果总结</span>
+            <span class="row-sub">执行前理解真实目的与衍生目标，读取/搜索类任务完成后自动结合截屏与 OCR 提炼结构化结论（作用于桌面交互与 MCP 任务代理；不影响快路径与 MCP 工具模式）。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkSemanticIntent" ${s.semantic_intent_enabled !== false ? "checked" : ""}/><span></span></label>
+        </div>
       </div>
       <div class="bento-3" id="speedCards">
         ${SPEED_PROFILES.map((p) => `
@@ -758,6 +765,7 @@ function renderControl() {
     if (m && !e.target.closest("button").disabled) saveSettings({ mode: m });
   };
   if ($("chkFastpath")) $("chkFastpath").onchange = (e) => saveSettings({ fastpath_enabled: e.target.checked });
+  if ($("chkSemanticIntent")) $("chkSemanticIntent").onchange = (e) => saveSettings({ semantic_intent_enabled: e.target.checked });
   $("speedCards").onclick = (e) => {
     const b = e.target.closest("[data-speed]");
     if (b) saveSettings({ speed: Number(b.dataset.speed) });
@@ -1432,8 +1440,8 @@ function renderMcpCli() {
             <span class="row-title">MCP 暴露模式</span>
             <span class="row-sub">${
               mcpMode === "agent"
-                ? "任务代理模式：暴露 mydive_execute（45s 内自动返回）、mydive_observe（250ms 轻量看屏）、mydive_stop 与重置会话，避免宿主超时与反复重跑。"
-                : "工具模式：暴露截屏与键鼠等底层工具，由 DSH / Cursor 等宿主自己的大脑逐步控屏。"
+                ? "任务代理模式：暴露 mydive_execute（语义理解 + 自主执行 + 截屏/OCR 结果摘要，45s 内返回）、mydive_observe（250ms 零模型看屏）、mydive_act 与重置会话。"
+                : "工具模式：暴露截屏与键鼠等纯原子工具（零大模型干预），由 DSH / Cursor 等宿主自己的大脑逐步控屏。"
             }</span>
           </div>
           <div class="segmented" id="mcpModeSeg">

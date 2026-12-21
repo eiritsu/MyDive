@@ -223,10 +223,10 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
             display: int = 1,
             return_focus: bool = True,
         ):
-            """Delegate a multi-step desktop task to MyDive to execute autonomously and return the result.
+            """Delegate a desktop task to MyDive's semantic agent to understand intent, execute autonomously, and return grounded visual/OCR findings.
             Default timeout_s=45 stays safely below 60s MCP client timeouts. display=1 targets the main display (matching mydive_observe).
             return_focus=True automatically restores focus back to the caller app (e.g. DSH) after the task completes.
-            For a single known click/key/type step, prefer mydive_act (~20ms); for read-only screen checks, prefer mydive_observe (~250ms)."""
+            For a single known click/key/type step, prefer mydive_act (~20ms, no LLM); for read-only screen checks, prefer mydive_observe (~250ms, no LLM)."""
             try:
                 res = await bridge.call(
                     "execute_task",

@@ -111,6 +111,7 @@ def default_settings() -> dict[str, Any]:
         "grounding_model": "Qwen/Qwen3.5-4B",
         "grounding_api_key": "",
         "fastpath_enabled": True,
+        "semantic_intent_enabled": True,
         "speculative_stt": True,
         "decider_provider": "Local",
         "decider_protocol": "openai-chat",
@@ -1351,6 +1352,8 @@ class DesktopRuntime:
                 "steps": clean_steps,
                 "session_turns": turns,
             }
+            if task.get("intent"):
+                out["intent"] = task["intent"]
             if include_shot:
                 try:
                     obs = self.mcp_rpc("observe", {})
@@ -1913,8 +1916,16 @@ class DesktopRuntime:
         # The safety decider may explicitly share the planner; never replace it
         # with a weaker one merely because a command matched locally.
         shared = str(settings.get("decider_mode", "local")).strip().lower() == "same"
+        semantic_enabled = bool(settings.get("semantic_intent_enabled", True))
         need_provider = route.kind == "planner" or route.plan_first or shared
-        provider = get_provider(spec, cfg) if need_provider else None
+        provider = None
+        if need_provider:
+            provider = get_provider(spec, cfg)
+        elif semantic_enabled and spec:
+            try:
+                provider = get_provider(spec, cfg)
+            except Exception:
+                provider = None
         decider = self._build_decider(settings, provider, cfg)
         if killswitch.stopped:
             return "", False
@@ -2084,29 +2095,70 @@ class DesktopRuntime:
         )
         brain.capturer = capturer
         try:
-            with self.lock:
-                if killswitch.stopped or self.active_tasks.get(tid) is not task:
-                    return "", False
-                capturer.start()
-                task_text = task["title"]
-                req = tasks.add(task_text, activate=True)
-                brain.note_task_id = req.id
-                from .act.executor import match_installed_apps_for_text
+            task_text = task["title"]
+            from .act.executor import match_installed_apps_for_text
+            from .intent import (
+                format_intent_notes,
+                needs_post_synthesis,
+                synthesize_report,
+                understand_intent,
+            )
 
-                matched_apps = match_installed_apps_for_text(task_text)
-                if matched_apps:
-                    tasks.note_for(req.id, f"Matching installed apps on this computer: {', '.join(matched_apps)}")
-                history = []
+            matched_apps = match_installed_apps_for_text(task_text)
+            history: list[str] = []
+            with self.lock:
                 if settings.get("memory_enabled", True) and self.session_context:
                     for prev in self.session_context[-5:]:
                         steps_brief = "; ".join(prev.get("steps") or [])
                         note_line = f"Previous turn: {prev['task']} -> {prev['summary']}"
                         if steps_brief:
                             note_line += f" (actions: {steps_brief[:160]})"
-                        tasks.note_for(req.id, note_line)
                         history.append(note_line)
+
+            intent_plan = None
+            if semantic_enabled and task["mode"] != "guide":
+                intent_plan = await understand_intent(
+                    task_text,
+                    provider,
+                    history=history,
+                    matched_apps=matched_apps,
+                    source=str(task.get("source") or "desktop"),
+                    language=cfg.stt_language,
+                    timeout_s=6.0,
+                )
+                with self.lock:
+                    if self.active_tasks.get(tid) is task:
+                        task["intent"] = intent_plan.to_dict()
+                if intent_plan.source_llm or intent_plan.needs_content_report:
+                    self._append_step(task, f"语义理解：{intent_plan.core_goal}")
+                if (
+                    intent_plan.kind == "clarify"
+                    and intent_plan.clarify_question
+                    and str(task.get("source") or "desktop") != "mcp"
+                ):
+                    with self.lock:
+                        if self.active_tasks.get(tid) is task:
+                            task["outcome"] = "asked"
+                    return intent_plan.clarify_question, False
+
+            with self.lock:
+                if killswitch.stopped or self.active_tasks.get(tid) is not task:
+                    return "", False
+                capturer.start()
+                req = tasks.add(task_text, activate=True)
+                brain.note_task_id = req.id
+                if matched_apps:
+                    tasks.note_for(req.id, f"Matching installed apps on this computer: {', '.join(matched_apps)}")
+                for note_line in history:
+                    tasks.note_for(req.id, note_line)
+                intent_notes: list[str] = []
+                if intent_plan is not None:
+                    intent_notes = format_intent_notes(intent_plan, source=str(task.get("source") or "desktop"))
+                    for line in intent_notes:
+                        tasks.note_for(req.id, line)
+                rt_context = "\n".join(history + intent_notes)
                 bt = asyncio.create_task(
-                    run_desktop(brain, task_text, route, realtime, "\n".join(history))
+                    run_desktop(brain, task_text, route, realtime, rt_context)
                 )
                 if tid in self._controls:
                     self._controls[tid]["brain_task"] = bt
@@ -2115,6 +2167,29 @@ class DesktopRuntime:
             said_last = (brain.said[-1] if getattr(brain, "said", None) else "").strip()
             if said_last and (not raw_sum or len(said_last) > len(raw_sum) + 20):
                 raw_sum = said_last
+            if (
+                intent_plan is not None
+                and not result.error
+                and result.status == "done"
+                and not killswitch.stopped
+                and provider is not None
+                and needs_post_synthesis(intent_plan, raw_sum)
+            ):
+                if hasattr(capturer, "trigger_now"):
+                    capturer.trigger_now()
+                    await asyncio.sleep(0.28)
+                final_frame = ring.newest()
+                if final_frame is not None and final_frame.jpeg:
+                    self._append_step(task, "语义提炼：正在结合当前画面与 OCR 整理结果摘要...")
+                    raw_sum = await synthesize_report(
+                        intent_plan,
+                        raw_sum,
+                        final_frame,
+                        provider,
+                        source=str(task.get("source") or "desktop"),
+                        language=cfg.stt_language,
+                        timeout_s=12.0,
+                    )
             steps_done = [s["text"] for s in task.get("steps", []) if s.get("text")]
             n_steps = len(steps_done)
             last_step = steps_done[-1] if steps_done else ""
