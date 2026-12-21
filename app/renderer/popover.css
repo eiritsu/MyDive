@@ -87,7 +87,7 @@ textarea::placeholder { color: var(--ink3); }
 #notice { margin-top: 8px; font-size: 12px; line-height: 1.5; }
 #resolve { color: var(--accent); font-weight: 500; margin-left: 4px; }
 
-#activityArea { max-height: 215px; overflow-y: auto; }
+#activityArea { max-height: 268px; overflow-y: auto; }
 .block { padding: 10px 14px; border-top: 0.5px solid var(--hairline); line-height: 1.5; }
 .block .toolbar { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 11.5px; color: var(--ink2); margin-bottom: 5px; }
 .step { display: flex; align-items: center; gap: 7px; color: var(--ink2); margin: 4px 0; font-size: 12px; }

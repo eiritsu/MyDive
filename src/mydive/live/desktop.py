@@ -21,6 +21,21 @@ ACT = ToolSpec(
         "summary": {"type": "string"},
     }, "required": ["lines"]},
 )
+INSPECT = ToolSpec(
+    "inspect",
+    "Read exact small text (timestamps, chat previews, sidebar labels, numbers) via on-device OCR and/or send a zoomed high-resolution crop of a 0-1000 region [x1,y1,x2,y2]. Use whenever text looks small or blurry, or to get exact @x,y click coordinates.",
+    {"type": "object", "properties": {
+        "region": {
+            "type": "array",
+            "items": {"type": "integer"},
+            "description": "Optional [x1, y1, x2, y2] in 0-1000 screen coordinates to zoom and OCR. Omit to OCR the frontmost window.",
+        },
+        "zoom": {
+            "type": "boolean",
+            "description": "Send the crisp cropped image to view visual details (avatars, badges, icons). Defaults to true when region is provided.",
+        },
+    }},
+)
 BROWSER = ToolSpec(
     "browser",
     "Direct headless/background browser control (Chrome/Edge via CDP, Firefox via BiDi, Safari on macOS via AppleScript) WITHOUT touching the mouse or waiting for screenshots. Strongly prefer this over GUI clicking for web browsing, reading pages, filling forms, clicking web buttons, and multi-tab tasks.",
@@ -77,8 +92,11 @@ PREFER FAST NON-GUI LANES whenever applicable:
 - Use `headless` to batch 2-6 independent non-GUI operations concurrently in ONE call.
 - Use `act` for native desktop GUI apps (such as WeChat, Finder, Notes, Settings) when no headless/browser lane applies.
 After each `act`, carefully inspect the updated screenshot before deciding the next click; always aim clicks at the exact visual center of the target element on the latest screenshot.
+When `OCR text` (@x,y) is attached with the screenshot, trust those exact text strings and @x,y coordinates for reading small text (names, timestamps, message previews) and clicking items in apps with sparse accessibility trees (such as WeChat).
+If any text or icon looks too small or unclear, call `inspect(region=[x1,y1,x2,y2])` to get exact on-device OCR and a crisp zoomed view BEFORE guessing or saying it is unreadable.
 Verify target recipient before sending messages, deleting, or paying. Never type secrets.
 After submitting (press return, clicking a button, or open), NEVER repeat the same click/submit/navigation while the page is loading or already showing results; call finish immediately once the goal is visibly achieved.
+For read-only observation or Q&A tasks, call `finish(status="done", summary="...")` with your complete answer.
 For a deterministic single-batch GUI task, you MAY set done_if_ok=true and summary="..." inside act to complete immediately without an extra round trip.
 """
 
@@ -125,6 +143,7 @@ class DesktopSession:
         self.last_observation = None
         self._recent_sigs: list[str] = []
         self._recent_patterns: list[tuple[str, tuple[int, int] | None]] = []
+        self._ocr_cache: tuple[int, list[str], str] | None = None
 
     def check(self):
         if self.brain._stopping():
@@ -143,10 +162,28 @@ class DesktopSession:
         note = f"Screen {frame.seq}: {frame.width}x{frame.height} (coordinates in 0-1000 grid)"
         if front:
             note += f" | Frontmost app: {front}"
-        if table:
-            lines = table.lines("norm1000", limit=50)
-            if lines:
-                note += "\nElements (#N, @ in 0-1000 grid):\n" + "\n".join(lines)
+        ax_lines = table.lines("norm1000", limit=50) if table else []
+        if ax_lines:
+            note += "\nElements (#N, @ in 0-1000 grid):\n" + "\n".join(ax_lines)
+        # Realtime APIs cap full-screen vision tokens (~323 tokens on OpenAI Realtime),
+        # making 11-13pt CJK UI text unreadable when an app (e.g. WeChat) exposes sparse AX.
+        # Automatically supplement with fast on-device OCR of the frontmost window.
+        if len(ax_lines) < 8:
+            ocr_lines: list[str] = []
+            ocr_scope = "frontmost window"
+            if self._ocr_cache and self._ocr_cache[0] == frame.seq:
+                ocr_lines, ocr_scope = self._ocr_cache[1], self._ocr_cache[2]
+            else:
+                with suppress(Exception):
+                    from ..local_vision import ocr_region_norm1000
+
+                    async with asyncio.timeout(1.6):
+                        ocr_lines, _, ocr_scope = await asyncio.to_thread(
+                            ocr_region_norm1000, frame, None, frontmost_only=True, limit=85
+                        )
+                    self._ocr_cache = (frame.seq, ocr_lines, ocr_scope)
+            if ocr_lines:
+                note += f"\nOCR text ({ocr_scope}, exact text & @x,y in 0-1000 grid):\n" + "\n".join(ocr_lines)
         ok = await self.backend.send_frame(frame, note)
         if not ok:
             raise CommandFailure("实时服务未接收画面，已停止操作。")
@@ -285,6 +322,49 @@ class DesktopSession:
                 yield ev
         raise CommandFailure("实时连接已关闭，任务未完成。")
 
+    async def _run_inspect(self, ev: LiveEvent) -> None:
+        from ..local_vision import ocr_region_norm1000
+
+        frame = self.ring.newest() or self.sent or self.last_observation
+        raw_reg = ev.args.get("region")
+        region: tuple[int, int, int, int] | None = None
+        if isinstance(raw_reg, list) and len(raw_reg) == 4:
+            with suppress(Exception):
+                region = (int(raw_reg[0]), int(raw_reg[1]), int(raw_reg[2]), int(raw_reg[3]))
+        want_zoom = bool(ev.args.get("zoom")) if "zoom" in ev.args else (region is not None)
+        payload: dict = {"ok": False}
+        crop_frame: Frame | None = None
+        if frame is not None:
+            self.brain.print(f"高清识别：{f'区域 {list(region)}' if region else '前台窗口'}")
+            try:
+                async with asyncio.timeout(3.0):
+                    lines, crop_frame, scope = await asyncio.to_thread(
+                        ocr_region_norm1000,
+                        frame,
+                        region,
+                        frontmost_only=(region is None),
+                        limit=120,
+                        return_crop=want_zoom,
+                    )
+                payload = {
+                    "ok": True,
+                    "scope": scope,
+                    "screen": frame.seq,
+                    "ocr_lines": lines,
+                }
+            except Exception as exc:
+                payload = {"ok": False, "error": str(exc)[:180]}
+        if self.openai:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(3.0):
+                    await self.response_done.wait()
+        self.check()
+        if want_zoom and crop_frame is not None and region is not None:
+            with suppress(Exception):
+                zoom_note = f"Zoomed high-res crop of region {list(region)} on screen {frame.seq} (click coordinates remain in full-screen 0-1000 grid)"
+                await self.backend.send_frame(crop_frame, zoom_note)
+        await self.backend.send_tool_result(ev.call_id, ev.name, payload)
+
     async def _run_headless(self, ev: LiveEvent) -> None:
         from ..headless_tools import run_browser_op, run_parallel_ops
 
@@ -333,7 +413,9 @@ class DesktopSession:
                     transcript = (transcript + ev.text)[-4096:]
                 elif ev.kind == "turn_complete":
                     if not called and self.job is None and not self.headless_jobs and transcript.strip():
-                        return RunResult("done" if self.guide else "asked", transcript.strip())
+                        reply = transcript.strip()
+                        looks_question = reply.endswith(("?", "？"))
+                        return RunResult("done" if (self.guide or not looks_question) else "asked", reply)
                     called = False
                     transcript = ""
                 elif ev.kind == "tool_call":
@@ -352,7 +434,9 @@ class DesktopSession:
                     if 0 < max_batches < 999 and len(self.ids) >= max_batches:
                         raise CommandFailure(f"已达到单任务步数上限（{max_batches} 批），可点击「继续执行」接着完成。")
                     self.ids.add(ev.call_id)
-                    if ev.name in ("browser", "headless"):
+                    if ev.name == "inspect":
+                        self.headless_jobs.add(asyncio.create_task(self._run_inspect(ev)))
+                    elif ev.name in ("browser", "headless"):
                         if ev.name == "headless" and self.guide:
                             # Guide mode only allows read-only ops (web_fetch / clipboard read / browser read/tabs/status)
                             ops = [o for o in (ev.args.get("ops") or []) if isinstance(o, dict)]
@@ -385,7 +469,7 @@ class DesktopSession:
                 "Do NOT repeat the same command if the page does not respond—report clearly via finish(failed, ...) instead.\n"
             )
         instructions += "Read only. Explain, never act." if self.guide else _commands_hint(plat)
-        tools = [BROWSER, HEADLESS, FINISH] if self.guide else [ACT, BROWSER, HEADLESS, FINISH]
+        tools = [INSPECT, BROWSER, HEADLESS, FINISH] if self.guide else [ACT, INSPECT, BROWSER, HEADLESS, FINISH]
         tasks = []
         try:
             await self.backend.connect(instructions, tools)

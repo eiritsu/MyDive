@@ -1639,12 +1639,17 @@ function renderSystem() {
         </div>
         <div class="row">
           <div class="row-info">
-            <span class="row-title">本机任务历史</span>
-            <span class="row-sub">当前保存 ${(state?.recent || []).length} 条最近任务（仅存于本机）</span>
+            <span class="row-title">本机任务历史与运行缓存</span>
+            <span class="row-sub" id="historyDiskDesc">${(() => {
+              const rc = (state?.recent || []).length;
+              const hd = state?.history_disk || { files: 0, bytes: 0 };
+              const sz = hd.bytes >= 1048576 ? `${(hd.bytes / 1048576).toFixed(1)} MB` : `${Math.max(0, Math.round(hd.bytes / 1024))} KB`;
+              return `保存 ${rc} 条最近任务 · 磁盘日志与截图缓存 ${hd.files} 项（${sz}，清空不影响配置与语音模型）`;
+            })()}</span>
           </div>
           <div class="row-actions">
             <label class="switch"><input type="checkbox" id="chkMemory" ${s.memory_enabled !== false ? "checked" : ""}/><span></span></label>
-            <button class="btn btn-sm" id="btnClearHistory" ${(state?.recent || []).length ? "" : "disabled"}>清空</button>
+            <button class="btn btn-sm" id="btnClearHistory" ${((state?.recent || []).length || (state?.session_turns || 0) || (state?.history_disk?.files || 0)) ? "" : "disabled"}>清空</button>
           </div>
         </div>
         <div class="row">
@@ -1703,6 +1708,9 @@ function renderSystem() {
     $("chkSeeSelf").onchange = (e) => saveSettings({ let_model_see: e.target.checked });
     $("chkMemory").onchange = (e) => saveSettings({ memory_enabled: e.target.checked });
     $("btnClearHistory").onclick = async () => {
+      const btn = $("btnClearHistory");
+      btn.disabled = true;
+      btn.textContent = "清理中…";
       const res = await post("/api/history/clear", {});
       state = res.state;
       render();

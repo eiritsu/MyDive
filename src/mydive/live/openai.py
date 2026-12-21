@@ -146,7 +146,7 @@ class OpenAIRealtimeBackend:
         )
 
     def image_content(self, frame: Frame) -> dict:
-        return {"type": "input_image", "image_url": f"data:{frame.mime};base64,{frame.b64()}"}
+        return {"type": "input_image", "image_url": f"data:{frame.mime};base64,{frame.b64()}", "detail": "high"}
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
         crop = "crop" in frame.meta

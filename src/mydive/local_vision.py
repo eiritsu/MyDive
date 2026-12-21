@@ -116,6 +116,92 @@ def ocr(frame: Frame) -> list[dict]:
     return recognize(frame)
 
 
+def ocr_region_norm1000(
+    frame: Frame,
+    region: tuple[int, int, int, int] | None = None,
+    *,
+    frontmost_only: bool = False,
+    limit: int = 90,
+    return_crop: bool = False,
+) -> tuple[list[str], Frame | None, str]:
+    """Run local OCR on a 0-1000 region (or frontmost window) and format rows with @x,y centers.
+
+    Returns (formatted_lines, cropped_frame_or_None, scope_label).
+    """
+    import io
+    from PIL import Image
+    from .capture.gate import encode_jpeg
+
+    fw, fh = frame.width, frame.height
+    if not frame.jpeg or fw <= 0 or fh <= 0:
+        return [], None, "empty"
+
+    px1, py1, px2, py2 = 0, 0, fw, fh
+    scope = "full screen"
+    if region is not None:
+        rx1, ry1, rx2, ry2 = region
+        px1 = max(0, min(fw - 1, round(min(rx1, rx2) * fw / 1000)))
+        py1 = max(0, min(fh - 1, round(min(ry1, ry2) * fh / 1000)))
+        px2 = max(px1 + 16, min(fw, round(max(rx1, rx2) * fw / 1000)))
+        py2 = max(py1 + 16, min(fh, round(max(ry1, ry2) * fh / 1000)))
+        scope = f"region [{rx1},{ry1},{rx2},{ry2}]"
+    elif frontmost_only and frame.display is not None:
+        try:
+            win = foreground()
+            disp = frame.display
+            if disp.width_pt > 0 and disp.height_pt > 0:
+                wx1 = round((win.bounds[0] - disp.x) * fw / disp.width_pt)
+                wy1 = round((win.bounds[1] - disp.y) * fh / disp.height_pt)
+                wx2 = round((win.bounds[2] - disp.x) * fw / disp.width_pt)
+                wy2 = round((win.bounds[3] - disp.y) * fh / disp.height_pt)
+                cx1, cy1 = max(0, wx1), max(0, wy1)
+                cx2, cy2 = min(fw, wx2), min(fh, wy2)
+                if cx2 - cx1 >= 220 and cy2 - cy1 >= 150 and (cx2 - cx1) * (cy2 - cy1) < fw * fh * 0.90:
+                    px1, py1, px2, py2 = cx1, cy1, cx2, cy2
+                    scope = "frontmost window"
+        except Exception:
+            pass
+
+    cropped_frame: Frame | None = None
+    target = frame
+    if px1 > 0 or py1 > 0 or px2 < fw or py2 < fh:
+        with Image.open(io.BytesIO(frame.jpeg)) as img:
+            sub = img.crop((px1, py1, px2, py2)).convert("RGB")
+            sub_jpeg = encode_jpeg(sub, 90)
+            target = Frame(sub_jpeg, sub.width, sub.height, frame.t, display=frame.display)
+            if return_crop:
+                cropped_frame = target
+    elif return_crop:
+        cropped_frame = frame
+
+    rows = ocr(target)
+    pts: list[tuple[int, int, str]] = []
+    for row in rows:
+        title = " ".join(str(row.get("title") or "").split())
+        if not title:
+            continue
+        cx = max(0, min(1000, round((px1 + row["x"] + row["w"] / 2.0) * 1000 / fw)))
+        cy = max(0, min(1000, round((py1 + row["y"] + row["h"] / 2.0) * 1000 / fh)))
+        pts.append((cy, cx, title))
+
+    pts.sort(key=lambda p: (p[0], p[1]))
+    # Group items on the same visual row (within 10 norm units in Y) for compact reading
+    grouped: list[list[tuple[int, int, str]]] = []
+    for cy, cx, title in pts:
+        if grouped and abs(cy - grouped[-1][0][0]) <= 10:
+            grouped[-1].append((cy, cx, title))
+        else:
+            grouped.append([(cy, cx, title)])
+
+    lines: list[str] = []
+    for grp in grouped:
+        grp.sort(key=lambda p: p[1])
+        lines.append(" | ".join(f"@{cx},{cy} {t}" for cy, cx, t in grp))
+        if len(lines) >= limit:
+            break
+    return lines, cropped_frame, scope
+
+
 def normalized(text):
     return " ".join(unicodedata.normalize("NFC", text).split()).casefold()
 

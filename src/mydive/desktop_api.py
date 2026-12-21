@@ -620,6 +620,7 @@ class DesktopRuntime:
                 "last_interrupted": deepcopy(self.last_interrupted),
                 "session_turns": len(self.session_context),
                 "session_context": deepcopy(self.session_context[-5:]),
+                "history_disk": self._history_disk_stats(),
                 "settings": {k: v for k, v in settings.items() if k != "api_keys"},
                 "saved_key_envs": sorted(keys),
                 "realtime_engines": rt.ENGINES,
@@ -761,6 +762,76 @@ class DesktopRuntime:
         with self.lock:
             self._laya_proc = proc
         return self.laya_status()
+
+    def _history_disk_stats(self) -> dict[str, int]:
+        root = Path.home() / ".mydive"
+        files = 0
+        total_bytes = 0
+        for sub in ("runs", "screenshots", "captures"):
+            d = root / sub
+            if d.is_dir():
+                for p in d.rglob("*"):
+                    if p.is_file():
+                        files += 1
+                        try:
+                            total_bytes += p.stat().st_size
+                        except OSError:
+                            pass
+        for name in ("tasks.sqlite", "tasks.sqlite-wal", "tasks.sqlite-shm"):
+            p = root / name
+            if p.is_file():
+                files += 1
+                try:
+                    total_bytes += p.stat().st_size
+                except OSError:
+                    pass
+        return {"files": files, "bytes": total_bytes}
+
+    def clear_history(self) -> dict[str, Any]:
+        import shutil
+        import tempfile
+
+        root = Path.home() / ".mydive"
+        removed_files = 0
+        freed_bytes = 0
+
+        def _rm_file(p: Path) -> None:
+            nonlocal removed_files, freed_bytes
+            try:
+                sz = p.stat().st_size
+                p.unlink()
+                removed_files += 1
+                freed_bytes += sz
+            except OSError:
+                pass
+
+        for sub in ("runs", "screenshots", "captures"):
+            d = root / sub
+            if d.is_dir():
+                for p in list(d.rglob("*")):
+                    if p.is_file():
+                        _rm_file(p)
+                for p in sorted(d.rglob("*"), reverse=True):
+                    if p.is_dir():
+                        shutil.rmtree(p, ignore_errors=True)
+        for name in ("tasks.sqlite", "tasks.sqlite-wal", "tasks.sqlite-shm"):
+            p = root / name
+            if p.is_file():
+                _rm_file(p)
+        tmp = Path(tempfile.gettempdir())
+        for pattern in ("mydive_*.jpg", "mydive_*.jpeg", "mydive_*.png", "mydive_*.wav"):
+            for p in tmp.glob(pattern):
+                if p.is_file():
+                    _rm_file(p)
+
+        with self.lock:
+            self.recent.clear()
+            self.session_context.clear()
+            self.last_interrupted = None
+            self.answer = ""
+            self.answer_is_error = False
+        self.broadcast()
+        return {"ok": True, "removed_files": removed_files, "freed_bytes": freed_bytes, "state": self.snapshot()}
 
     def reset_session(self) -> dict[str, Any]:
         with self.lock:
@@ -1987,13 +2058,7 @@ def make_handler(runtime: DesktopRuntime):
                     self._send_json(200, res)
                     return
                 if path == "/api/history/clear":
-                    with runtime.lock:
-                        runtime.recent.clear()
-                        runtime.session_context.clear()
-                        runtime.answer = ""
-                        runtime.answer_is_error = False
-                    runtime.broadcast()
-                    self._send_json(200, {"ok": True, "state": runtime.snapshot()})
+                    self._send_json(200, runtime.clear_history())
                     return
                 if path == "/api/session/reset":
                     self._send_json(200, {"ok": True, "state": runtime.reset_session()})
