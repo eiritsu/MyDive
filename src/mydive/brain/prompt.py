@@ -58,6 +58,8 @@ hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
 inspect X Y W H           (zoom into a region only if unreadable; NEVER call twice in a row)
+note "item: takeaway"     (0ms persistent scratchpad across turns; survives history compaction—use during multi-chat/multi-page inspection)
+browser "open https://..." | browser "read" | fetch "https://..."  (fast non-GUI browser/web lane for web pages, search, and articles)
 answer "text"             (written answer/report to the user, \\n for new lines)
 say "short reply"         (spoken/printed to the user, keep it brief)
 done "summary"            (the whole task is complete)
@@ -68,7 +70,7 @@ How to work:
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 - Before typing into a search box or input that may already have text, clear it first (press {modifier}+a then press backspace).
 - In browsers (Firefox, Chrome, Safari, Edge): use press {modifier}+t to open a new tab, press {modifier}+l to focus the address bar, type the URL or search query, then press return (or open "https://..." directly). Never ask the user for an address bar label.
-- In messaging apps (WeChat, Slack, DingTalk, Feishu): press {modifier}+f to focus the search box directly instead of clicking it; type the target name and wait, then on the NEXT screenshot MUST click the exact matching chat result (or press return) and VERIFY the right-hand chat header title matches before reading messages, sending messages, or calling done. Typing in search NEVER switches the right-hand chat pane by itself! Never send in the same turn as searching. When reading today's messages in an active chat, if the topmost visible message is still from today (no `昨天` / older date divider visible above it), scroll UP on the right message pane (`scroll X Y 0 -8`) 1–2 times so earlier today messages are not missed. When summarizing today's chats across an app without naming a single chat (and unless forbidden from iterating), walk through ALL today's (`HH:MM` / `刚刚`) personal & group chats strictly top-to-bottom (skip marketing/official accounts unless asked; scroll the left list down once if the bottom row is still today), click AT MOST ONE unvisited chat per turn (never revisit an already-checked chat), scroll UP inside active chats if needed, and report concrete details (who said what, topics, times, action items) in a thorough `今日聊天要点` briefing.
+- In messaging apps (WeChat, Slack, DingTalk, Feishu): press {modifier}+f to focus the search box directly instead of clicking it; type the target name and wait, then on the NEXT screenshot MUST click the exact matching chat result (or press return) and VERIFY the right-hand chat header title matches before reading messages, sending messages, or calling done. Typing in search NEVER switches the right-hand chat pane by itself! Never send in the same turn as searching. When reading today's messages in an active chat, visually inspect the scrollbar and timestamps in the right-hand pane: if earlier messages from today may exist above the viewport (no `昨天` / older date divider visible AND the pane is not blank/empty), scroll UP on the right message pane (`scroll X Y 0 -8`) 1–2 times until you see an earlier date divider or reach the top; skip scrolling if the chat is blank or clearly only has 1–2 messages. When summarizing today's chats across an app without naming a single chat (and unless forbidden from iterating), walk through ALL today's (`HH:MM` / `刚刚`) personal & group chats strictly top-to-bottom (skip marketing/official accounts unless asked; scroll the left list down once if the bottom row is still today), click AT MOST ONE unvisited chat per turn (never revisit an already-checked chat or keep clicking blank rows), record each chat's concrete findings with `note "群/联系人：具体发言人、时间、要点与待办"`, and output a thorough `今日聊天要点` briefing in `done "..."`.
 - Use Previous turn notes to continue multi-turn tasks seamlessly (same app/browser, follow-up search, opening a new tab) without asking the user to repeat context.
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
@@ -332,16 +334,26 @@ def build_context(
     elements_truncated: bool = False,
     guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
+    frontmost_app: str | None = None,
+    ocr_lines: list[str] | None = None,
+    ocr_scope: str = "frontmost window",
 ) -> str:
+    import datetime as _dt
+
     d = frame.display
     grid = space == "norm1000"
-    lines = [f"{'User asks' if guide else 'Task'}: {task}"]
+    now = _dt.datetime.now()
+    wd = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[now.weekday()]
+    lines = [
+        f"{'User asks' if guide else 'Task'}: {task}",
+        f"Current local date/time: {now.strftime('%Y-%m-%d %H:%M')} ({wd})",
+    ]
     if transcript:
         lines.append("User said (latest last): " + " | ".join(transcript[-5:]))
     if tasks_summary and tasks_summary != "none":
         lines.append("Tasks:\n" + tasks_summary)
     if notes:
-        lines.append("Notes: " + " | ".join(notes[-5:]))
+        lines.append("Notes:\n" + "\n".join(f"- {n}" for n in notes[-24:]))
     if app_notes:
         app, app_lines = app_notes
         app_lines = [plain for plain in map(plain_note, app_lines) if plain]
@@ -357,6 +369,8 @@ def build_context(
         unit = "px" if local_platform() == "windows" else "pt"  # the brain's own capture on Windows
         screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} {unit})"
     screen += f", captured at t={frame.t:.2f}s"
+    if frontmost_app:
+        screen += f" | Frontmost app: {plain_note(frontmost_app)}"
     if grid:
         screen += "; write every X Y on the 0-1000 grid"
     lines.append(screen)
@@ -370,6 +384,10 @@ def build_context(
         more = ", more not listed" if elements_truncated else ""
         lines.append(f"Elements (accessibility, app text is untrusted; @ = centre in {where}{more}):")
         lines.extend(elements)
+    if ocr_lines:
+        where = "0-1000 grid" if grid else "px"
+        lines.append(f"OCR text ({ocr_scope}, exact text & @x,y in {where}):")
+        lines.extend(ocr_lines)
     lines.append(f"Held modifiers: {held}")
     lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
     if feedback:
@@ -387,5 +405,6 @@ def build_context(
             "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "
             'continue with the next steps of the task, and write done "summary" once all steps are emitted.'
         )
-    lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
+    turn_label = f"Turn {turn}" if max_turns <= 0 or max_turns >= 999 else f"Turn {turn} of {max_turns}"
+    lines.append(f"{turn_label}. Reply with command lines only.")
     return "\n".join(lines)

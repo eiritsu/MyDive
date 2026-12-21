@@ -488,6 +488,10 @@ class Brain:
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._turn_progress = False  # a command other than inspection or narration succeeded
+        self.task_notes: list[tuple[str, str]] = []
+        self._ocr_cache: tuple[int, list[str], str] | None = None
+        self._prev_right_texts: frozenset[str] | None = None
+        self._prev_turn_verbs: set[str] = set()
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
         # Mouse drawing this turn (commands.MAX_STROKES_PER_TURN, MAX_STROKE_POINTS):
@@ -1476,7 +1480,18 @@ class Brain:
         self.confirmed.append(f"{cmd.as_written} ({status})")
         self._report(cmd, res.events, verdict, timing)
         if cmd.verb == "note" and res.error is None:
-            self.tasks.note_for(note_task_id, cmd.args["text"])
+            raw_note = str(cmd.args.get("text") or "").strip()
+            self.tasks.note_for(note_task_id, raw_note)
+            if raw_note:
+                sep = "：" if "：" in raw_note else (":" if ":" in raw_note else "")
+                if sep:
+                    n_item, n_body = raw_note.split(sep, 1)
+                    n_item, n_body = n_item.strip()[:80], n_body.strip()[:500]
+                else:
+                    n_item, n_body = raw_note[:32], raw_note[:500]
+                if n_item and n_body:
+                    self.task_notes[:] = [(k, v) for k, v in self.task_notes if k != n_item] + [(n_item, n_body)]
+                    self.print(f"记录要点：{n_item}")
         if cmd.verb == "open" and res.error is None:
             # A URL names a resource, not the browser or mail app that handles it.
             if SCHEME.match(cmd.args["text"].strip()):
@@ -1726,6 +1741,61 @@ class Brain:
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
         cursor_px = self._cursor_px(frame)
+        front_app = self.frontmost_app()
+        ocr_lines: list[str] = []
+        ocr_scope = "frontmost window"
+        _ocr_hints = (
+            "wechat", "微信", "lark", "feishu", "飞书", "dingtalk", "钉钉",
+            "slack", "telegram", "qq", "mail", "邮件", "outlook", "discord",
+            "teams", "notes", "备忘录", "notion", "obsidian",
+        )
+        front_low = str(front_app or "").lower()
+        is_chat_app = any(h in front_low for h in _ocr_hints)
+        if is_chat_app or not table:
+            if self._ocr_cache and self._ocr_cache[0] == frame.seq:
+                ocr_lines, ocr_scope = self._ocr_cache[1], self._ocr_cache[2]
+            else:
+                try:
+                    from ..local_vision import ocr_region_norm1000
+
+                    async with asyncio.timeout(2.4):
+                        ocr_lines, _, ocr_scope = await asyncio.to_thread(
+                            ocr_region_norm1000,
+                            frame,
+                            None,
+                            frontmost_only=True,
+                            limit=135,
+                            space=self.space,
+                        )
+                    self._ocr_cache = (frame.seq, ocr_lines, ocr_scope)
+                except Exception:
+                    ocr_lines = []
+        if is_chat_app and ocr_lines:
+            try:
+                from ..local_vision import analyze_right_pane_ocr
+
+                pane = analyze_right_pane_ocr(ocr_lines, space=self.space, frame_w=frame.width, frame_h=frame.height)
+                cur_right: frozenset[str] = pane["right_texts"]
+                if self._prev_right_texts is not None:
+                    if "scroll" in self._prev_turn_verbs and not (cur_right - self._prev_right_texts):
+                        self.feedback.append(
+                            "Right pane OCR text did NOT change after scrolling (reached top/bottom or non-scrollable area). "
+                            "Stop scrolling this chat—record your note and move to the next item or finish with done."
+                        )
+                    elif (
+                        "click" in self._prev_turn_verbs
+                        and "scroll" not in self._prev_turn_verbs
+                        and cur_right == self._prev_right_texts
+                    ):
+                        self.feedback.append(
+                            "Right chat pane did NOT change after that click (may have clicked a blank row or the same chat). "
+                            "Do NOT repeat the same click coordinate; click a different row or finish."
+                        )
+                self._prev_right_texts = cur_right
+            except Exception:
+                pass
+        else:
+            self._prev_right_texts = None
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         confirmed_view = self.confirmed
         if len(confirmed_view) > 24:
@@ -1750,6 +1820,9 @@ class Brain:
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
+            frontmost_app=front_app,
+            ocr_lines=ocr_lines or None,
+            ocr_scope=ocr_scope,
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
@@ -2431,6 +2504,8 @@ class Brain:
         self.task = task
         self._done_summary = None
         self.extra_images = []  # zooms belong to the run that requested them
+        self._prev_right_texts = None
+        self._prev_turn_verbs = set()
         inspect_streak = 0
         start = self.clock.now()
         if self.tasks.active() is None:
@@ -2450,7 +2525,7 @@ class Brain:
         result = RunResult("max_turns")
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
-        while turn < self.cfg.max_turns:
+        while self.cfg.max_turns <= 0 or turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
@@ -2643,6 +2718,7 @@ class Brain:
                 result.status, result.summary = "done", summary
                 break
             # Let the screen react before the next observation.
+            self._prev_turn_verbs = set(self._turn_verbs)
             await self._settle()
             if self._after_repeat(changes0, result):
                 break

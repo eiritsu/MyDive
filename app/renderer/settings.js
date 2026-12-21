@@ -146,34 +146,41 @@ function render() {
 
 // MARK: - 1. Models & Channels Workspace
 
+const STRATEGY_OPTIONS = [
+  { id: "smart", label: "智能分流（推荐）", note: "桌面文字与 MCP 任务默认走主规划大脑（高清视觉 + 思考链）；语音轻量问答自动走实时语音通道。" },
+  { id: "planner", label: "纯主规划", note: "所有入口（含语音转文字后）统一由主规划大脑执行，最稳定且无需 Realtime 额度。" },
+  { id: "realtime", label: "实时直操", note: "全部任务直接交由所选实时语音引擎执行（延迟最低，但视觉分辨率和推理深度弱于主规划）。" },
+];
+
 function realtimePanel(s) {
   const engines = state.realtime_engines;
   if (!engines) return `<div class="card row-note">请彻底退出旧版 MyDive 后重新启动，以加载实时引擎设置。</div>`;
   const selected = s.realtime_engine;
-  const enabled = s.realtime_enabled;
+  const strategy = s.execution_strategy || "smart";
+  const stratObj = STRATEGY_OPTIONS.find((o) => o.id === strategy) || STRATEGY_OPTIONS[0];
   const options = engines[selected]?.models || [];
   const hasKey = (id) => (state.saved_key_envs || []).includes(engines[id].key);
   const ids = ["openai", "gemini"];
   return `
-    <section class="card rt-card" id="rtCard" aria-label="实时执行引擎">
-      <div class="row">
+    <section class="card rt-card" id="rtCard" aria-label="执行策略与实时语音">
+      <div class="row" style="align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <div class="row-info">
-          <span class="row-title">实时执行引擎</span>
-          <span class="row-sub">${enabled ? `下一次任务使用 ${esc(engines[selected].title)}，连接失败时停止。` : "当前使用主规划引擎。开启后，任务中的变化画面会发给所选厂商。"}</span>
+          <span class="row-title">执行策略与实时语音</span>
+          <span class="row-sub">${esc(stratObj.note)}</span>
         </div>
-        <div class="row-actions"><span class="subtle">${enabled ? "已开启" : "已关闭"}</span>
-          <label class="switch"><input id="rtEnabled" aria-label="实时执行引擎" type="checkbox" ${enabled ? "checked" : ""}/><span></span></label>
+        <div class="segmented" id="strategySeg" role="radiogroup" aria-label="执行策略">
+          ${STRATEGY_OPTIONS.map((o) => `<button data-strategy="${esc(o.id)}" class="${strategy === o.id ? "active" : ""}">${esc(o.label)}</button>`).join("")}
         </div>
       </div>
-      <div class="row stack" role="radiogroup" aria-label="引擎选择">
-        <span class="sec-title">引擎选择</span>
+      <div class="row stack" role="radiogroup" aria-label="实时语音引擎选择">
+        <span class="sec-title">实时语音引擎（智能分流语音 / 实时直操使用）</span>
         ${ids.map(id => `
           <div class="rt-line">
             <label class="rt-vendor"><input type="radio" name="rtEngine" value="${id}" ${selected === id ? "checked" : ""}>${esc(engines[id].title)}</label>
             <span class="rt-state"><i class="dot ${hasKey(id) ? "ready" : "off"}"></i>${hasKey(id) ? "已配置" : "未配置"}</span>
             <button class="btn btn-sm" id="rtTest-${id}" aria-label="测试 ${esc(engines[id].title)} 连接">测试连接</button>
           </div>`).join("")}
-        <div id="rtNotice" class="row-sub" role="status" aria-live="polite">测试仅验证会话连接，不发送屏幕或语音。</div>
+        <div id="rtNotice" class="row-sub" role="status" aria-live="polite">智能分流模式下，即使未配置 Realtime Key，所有桌面与 MCP 任务也会由主规划大脑正常运行。</div>
       </div>
       <div class="row">
         <label class="row-title" for="rtModel">实时模型</label>
@@ -184,7 +191,7 @@ function realtimePanel(s) {
       </div>
     </section>
     <section class="rt-keys" aria-label="内置提供商 API Key">
-      <div class="sec-head"><span class="sec-title">内置提供商 API Key</span><span class="subtle">只需配置所选厂商</span></div>
+      <div class="sec-head"><span class="sec-title">内置提供商 API Key</span><span class="subtle">按需配置</span></div>
       <div class="card">
         ${ids.map(id => `
           <div class="row">
@@ -208,13 +215,22 @@ function bindRealtime(s) {
     field.focus();
     return false;
   };
-  $("rtEnabled").onchange = (e) => {
-    if (e.target.checked && !ready(s.realtime_engine)) { e.target.checked = false; return; }
-    saveSettings({ realtime_enabled: e.target.checked });
-  };
+  const seg = $("strategySeg");
+  if (seg) {
+    seg.onclick = (e) => {
+      const btn = e.target.closest("button[data-strategy]");
+      if (!btn) return;
+      const next = btn.dataset.strategy;
+      if (next === "realtime" && !ready(s.realtime_engine)) return;
+      saveSettings({
+        execution_strategy: next,
+        realtime_enabled: next !== "planner",
+      });
+    };
+  }
   document.querySelectorAll('input[name="rtEngine"]').forEach(radio => {
     radio.onchange = () => {
-      if (s.realtime_enabled && !ready(radio.value)) {
+      if ((s.execution_strategy || "smart") === "realtime" && !ready(radio.value)) {
         document.querySelector(`input[name="rtEngine"][value="${s.realtime_engine}"]`).checked = true;
         return;
       }
@@ -262,7 +278,7 @@ function renderModels() {
   const drafts = ["openai", "gemini"].map(id => [$(`rtKey-${id}`)?.value, id]);
   const s = state.settings;
   const curProvider = s.provider;
-  const plannerBadge = s.realtime_enabled ? "实时优先（已旁路）" : "使用中";
+  const plannerBadge = (s.execution_strategy || "smart") === "realtime" ? "备用" : "核心使用中";
   const curModel = s.model || "";
   const curEffort = s.reasoning_effort ?? "none";
   const effortObj = EFFORT_OPTIONS.find((o) => o.id === curEffort) || EFFORT_OPTIONS[0];
@@ -337,12 +353,27 @@ function renderModels() {
   const managed = new Set(Object.values(state.realtime_engines || {}).map(item => item.key));
   const keyEnvs = (state.builtin_providers || []).filter(p => p.key_env && !managed.has(p.key_env));
 
+  const strategy = s.execution_strategy || "smart";
+  const plannerRoleNote =
+    strategy === "smart"
+      ? "核心大脑（桌面与 MCP 任务默认使用）"
+      : strategy === "planner"
+        ? "全局大脑（全部任务使用）"
+        : "备用（当前为实时直操模式）";
+  const pv = state.planner_vision || { supported: true, known: false };
+  const visionBadge = pv.known
+    ? (pv.supported
+        ? `<span class="pill" style="background:rgba(34,197,94,.14);color:#4ade80">支持高清视觉</span>`
+        : `<span class="pill" style="background:rgba(245,158,11,.16);color:#fbbf24">仅文本 · 建议换视觉模型</span>`)
+    : "";
+
   $("paneBody").innerHTML = `
     <div class="hero-card">
       <div class="hero-top">
         <div class="hero-meta">
-          <span class="pill accent">主规划引擎</span>
-          <span class="subtle">${s.realtime_enabled ? "关闭实时执行后使用" : "下一次任务生效"}</span>
+          <span class="pill accent">主规划大脑</span>
+          ${visionBadge}
+          <span class="subtle">${plannerRoleNote}</span>
         </div>
         <div class="row-actions">
           <select id="selProvider" style="width:165px">

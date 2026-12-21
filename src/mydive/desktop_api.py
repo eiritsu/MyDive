@@ -68,6 +68,7 @@ def settings_path() -> Path:
 def default_settings() -> dict[str, Any]:
     return {
         **rt.DEFAULTS,
+        "execution_strategy": "smart",  # smart (recommended) | planner | realtime
         "provider": "DeepSeek",
         "model": "deepseek-chat",
         "reasoning_effort": "none",  # "" | none | low | medium | high
@@ -152,6 +153,79 @@ def _normalize_mode(settings: dict[str, Any]) -> None:
         settings["mode"] = "guide"
     if not settings["drive_consent"] and settings.get("mode") in LIVE_MODES:
         settings["mode"] = "guide"
+    strategy = str(settings.get("execution_strategy") or "smart").strip().lower()
+    if strategy not in ("smart", "planner", "realtime"):
+        strategy = "smart"
+    settings["execution_strategy"] = strategy
+    if strategy == "planner":
+        settings["realtime_enabled"] = False
+    elif strategy == "realtime":
+        settings["realtime_enabled"] = True
+
+
+def _resolve_execution_route(
+    settings: dict[str, Any],
+    spec: str,
+    prompt: str,
+    run_mode: str,
+    source: str,
+) -> tuple[str, str]:
+    """Resolve (route_kind, realtime_engine) according to v0.3.0 execution_strategy.
+
+    - smart (default): Desktop text & MCP always use Main Planner Brain (high-res vision + reasoning);
+      short/simple voice utterances use Realtime when configured, delegating complex inspection to Planner.
+    - planner: Always use Main Planner Brain.
+    - realtime: Always use Realtime direct execution when configured (falls back to Planner if no key).
+    """
+    from .desktop_engine import select_route
+
+    base = select_route(prompt, spec, run_mode)
+    strategy = str(settings.get("execution_strategy") or "smart").strip().lower()
+    engine = str(settings.get("realtime_engine") or "openai")
+    has_rt_key = bool(rt.key_for(settings, engine))
+
+    if strategy == "planner":
+        return ("planner", "")
+    if strategy == "realtime":
+        if has_rt_key:
+            return ("realtime", engine)
+        return (base.kind, "")
+    # smart (default)
+    if source == "voice" and has_rt_key and settings.get("realtime_enabled", True):
+        p = prompt.strip().lower()
+        complex_gui = len(p) > 36 or any(
+            k in p for k in ("今天", "今日", "聊天记录", "巡检", "汇总", "整理", "总结", "所有", "全部", "逐个", "对比")
+        )
+        if not complex_gui:
+            return ("realtime", engine)
+    return (base.kind if base.kind != "realtime" else "planner", "")
+
+
+def _planner_vision_status(settings: dict[str, Any]) -> dict[str, Any]:
+    """Best-effort check whether the configured Main Planner model supports multimodal vision."""
+    provider = str(settings.get("provider") or "").strip()
+    model = str(settings.get("model") or "").strip()
+    low = model.lower()
+    # 1. Check saved upstream channel metadata first
+    if provider.startswith("channel:"):
+        cid = provider.split(":", 1)[1]
+        for ch in load_channels():
+            if ch.id == cid:
+                meta = (getattr(ch, "model_metadata", None) or {}).get(model)
+                if isinstance(meta, dict) and isinstance(meta.get("supports_images"), bool):
+                    return {"supported": bool(meta["supports_images"]), "known": True, "model": model}
+    # 2. Check well-known text-only vs vision-capable families
+    text_only_hints = ("deepseek-chat", "deepseek-reasoner", "deepseek-r1", "o1-mini", "text-embedding", "whisper")
+    if any(h in low for h in text_only_hints):
+        return {"supported": False, "known": True, "model": model}
+    vision_hints = (
+        "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "o3", "o4", "claude-3", "claude-4", "claude-sonnet", "claude-opus",
+        "gemini", "qwen-vl", "qwen2.5-vl", "qwen3", "glm-4v", "glm-4.5", "doubao", "vision", "vl", "kimi",
+        "deepseek-v4", "llama-4", "pixtral", "llava", "internvl", "minimax",
+    )
+    if any(h in low for h in vision_hints):
+        return {"supported": True, "known": True, "model": model}
+    return {"supported": True, "known": False, "model": model}
 
 
 def load_settings() -> dict[str, Any]:
@@ -193,8 +267,12 @@ def save_settings(data: dict[str, Any]) -> dict[str, Any]:
             merged[k] = v
     if "provider" in data:
         rt.migrate(merged, data)
-    rt.validate(merged, require_key=bool(data.keys() & rt.DEFAULTS.keys()) or "api_keys" in data)
     _normalize_mode(merged)
+    need_rt_key = (
+        merged.get("execution_strategy") == "realtime"
+        and (bool(data.keys() & (set(rt.DEFAULTS.keys()) | {"execution_strategy"})) or "api_keys" in data)
+    )
+    rt.validate(merged, require_key=need_rt_key)
     p = settings_path()
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Create with owner-only permissions before writing keys, then publish atomically.
@@ -631,6 +709,7 @@ class DesktopRuntime:
                 "session_context": deepcopy(self.session_context[-5:]),
                 "history_disk": self._history_disk_stats(),
                 "settings": {k: v for k, v in settings.items() if k != "api_keys"},
+                "planner_vision": _planner_vision_status(settings),
                 "saved_key_envs": sorted(keys),
                 "realtime_engines": rt.ENGINES,
                 "builtin_providers": [p for p in BUILTIN_PROVIDERS if p["vendor"] not in ("openai-realtime", "gemini-live")],
@@ -1759,7 +1838,8 @@ class DesktopRuntime:
             self.broadcast()
 
     def start_task(self, text: str, mode: str | None = None, display: int | None = None,
-                   *, delegated: bool = False, reply: queue.Queue | None = None, timeout_s: float | None = None) -> dict[str, Any]:
+                   *, delegated: bool = False, source: str | None = None,
+                   reply: queue.Queue | None = None, timeout_s: float | None = None) -> dict[str, Any]:
         prompt = text.strip()
         if not prompt:
             raise ValueError("请输入任务内容。")
@@ -1775,18 +1855,17 @@ class DesktopRuntime:
             if live and settings.get("drive_consent") is not True:
                 raise ValueError("Drive 和 Background 都会操作真实键鼠，请先在设置中授权。")
             spec = resolve_spec(settings["provider"], settings["model"])
-            rt.validate(settings)
+            task_source = source if source in ("desktop", "voice", "mcp") else ("mcp" if delegated else "desktop")
+            route, engine = _resolve_execution_route(settings, spec, prompt, run_mode, task_source)
+            if route == "realtime" and engine:
+                rt.validate({**settings, "realtime_enabled": True}, require_key=True)
             _preflight(live)
-            from .desktop_engine import select_route
-
-            base = select_route(prompt, spec, run_mode)
-            engine = settings["realtime_engine"] if settings["realtime_enabled"] else ""
-            route = "realtime" if engine else base.kind
             task = {
-                "context_engine": f"live:{engine}" if engine else settings["provider"],
+                "context_engine": f"live:{engine}" if (route == "realtime" and engine) else settings["provider"],
                 "route": route,
-                "source": "mcp" if delegated else "desktop",
-                "realtime_engine": engine,
+                "source": task_source,
+                "realtime_engine": engine if route == "realtime" else "",
+                "execution_strategy": settings.get("execution_strategy", "smart"),
                 "planner_model": settings["model"],
                 "id": uuid.uuid4().hex[:8],
                 "title": prompt,
@@ -2072,13 +2151,15 @@ class DesktopRuntime:
                 ],
             }
         )
-        route = select_route(task["title"], spec, task["mode"])
-        realtime = None
-        if settings.get("realtime_enabled") and route.kind in ("planner", "realtime"):
-            from .desktop_engine import Route
+        from .desktop_engine import Route
 
-            route = Route("realtime", plan_first=False)
-            realtime = rt.DesktopRealtime(settings)
+        route_kind, rt_engine = _resolve_execution_route(
+            settings, spec, task["title"], task["mode"], str(task.get("source") or "desktop")
+        )
+        route = Route(route_kind, plan_first=False)
+        realtime = None
+        if route.kind == "realtime" and rt_engine:
+            realtime = rt.DesktopRealtime({**settings, "realtime_enabled": True, "realtime_engine": rt_engine})
             realtime.closing = closing
         elif route.kind == "realtime":
             from .live import make_backend as make_live_backend
@@ -2585,7 +2666,11 @@ def make_handler(runtime: DesktopRuntime):
                     self._send_json(200, asyncio.run(rt.probe(load_settings(), body.get("engine"))))
                     return
                 if path == "/api/task/run":
-                    task = runtime.start_task(str(body.get("text") or ""), body.get("mode"))
+                    task = runtime.start_task(
+                        str(body.get("text") or ""),
+                        body.get("mode"),
+                        source=str(body.get("source") or "desktop"),
+                    )
                     self._send_json(200, {"task": task})
                     return
                 if path == "/api/task/resume":

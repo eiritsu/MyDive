@@ -28,17 +28,22 @@ function resolveDisplayProvider(st, full = false) {
   const m = st.settings?.model || "";
   const task = st.current;
   if (["instant", "local_plan"].includes(task?.route)) return "本地快速执行";
-  const engine = task ? task.realtime_engine : st.settings?.realtime_enabled && st.settings.realtime_engine;
+  const strategy = st.settings?.execution_strategy || "smart";
+  const engine = task
+    ? task.realtime_engine
+    : (strategy === "realtime" && st.settings?.realtime_engine);
   if (engine && st.realtime_engines?.[engine]) {
     const name = st.realtime_engines[engine].title;
-    return `${task?.source === "mcp" ? "MCP → " : ""}${name} · 实时执行`;
+    return `${task?.source === "mcp" ? "MCP → " : ""}${name} · 实时直操`;
   }
   const effortMap = { none: "思考关", minimal: "极低", low: "低思考", medium: "中思考", high: "高思考" };
   const ef = effortMap[st.settings?.reasoning_effort || ""] || "";
-  const suffix = ef ? ` · ${ef}` : "";
+  const stratSuffix = strategy === "smart" ? " · 智能分流" : "";
+  const suffix = `${ef ? ` · ${ef}` : ""}${stratSuffix}`;
+  const mcpPrefix = task?.source === "mcp" ? "MCP → " : "";
   if (p.startsWith("channel:")) {
     const ch = (st.channels || []).find((c) => `channel:${c.id}` === p);
-    return `${ch ? ch.name : p.slice(8)} · ${m}${suffix}`;
+    return `${mcpPrefix}${ch ? ch.name : p.slice(8)} · ${m}${suffix}`;
   }
   if (p.startsWith("sub:")) {
     const acc = (st.accounts || []).find((a) => `sub:${a.id}` === p);
@@ -140,6 +145,7 @@ async function toggleVoice() {
       }
       if (text) {
         input.value = text;
+        input.dataset.fromVoice = "1";
         input.focus();
       } else {
         notice("未识别到清晰语音，请靠近麦克风重试。", "voice");
@@ -437,7 +443,9 @@ async function runTask() {
       window.mydive.hidePopover();
       await new Promise((r) => setTimeout(r, 80));
     }
-    await post("/api/task/run", { text, mode });
+    const src = input.dataset.fromVoice === "1" ? "voice" : "desktop";
+    delete input.dataset.fromVoice;
+    await post("/api/task/run", { text, mode, source: src });
     if (input.value.trim() === text) input.value = "";
   } catch (error) {
     if (mode === "drive") window.mydive.showPopover();
@@ -482,7 +490,7 @@ metaReady.then(({ bridgeURL, shortcut, voiceShortcut, stopShortcut }) => {
   $("btnQuit").onclick = () => window.mydive.quit();
   $("btnRun").onclick = runTask;
   $("btnVoice").onclick = toggleVoice;
-  input.addEventListener("input", syncRun);
+  input.addEventListener("input", () => { delete input.dataset.fromVoice; syncRun(); });
   input.addEventListener("compositionend", syncRun);
   input.addEventListener("keydown", (e) => {
     if ((e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter")

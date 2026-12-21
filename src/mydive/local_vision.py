@@ -123,9 +123,11 @@ def ocr_region_norm1000(
     frontmost_only: bool = False,
     limit: int = 90,
     return_crop: bool = False,
+    space: str = "norm1000",
 ) -> tuple[list[str], Frame | None, str]:
     """Run local OCR on a 0-1000 region (or frontmost window) and format rows with @x,y centers.
 
+    space="norm1000" emits 0-1000 normalized grid coordinates; space="pixels" emits screenshot pixel coordinates.
     Returns (formatted_lines, cropped_frame_or_None, scope_label).
     """
     import io
@@ -190,21 +192,27 @@ def ocr_region_norm1000(
     rows = ocr(target)
     tw, th = max(1, target.width), max(1, target.height)
     pts: list[tuple[int, int, str]] = []
+    use_px = space == "pixels"
+    row_tol = max(8, round(fh * 0.010)) if use_px else 10
     for row in rows:
         title = " ".join(str(row.get("title") or "").split())
         if not title:
             continue
         rx = (row["x"] + row["w"] / 2.0) * crop_w / tw
         ry = (row["y"] + row["h"] / 2.0) * crop_h / th
-        cx = max(0, min(1000, round((px1 + rx) * 1000 / fw)))
-        cy = max(0, min(1000, round((py1 + ry) * 1000 / fh)))
+        if use_px:
+            cx = max(0, min(fw - 1, round(px1 + rx)))
+            cy = max(0, min(fh - 1, round(py1 + ry)))
+        else:
+            cx = max(0, min(1000, round((px1 + rx) * 1000 / fw)))
+            cy = max(0, min(1000, round((py1 + ry) * 1000 / fh)))
         pts.append((cy, cx, title))
 
     pts.sort(key=lambda p: (p[0], p[1]))
-    # Group items on the same visual row (within 10 norm units in Y) for compact reading
+    # Group items on the same visual row for compact reading
     grouped: list[list[tuple[int, int, str]]] = []
     for cy, cx, title in pts:
-        if grouped and abs(cy - grouped[-1][0][0]) <= 10:
+        if grouped and abs(cy - grouped[-1][0][0]) <= row_tol:
             grouped[-1].append((cy, cx, title))
         else:
             grouped.append([(cy, cx, title)])
@@ -216,6 +224,99 @@ def ocr_region_norm1000(
         if len(lines) >= limit:
             break
     return lines, cropped_frame, scope
+
+
+def analyze_right_pane_ocr(
+    ocr_lines: list[str] | None,
+    *,
+    space: str = "norm1000",
+    frame_w: int = 1000,
+    frame_h: int = 1000,
+) -> dict:
+    """Analyze frontmost-window OCR lines for split-pane messaging apps (WeChat/Feishu/DingTalk/Mail).
+
+    Computes right-pane text set (for true content-diff immune to scrollbar pixel flicker),
+    blank/minimal-chat detection, today-aware earlier-date divider detection (ONLY in right pane),
+    and an accurate right-pane scroll coordinate in the requested coordinate space.
+    """
+    import datetime as _dt
+    import re as _re
+
+    use_px = space == "pixels" and frame_w > 0 and frame_h > 0
+    default_pt = (round(frame_w * 0.68), round(frame_h * 0.48)) if use_px else (680, 480)
+    if not ocr_lines:
+        return {
+            "has_older_divider": False,
+            "is_blank_or_minimal": True,
+            "right_texts": frozenset(),
+            "scroll_pt": default_pt,
+            "right_x_cut": round(frame_w * 0.42) if use_px else 420,
+        }
+
+    tokens: list[tuple[int, int, str]] = []
+    for line in ocr_lines:
+        for seg in line.split(" | "):
+            m = _re.match(r"@(\d+),(\d+)\s+(.+)$", seg.strip())
+            if m:
+                tokens.append((int(m.group(1)), int(m.group(2)), m.group(3).strip()))
+    if not tokens:
+        return {
+            "has_older_divider": False,
+            "is_blank_or_minimal": True,
+            "right_texts": frozenset(),
+            "scroll_pt": default_pt,
+            "right_x_cut": round(frame_w * 0.42) if use_px else 420,
+        }
+
+    xs = [t[0] for t in tokens]
+    ys = [t[1] for t in tokens]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span_x = max(1, max_x - min_x)
+    span_y = max(1, max_y - min_y)
+    right_x_cut = min_x + int(span_x * 0.40)
+    top_msg_y_cut = min_y + int(span_y * 0.78)
+    max_bound_x = (frame_w - 20) if use_px else 920
+    max_bound_y = (frame_h - 40) if use_px else 820
+    scroll_x = max(40, min(max_bound_x, min_x + int(span_x * 0.70)))
+    scroll_y = max(60, min(max_bound_y, min_y + int(span_y * 0.48)))
+
+    now = _dt.datetime.now()
+    today_tokens = (
+        f"{now.month}月{now.day}日",
+        f"{now.month:02d}月{now.day:02d}日",
+        f"{now.month}/{now.day}",
+        f"{now.month:02d}/{now.day:02d}",
+        f"{now.month:02d}-{now.day:02d}",
+    )
+    older_re = _re.compile(
+        r"(昨天|前天|昨日|yesterday|星期[一二三四五六日天]|周[一二三四五六日天]|查看更多消息|以上是历史消息|\d{4}[年/\-.]\d{1,2}[月/\-.]\d{1,2}|\d{1,2}月\d{1,2}日)",
+        _re.I,
+    )
+    has_older = False
+    right_texts: set[str] = set()
+    # Skip top title header bar (top ~9% of window) when counting body messages
+    body_y_min = min_y + int(span_y * 0.09)
+    body_msg_count = 0
+    for cx, cy, txt in tokens:
+        if cx < right_x_cut or cy > top_msg_y_cut:
+            continue
+        norm_t = " ".join(txt.split())
+        if norm_t:
+            right_texts.add(norm_t)
+            if cy >= body_y_min and len(norm_t) >= 2:
+                body_msg_count += 1
+        if len(norm_t) <= 26 and not any(td in norm_t for td in today_tokens):
+            if older_re.search(norm_t):
+                has_older = True
+
+    return {
+        "has_older_divider": has_older,
+        "is_blank_or_minimal": body_msg_count <= 2,
+        "right_texts": frozenset(right_texts),
+        "scroll_pt": (scroll_x, scroll_y),
+        "right_x_cut": right_x_cut,
+    }
 
 
 def normalized(text):

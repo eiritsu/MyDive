@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mydive"
-version = "0.2.2"
+version = "0.3.0"
 description = "MyDive - model-agnostic voice-and-screen computer-use agent for macOS and Windows"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
