@@ -359,9 +359,17 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
   }
   area.innerHTML = blocks.join("");
   if (pending_confirm) {
-    $("btnConfirmAllow").onclick = () => post("/api/task/confirm", { id: pending_confirm.id, allow: true }).catch(() => {});
-    $("btnConfirmSkip").onclick = () => post("/api/task/confirm", { id: pending_confirm.id, allow: true, skip_rest: true }).catch(() => {});
-    $("btnConfirmDeny").onclick = () => post("/api/task/confirm", { id: pending_confirm.id, allow: false }).catch(() => {});
+    const resolveConfirmClick = async (payload) => {
+      const activeMode = state?.current?.mode || state?.settings?.mode || "drive";
+      if (payload.allow && activeMode === "drive") {
+        window.mydive.hidePopover();
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      await post("/api/task/confirm", payload).catch(() => {});
+    };
+    $("btnConfirmAllow").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: true });
+    $("btnConfirmSkip").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: true, skip_rest: true });
+    $("btnConfirmDeny").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: false });
     confirmTick = setInterval(() => {
       const el = $("confirmTimer");
       if (!el) return clearInterval(confirmTick);

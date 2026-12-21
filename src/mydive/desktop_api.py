@@ -1022,9 +1022,24 @@ class DesktopRuntime:
         except Exception:
             return ""
 
+    @staticmethod
+    def _win_is_own_window(hwnd: int, pid: int) -> bool:
+        """Return True if a Win32 window belongs to this bridge or its parent MyDive Electron app."""
+        if pid <= 0 or pid == os.getpid() or pid == os.getppid():
+            return True
+        try:
+            import win32gui
+
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if title in ("MyDive", "MyDive 控制台", "欢迎使用 MyDive") or title.startswith("MyDive "):
+                return True
+        except Exception:
+            pass
+        return False
+
     @classmethod
     def _capture_caller_focus(cls) -> dict[str, Any] | None:
-        """Record the active foreground app before a delegated MCP task switches windows."""
+        """Record the active foreground app before a delegated MCP task or confirm dialog switches windows."""
         try:
             if sys.platform == "darwin":
                 bid = cls._mac_frontmost_bundle()
@@ -1039,7 +1054,7 @@ class DesktopRuntime:
                 if not hwnd:
                     return None
                 _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                if pid <= 0 or pid == os.getpid():
+                if cls._win_is_own_window(int(hwnd), int(pid)):
                     return None
                 return {"pid": int(pid), "hwnd": int(hwnd)}
         except Exception:
@@ -1048,7 +1063,7 @@ class DesktopRuntime:
 
     @classmethod
     def _restore_caller_focus(cls, caller: dict[str, Any] | None) -> bool:
-        """Bring the caller app (e.g. DSH) back to the foreground if the task switched away."""
+        """Bring the saved target/caller app back to the foreground after MyDive took focus."""
         if not caller:
             return False
         try:
@@ -1059,10 +1074,17 @@ class DesktopRuntime:
                 if not bid:
                     return False
                 if cls._mac_frontmost_bundle() == bid:
-                    return False
+                    return True
                 res = subprocess.run(["open", "-b", bid], capture_output=True, timeout=2.5)
-                return res.returncode == 0
+                if res.returncode != 0:
+                    return False
+                for _ in range(10):
+                    if cls._mac_frontmost_bundle() == bid:
+                        return True
+                    time.sleep(0.03)
+                return True
             elif sys.platform == "win32":
+                import ctypes
                 import win32con
                 import win32gui
                 import win32process
@@ -1072,22 +1094,51 @@ class DesktopRuntime:
                     return False
                 cur_hwnd = win32gui.GetForegroundWindow()
                 if cur_hwnd == hwnd:
-                    return False
+                    return True
                 if win32gui.IsIconic(hwnd):
                     win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-                cur_tid = win32process.GetWindowThreadProcessId(cur_hwnd)[0] if cur_hwnd else 0
-                tgt_tid = win32process.GetWindowThreadProcessId(hwnd)[0]
-                attached = False
+                user32 = ctypes.windll.user32
+                my_tid = int(ctypes.windll.kernel32.GetCurrentThreadId())
+                fg_tid = int(win32process.GetWindowThreadProcessId(cur_hwnd)[0]) if cur_hwnd else 0
+                tgt_tid = int(win32process.GetWindowThreadProcessId(hwnd)[0])
+                attached: list[tuple[int, int]] = []
                 try:
-                    if cur_tid and tgt_tid and cur_tid != tgt_tid:
-                        win32process.AttachThreadInput(cur_tid, tgt_tid, True)
-                        attached = True
-                    win32gui.SetForegroundWindow(hwnd)
-                    return True
+                    # Attach *this* calling thread to both the current foreground thread (e.g. MyDive.exe)
+                    # and the target window's thread (e.g. msedge.exe) so SetForegroundWindow bypasses
+                    # Windows' Foreground Lock Timeout reliably.
+                    for other_tid in (fg_tid, tgt_tid):
+                        if other_tid and other_tid != my_tid and (my_tid, other_tid) not in attached:
+                            if user32.AttachThreadInput(my_tid, other_tid, True):
+                                attached.append((my_tid, other_tid))
+                    try:
+                        win32gui.BringWindowToTop(hwnd)
+                    except Exception:
+                        pass
+                    try:
+                        win32gui.SetForegroundWindow(hwnd)
+                    except Exception:
+                        pass
+                    for _ in range(8):
+                        if win32gui.GetForegroundWindow() == hwnd:
+                            return True
+                        time.sleep(0.02)
+                    # Fallback for strict foreground lock: tap ALT (VK_MENU=0x12) then retry SetForegroundWindow.
+                    try:
+                        user32.keybd_event(0x12, 0, 0, 0)
+                        user32.keybd_event(0x12, 0, 2, 0)
+                        win32gui.BringWindowToTop(hwnd)
+                        win32gui.SetForegroundWindow(hwnd)
+                    except Exception:
+                        pass
+                    for _ in range(8):
+                        if win32gui.GetForegroundWindow() == hwnd:
+                            return True
+                        time.sleep(0.02)
+                    return win32gui.GetForegroundWindow() == hwnd
                 finally:
-                    if attached:
+                    for a, b in reversed(attached):
                         try:
-                            win32process.AttachThreadInput(cur_tid, tgt_tid, False)
+                            user32.AttachThreadInput(a, b, False)
                         except Exception:
                             pass
         except Exception:
@@ -1828,7 +1879,10 @@ class DesktopRuntime:
         def on_line(msg: str) -> None:
             self._append_step(task, msg)
 
+        last_confirm_target: dict[str, Any] | None = None
+
         async def on_confirm(cmd: Any, verdict: Any) -> bool:
+            nonlocal last_confirm_target
             from .commands import describe_command
 
             with self.lock:
@@ -1837,6 +1891,13 @@ class DesktopRuntime:
                     return False
                 if c.get("skip_confirm"):
                     return True
+            # Snapshot the active target window BEFORE the user clicks "Allow" in MyDive's popover,
+            # which steals foreground focus on Windows & macOS and would otherwise swallow the
+            # confirmed Return/click/type right after confirmation.
+            captured_target = await asyncio.to_thread(self._capture_caller_focus)
+            if captured_target:
+                last_confirm_target = captured_target
+            target_focus = captured_target or last_confirm_target
             timeout_s = max(5, min(30, int(settings.get("countdown") or 8)))
             cid = uuid.uuid4().hex[:8]
             ev = threading.Event()
@@ -1857,11 +1918,12 @@ class DesktopRuntime:
                 self.status = "confirm"
                 self.status_note = f"等待确认：{describe_command(cmd)}"
             self.broadcast()
+            allowed = False
             try:
                 await asyncio.to_thread(ev.wait, timeout_s)
                 with self.lock:
                     c = self._controls.get(tid)
-                    return bool(self._confirm_allow) and c is not None and not c["cancel"].is_set()
+                    allowed = bool(self._confirm_allow) and c is not None and not c["cancel"].is_set()
             finally:
                 with self.lock:
                     if self.pending_confirm and self.pending_confirm.get("id") == cid:
@@ -1869,6 +1931,11 @@ class DesktopRuntime:
                     self._confirm_event = None
                     self._sync_primary_locked()
                 self.broadcast()
+            if allowed and target_focus:
+                restored = await asyncio.to_thread(self._restore_caller_focus, target_focus)
+                if restored:
+                    await asyncio.sleep(0.12)
+            return allowed
 
         gate = SafetyGate(
             decider,

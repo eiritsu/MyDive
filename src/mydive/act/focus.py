@@ -141,5 +141,119 @@ def bring_to_front(
     return None
 
 
+class WinFrontApp:
+    """Windows frontmost-window reader and activator using Win32 user32/kernel32 (ctypes)."""
+
+    def __init__(self) -> None:
+        import ctypes
+
+        self._user32 = ctypes.windll.user32
+        self._kernel32 = ctypes.windll.kernel32
+
+    def _front_hwnd_pid(self) -> tuple[int, int] | None:
+        import ctypes
+        from ctypes import wintypes
+
+        try:
+            hwnd = int(self._user32.GetForegroundWindow() or 0)
+            if not hwnd:
+                return None
+            pid = wintypes.DWORD(0)
+            self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            return (hwnd, int(pid.value)) if pid.value else None
+        except Exception:
+            return None
+
+    def _find_window_for_pid(self, target_pid: int) -> int | None:
+        import ctypes
+        from ctypes import wintypes
+
+        found: list[int] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_cb(hwnd: int, _lparam: int) -> bool:
+            if not self._user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) == target_pid and self._user32.GetWindowTextLengthW(hwnd) > 0:
+                found.append(int(hwnd))
+                return False
+            return True
+
+        try:
+            self._user32.EnumWindows(_enum_cb, 0)
+        except Exception:
+            return None
+        return found[0] if found else None
+
+    def front_pid(self) -> int | None:
+        pair = self._front_hwnd_pid()
+        return pair[1] if pair else None
+
+    def activate(self, pid: int) -> bool:
+        try:
+            cur = self._front_hwnd_pid()
+            if cur and cur[1] == pid:
+                return True
+            hwnd = self._find_window_for_pid(pid)
+            if not hwnd:
+                return False
+            if self._user32.IsIconic(hwnd):
+                self._user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            my_tid = int(self._kernel32.GetCurrentThreadId())
+            fg_tid = int(self._user32.GetWindowThreadProcessId(cur[0], None)) if cur else 0
+            tgt_tid = int(self._user32.GetWindowThreadProcessId(hwnd, None))
+            attached: list[tuple[int, int]] = []
+            try:
+                for other_tid in (fg_tid, tgt_tid):
+                    if other_tid and other_tid != my_tid and (my_tid, other_tid) not in attached:
+                        if self._user32.AttachThreadInput(my_tid, other_tid, True):
+                            attached.append((my_tid, other_tid))
+                self._user32.BringWindowToTop(hwnd)
+                self._user32.SetForegroundWindow(hwnd)
+                return True
+            finally:
+                for a, b in reversed(attached):
+                    try:
+                        self._user32.AttachThreadInput(a, b, False)
+                    except Exception:
+                        pass
+        except Exception:
+            return False
+
+    def open_app(self, pid: int) -> bool:
+        try:
+            self._user32.keybd_event(0x12, 0, 0, 0)
+            self._user32.keybd_event(0x12, 0, 2, 0)
+        except Exception:
+            pass
+        return self.activate(pid)
+
+    def bundle_id(self, pid: int) -> str | None:
+        return self.app_name(pid)
+
+    def app_name(self, pid: int) -> str | None:
+        import ctypes
+
+        try:
+            hwnd = self._find_window_for_pid(pid)
+            if not hwnd:
+                return None
+            length = int(self._user32.GetWindowTextLengthW(hwnd) or 0)
+            if length <= 0:
+                return None
+            buf = ctypes.create_unicode_buffer(length + 1)
+            self._user32.GetWindowTextW(hwnd, buf, length + 1)
+            name = "".join(ch for ch in buf.value if ch.isprintable())[:60].strip()
+            return name or None
+        except Exception:
+            return None
+
+
 def make_front_app() -> FrontApp | None:
-    return MacFrontApp() if sys.platform == "darwin" else None
+    if sys.platform == "darwin":
+        return MacFrontApp()
+    if sys.platform == "win32":
+        return WinFrontApp()
+    return None
