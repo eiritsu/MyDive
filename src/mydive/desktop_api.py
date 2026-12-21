@@ -51,6 +51,7 @@ BUILTIN_PROVIDERS: list[dict[str, Any]] = [
     {"id": "Gemini", "vendor": "gemini", "key_env": "GEMINI_API_KEY", "default_model": "gemini-2.5-flash", "hint": "aistudio.google.com/apikey"},
     {"id": "xAI", "vendor": "xai", "key_env": "XAI_API_KEY", "default_model": "grok-4", "hint": "console.x.ai"},
     {"id": "OpenRouter", "vendor": "openrouter", "key_env": "OPENROUTER_API_KEY", "default_model": "google/gemini-2.5-flash", "hint": "openrouter.ai/keys"},
+    {"id": "MiniMax", "vendor": "minimax", "key_env": "MINIMAX_API_KEY", "default_model": "MiniMax-M4", "hint": "platform.minimax.io"},
     {"id": "Local", "vendor": "ollama", "key_env": "", "default_model": "qwen2.5vl:7b", "hint": "Ollama localhost:11434"},
     # Reuse the existing OpenAI / Gemini key fields, never infer a live endpoint
     # from a model name in a third-party channel.
@@ -2133,6 +2134,9 @@ class DesktopRuntime:
         spd = float(settings.get("speed") if settings.get("speed") is not None else 0.5)
         max_edge, jpeg_q = adaptive_max_edge(display, spd)
         resp_timeout = 0.45 if spd >= 0.8 else (1.0 if spd <= 0.2 else 0.65)
+        route_kind, rt_engine = _resolve_execution_route(
+            settings, spec, task["title"], task["mode"], str(task.get("source") or "desktop")
+        )
 
         cfg = load_config(
             overrides={
@@ -2153,9 +2157,6 @@ class DesktopRuntime:
         )
         from .desktop_engine import Route
 
-        route_kind, rt_engine = _resolve_execution_route(
-            settings, spec, task["title"], task["mode"], str(task.get("source") or "desktop")
-        )
         route = Route(route_kind, plan_first=False)
         realtime = None
         if route.kind == "realtime" and rt_engine:

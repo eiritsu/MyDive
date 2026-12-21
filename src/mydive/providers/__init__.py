@@ -28,6 +28,7 @@ VENDORS: dict[str, str] = {
     "gemini-live": "gemini_live",
     "gemini-computer-use": "gemini_computer_use",
     "openrouter": "openrouter",
+    "minimax": "openai_compatible",
     "deepseek": "deepseek",
     "dashscope": "openai_compatible",
     "zhipu": "openai_compatible",

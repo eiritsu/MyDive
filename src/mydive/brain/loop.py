@@ -165,6 +165,10 @@ class BrainConfig:
     max_turns: int = 6
     max_seconds: float = 120.0
     max_tokens: int | None = None
+    # Per-chunk network stall timeout (reset by reasoning keepalive heartbeats) and
+    # maximum total thinking wait before the first visible command token arrives.
+    planner_stream_timeout_s: float = 35.0
+    planner_thinking_timeout_s: float = 90.0
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     dry_run: bool = True
@@ -1941,20 +1945,41 @@ class Brain:
                     done_queued = True
 
         guard = StreamGuard()
+        timed_out = False
+        stream_start_t = self.clock.now()
         try:
             ait = stream.__aiter__()
             while True:
+                if not text_parts and (self.clock.now() - stream_start_t) >= float(self.cfg.planner_thinking_timeout_s):
+                    raise ProviderError(
+                        f"模型思考超时（超过 {self.cfg.planner_thinking_timeout_s:.0f} 秒仍未输出指令），建议降低思考强度或切换更快模型。"
+                    )
                 try:
-                    async with asyncio.timeout(28.0):
+                    async with asyncio.timeout(max(5.0, float(self.cfg.planner_stream_timeout_s))):
                         raw_chunk = await anext(ait)
                 except StopAsyncIteration:
                     break
                 except TimeoutError:
-                    raise ProviderError("模型响应超时（28 秒内未输出指令），建议将思考强度设为「关闭」或切换更快模型。") from None
+                    timed_out = True
+                    if n_cmds > 0:
+                        detail = (
+                            f"模型在 {self.cfg.planner_stream_timeout_s:.0f} 秒内未继续输出，已保留本轮已执行的 {n_cmds} 条操作并基于最新画面继续。"
+                        )
+                        self.print(detail)
+                        self._log("planner_timeout", turn=turn, timeout_s=self.cfg.planner_stream_timeout_s, commands=n_cmds)
+                        self.feedback.append("Previous reply paused mid-stream; continue from the latest screenshot without repeating confirmed commands.")
+                        stopped = True
+                        break
+                    raise ProviderError(
+                        f"模型响应超时（{self.cfg.planner_stream_timeout_s:.0f} 秒内未收到流式返回），建议降低思考强度或切换更快模型。"
+                    ) from None
                 now = self.clock.now()
                 if self.killswitch.stopped or self.interrupted.is_set():
                     stopped = True
                     break
+                if raw_chunk == "":
+                    # Reasoning keepalive heartbeat from streaming provider; stream is alive.
+                    continue
                 # Each part of the reply once, in order: a repeated or
                 # reordered chunk, or a retried reply, never runs a line twice.
                 chunk = guard.feed(raw_chunk)
@@ -2019,7 +2044,7 @@ class Brain:
             if replan_task:
                 replan_task.cancel()
             aclose = getattr(stream, "aclose", None)
-            if stopped and aclose:
+            if (stopped or timed_out) and aclose:
                 try:
                     await aclose()
                 except Exception:

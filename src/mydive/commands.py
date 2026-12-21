@@ -120,6 +120,27 @@ MAX_LABEL_CHARS = 120
 MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
 
+# Some OpenAI-compatible gateways expose the model's internal tool template in
+# the streamed text instead of returning a plain assistant message.  DeepSeek
+# deployments commonly emit a line such as
+# `<｜DSML｜ invoke name="scroll 620 600 0 10</｜DSML｜ parameter>`.
+# The planner contract is still a one-line command, so keep the compatibility
+# shim at the parser boundary and never let the template markers reach the
+# executor.
+def _dsml_command(line: str) -> str | None:
+    """Extract a command embedded in a DSML/tool-template line."""
+    if "DSML" not in line.upper():
+        return None
+    m = re.search(r"(?:invoke|call)\s+name\s*=\s*([\"']?)(.*)", line, re.I)
+    if not m:
+        return None
+    body = m.group(2).strip()
+    # The gateway may omit the closing quote and put the template marker in
+    # the same line.  Stop at either form and trim a trailing parameter tag.
+    body = re.split(r"</?[^>]*DSML[^>]*>", body, maxsplit=1, flags=re.I)[0]
+    body = body.rstrip("\"'").strip()
+    return body or None
+
 
 def quote(text: str) -> str:
     """Double-quoted, with the escapes `_unquote` (and the Swift parser) read."""
@@ -668,6 +689,15 @@ class LineParser:
 
     def _line(self, line: str) -> list[Parsed]:
         stripped = line.strip()
+        embedded = _dsml_command(stripped)
+        if embedded is not None:
+            # Parse the extracted command through the normal validation and
+            # coordinate conversion path.  Wrapper/open/close DSML lines are
+            # ignored by returning no command.
+            line = embedded
+            stripped = embedded.strip()
+        elif "DSML" in stripped.upper():
+            return []
         if stripped.startswith("```"):
             self.in_fence = not self.in_fence
             rest = stripped.lstrip("`").strip()

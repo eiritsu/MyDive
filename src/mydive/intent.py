@@ -258,6 +258,9 @@ async def understand_intent(
     # Skip LLM round-trip for very short pure-action commands like "打开微信" / "关闭标签页"
     if provider is None or (len(raw) <= 10 and not base.needs_content_report and _PURE_ACTION_PREFIX_RE.search(raw)):
         return base
+    # Keep semantic intent refinement snappy for chat/search reports so slow cold-start proxies
+    # never stall the first screenshot; fall back cleanly to the rich deterministic rubric if slow.
+    effective_timeout = min(float(timeout_s), 3.0) if (base.needs_content_report and base.kind in ("inspect_report", "search_report")) else float(timeout_s)
 
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M (%a, %z)")
     ctx_lines = [
@@ -277,7 +280,7 @@ async def understand_intent(
         Message("user", _INTENT_SYSTEM + "\n\n---\n" + "\n".join(ctx_lines)),
     ]
     try:
-        async with asyncio.timeout(max(2.0, float(timeout_s))):
+        async with asyncio.timeout(max(1.5, effective_timeout)):
             reply = await _collect_stream(provider, messages, images=(), role="intent")
         obj = _extract_json_object(reply)
         if not obj:

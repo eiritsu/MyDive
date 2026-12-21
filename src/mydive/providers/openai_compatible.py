@@ -91,12 +91,13 @@ class OpenAICompatibleProvider:
             p["temperature"] = meta.default_temperature
         effort = self.reasoning_effort.lower()
         if supports_reasoning(self):
+            is_minimax = self.vendor == "minimax" or "minimax" in self.model.lower()
             if self.think_off or effort == "none":
                 if "deepseek" in self.model.lower():
                     p["thinking"] = {"type": "disabled"}
                 elif self.think_off:
                     p.update(OLLAMA_THINK_OFF)
-                else:
+                elif not is_minimax:
                     p["reasoning_effort"] = "none"
                     p["enable_thinking"] = False
             elif effort in ("minimal", "low", "medium", "high"):
@@ -133,11 +134,16 @@ class OpenAICompatibleProvider:
                         msg = err.get("message", "") if isinstance(err, dict) else str(err)
                         raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
                     for choice in ev.get("choices") or []:
-                        text = (choice.get("delta") or {}).get("content")
+                        delta = choice.get("delta") or {}
+                        text = delta.get("content")
                         if text:
                             yielded = True
                             self.timing.mark_token()
                             yield text
+                        elif delta.get("reasoning_content") or delta.get("reasoning"):
+                            # Keepalive heartbeat while the upstream reasoning model is actively thinking,
+                            # so Brain._turn never falsely times out a healthy reasoning stream.
+                            yield ""
                     usage = ev.get("usage")
                     if usage:
                         self.timing.input_tokens = usage.get("prompt_tokens")
