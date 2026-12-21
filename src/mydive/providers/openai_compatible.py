@@ -26,7 +26,7 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         if not out or out[-1]["role"] != "user":
             out.append({"role": "user", "content": ""})
         text = out[-1]["content"]
-        parts: list[dict] = [{"type": "image_url", "image_url": {"url": f.data_url(), "detail": "high"}} for f in images]
+        parts: list[dict] = [{"type": "image_url", "image_url": {"url": f.data_url(), "detail": "auto"}} for f in images]
         if text:
             parts.append({"type": "text", "text": text})
         out[-1]["content"] = parts
@@ -100,7 +100,9 @@ class OpenAICompatibleProvider:
                 elif not is_minimax:
                     p["reasoning_effort"] = "none"
                     p["enable_thinking"] = False
-            elif effort in ("minimal", "low", "medium", "high"):
+            elif effort in ("minimal", "low"):
+                p["reasoning_effort"] = effort
+            elif effort in ("medium", "high"):
                 p["reasoning_effort"] = effort
                 if "deepseek" in self.model.lower():
                     p["thinking"] = {"type": "enabled"}

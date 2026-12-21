@@ -223,11 +223,11 @@ def adaptive_max_edge(display: DisplayGeometry, speed: float = 0.5) -> tuple[int
     logical = int(round(max(display.width_pt, display.height_pt)))
     physical = int(round(max(display.width_pt * display.scale, display.height_pt * display.scale)))
     if speed >= 0.8:
-        target, q = max(1280, min(logical, 1600)), 82
+        target, q = max(1120, min(logical, 1280)), 76
     elif speed <= 0.2:
-        target, q = max(1600, min(int(round(logical * 1.5)), 2560)), 90
+        target, q = max(1600, min(int(round(logical * 1.4)), 2048)), 88
     else:
-        target, q = max(1440, min(int(round(logical * 1.25)), 2048)), 86
+        target, q = max(1280, min(logical, 1440)), 80
     return max(640, min(physical, target)), q
 
 

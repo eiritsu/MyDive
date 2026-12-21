@@ -231,7 +231,7 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
             """Delegate a desktop task to MyDive's semantic agent to understand intent, execute autonomously until the goal is achieved, and return grounded visual/OCR findings.
             Default timeout_s=0 runs to goal completion with no artificial time cutoff: if a long task is still running at ~46s, this call returns status="in_progress" with task_id and live notes (WITHOUT stopping the task) so you stay safely under 60s MCP client timeouts—simply call mydive_wait(task_id=...) to continue waiting until completion!
             display=1 targets the main display (matching mydive_observe). return_focus=True automatically restores focus back to the caller app (e.g. DSH) once the task finishes.
-            For a single known click/key/type step, prefer mydive_act (~20ms, no LLM); for read-only screen checks, prefer mydive_observe (~250ms, no LLM)."""
+            Always use mydive_execute (followed by mydive_wait if status="in_progress") for desktop actions; use mydive_observe (~250ms, no LLM) for quick read-only screen checks."""
             try:
                 res = await bridge.call(
                     "execute_task",
@@ -298,15 +298,6 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
                 TextContent(type="text", text=json.dumps(data, ensure_ascii=False)),
                 ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
             ]
-
-        @m.tool()
-        async def mydive_act(lines: list[str], display: int = 1):
-            """Direct fast (~20ms, no LLM) execution of command lines (open "WeChat", click X Y, press cmd+f, type "text", wait MS).
-            Coordinates match mydive_observe pixel space on the same display (1=main, 2=secondary)."""
-            try:
-                return await bridge.call("act", lines=lines, display=display)
-            except Exception as exc:
-                return {"ok": False, "error": str(exc)}
 
         @m.tool()
         async def mydive_stop() -> dict:

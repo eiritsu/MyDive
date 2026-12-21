@@ -1715,10 +1715,47 @@ class Brain:
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
         self.draw_budget.new_turn()
-        # The element table read for this frame (the client sends it just
-        # after the frame); none when the client sends no tables or its newest
-        # one is for another frame size.
-        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        front_app = self.frontmost_app()
+        ocr_lines: list[str] = []
+        ocr_scope = "frontmost window"
+        _ocr_hints = (
+            "wechat", "微信", "lark", "feishu", "飞书", "dingtalk", "钉钉",
+            "slack", "telegram", "qq", "mail", "邮件", "outlook", "discord",
+            "teams", "notes", "备忘录", "notion", "obsidian",
+        )
+        front_low = str(front_app or "").lower()
+        is_chat_app = any(h in front_low for h in _ocr_hints)
+
+        async def _run_ocr() -> tuple[list[str], str]:
+            if self._ocr_cache and self._ocr_cache[0] == frame.seq:
+                return self._ocr_cache[1], self._ocr_cache[2]
+            try:
+                from ..local_vision import ocr_region_norm1000
+
+                async with asyncio.timeout(1.5):
+                    lines, _, scope = await asyncio.to_thread(
+                        ocr_region_norm1000,
+                        frame,
+                        None,
+                        frontmost_only=True,
+                        limit=100,
+                        space=self.space,
+                    )
+                self._ocr_cache = (frame.seq, lines, scope)
+                return lines, scope
+            except Exception:
+                return [], "frontmost window"
+
+        async def _wait_elements():
+            return await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+
+        # Run AX element wait and local OCR concurrently for chat/mail apps instead of serially.
+        if is_chat_app:
+            self.table, (ocr_lines, ocr_scope) = await asyncio.gather(_wait_elements(), _run_ocr())
+        else:
+            self.table = await _wait_elements()
+            if not self.table:
+                ocr_lines, ocr_scope = await _run_ocr()
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -1745,35 +1782,6 @@ class Brain:
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
         cursor_px = self._cursor_px(frame)
-        front_app = self.frontmost_app()
-        ocr_lines: list[str] = []
-        ocr_scope = "frontmost window"
-        _ocr_hints = (
-            "wechat", "微信", "lark", "feishu", "飞书", "dingtalk", "钉钉",
-            "slack", "telegram", "qq", "mail", "邮件", "outlook", "discord",
-            "teams", "notes", "备忘录", "notion", "obsidian",
-        )
-        front_low = str(front_app or "").lower()
-        is_chat_app = any(h in front_low for h in _ocr_hints)
-        if is_chat_app or not table:
-            if self._ocr_cache and self._ocr_cache[0] == frame.seq:
-                ocr_lines, ocr_scope = self._ocr_cache[1], self._ocr_cache[2]
-            else:
-                try:
-                    from ..local_vision import ocr_region_norm1000
-
-                    async with asyncio.timeout(2.4):
-                        ocr_lines, _, ocr_scope = await asyncio.to_thread(
-                            ocr_region_norm1000,
-                            frame,
-                            None,
-                            frontmost_only=True,
-                            limit=135,
-                            space=self.space,
-                        )
-                    self._ocr_cache = (frame.seq, ocr_lines, ocr_scope)
-                except Exception:
-                    ocr_lines = []
         if is_chat_app and ocr_lines:
             try:
                 from ..local_vision import analyze_right_pane_ocr

@@ -128,17 +128,38 @@ _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
 # shim at the parser boundary and never let the template markers reach the
 # executor.
 def _dsml_command(line: str) -> str | None:
-    """Extract a command embedded in a DSML/tool-template line."""
+    """Extract a command embedded in a DSML/tool-template line.
+
+    Handles both malformed single-attr forms:
+      `<｜DSML｜ invoke name="scroll 620 600 0 10</｜DSML｜ parameter>`
+    and XML tag-body forms:
+      `<｜DSML｜ invoke name="open">WeChat</｜DSML｜ parameter>`
+    """
     if "DSML" not in line.upper():
         return None
     m = re.search(r"(?:invoke|call)\s+name\s*=\s*([\"']?)(.*)", line, re.I)
     if not m:
         return None
-    body = m.group(2).strip()
-    # The gateway may omit the closing quote and put the template marker in
-    # the same line.  Stop at either form and trim a trailing parameter tag.
-    body = re.split(r"</?[^>]*DSML[^>]*>", body, maxsplit=1, flags=re.I)[0]
-    body = body.rstrip("\"'").strip()
+    quote_ch = m.group(1)
+    rest = m.group(2).strip()
+    # Trim any trailing DSML closing/parameter tag first
+    rest = re.split(r"</?[^>]*DSML[^>]*>", rest, maxsplit=1, flags=re.I)[0].strip()
+    if not rest:
+        return None
+    # Case 1: `name="open">WeChat` -> verb=`open`, arg=`WeChat` -> `open "WeChat"`
+    if quote_ch:
+        m_close = re.match(rf"^([^{re.escape(quote_ch)}]+){re.escape(quote_ch)}\s*>\s*(.*)$", rest)
+        if m_close:
+            name_part = m_close.group(1).strip()
+            arg_part = m_close.group(2).strip()
+            if not arg_part:
+                return name_part or None
+            if name_part.lower() in STRING_VERBS and not (
+                len(arg_part) >= 2 and arg_part[0] == arg_part[-1] and arg_part[0] in ("'", '"')
+            ):
+                return f"{name_part} {quote(arg_part)}"
+            return f"{name_part} {arg_part}"
+    body = rest.rstrip("\"'").strip()
     return body or None
 
 
@@ -500,6 +521,10 @@ def parse_line(
 
     if verb == "scroll":
         v = _nums(tokens, 4)
+        if v is None:
+            v3 = _nums(tokens, 3)
+            if v3 is not None:
+                v = [v3[0], v3[1], 0, v3[2]]
         if v is None:
             return bad("scroll needs X Y DX DY")
         if not in_bounds(v[0], v[1]):

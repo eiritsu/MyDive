@@ -173,9 +173,11 @@ def _resolve_execution_route(
 ) -> tuple[str, str]:
     """Resolve (route_kind, realtime_engine) according to v0.3.0 execution_strategy.
 
-    - smart (default): Desktop text & MCP always use Main Planner Brain (high-res vision + reasoning);
-      short/simple voice utterances use Realtime when configured, delegating complex inspection to Planner.
-    - planner: Always use Main Planner Brain.
+    - smart (default): Dual-brain collaboration — when a Realtime key is configured, use the
+      low-latency Realtime engine (2-4s/step + OCR-diff & blank-chat guards) for live GUI hands
+      (drive/background), backed by Main Planner for post-synthesis and automatic fallback on error.
+      Guide-mode visual Q&A and environments without a Realtime key automatically use Main Planner.
+    - planner: Always use Main Planner Brain (highest vision/reasoning fidelity per step).
     - realtime: Always use Realtime direct execution when configured (falls back to Planner if no key).
     """
     from .desktop_engine import select_route
@@ -191,14 +193,9 @@ def _resolve_execution_route(
         if has_rt_key:
             return ("realtime", engine)
         return (base.kind, "")
-    # smart (default)
-    if source == "voice" and has_rt_key and settings.get("realtime_enabled", True):
-        p = prompt.strip().lower()
-        complex_gui = len(p) > 36 or any(
-            k in p for k in ("今天", "今日", "聊天记录", "巡检", "汇总", "整理", "总结", "所有", "全部", "逐个", "对比")
-        )
-        if not complex_gui:
-            return ("realtime", engine)
+    # smart (default): fast Realtime hands for live execution when available, Planner for guide/fallback/synthesis
+    if has_rt_key and settings.get("realtime_enabled", True) and run_mode in LIVE_MODES:
+        return ("realtime", engine)
     return (base.kind if base.kind != "realtime" else "planner", "")
 
 
@@ -992,8 +989,8 @@ class DesktopRuntime:
         tools_list = (
             [
                 {"name": "mydive_execute", "desc": "接收自然语言任务，由 MyDive 自主执行并返回结果"},
+                {"name": "mydive_wait", "desc": "继续等待长任务完成（避免 60s MCP 超时，不中断任务）"},
                 {"name": "mydive_observe", "desc": "250ms 轻量截屏与前台控件状态（不调 LLM）"},
-                {"name": "mydive_act", "desc": "20ms 直接执行键鼠/快捷键/应用唤起指令"},
                 {"name": "mydive_stop", "desc": "紧急中止正在运行的任务"},
                 {"name": "mydive_reset_session", "desc": "清空当前多轮会话上下文"},
             ]
@@ -1949,7 +1946,16 @@ class DesktopRuntime:
         if not info or not info.get("task"):
             raise ValueError("当前没有可继续的中断任务。")
         orig = str(info["task"]).strip()
-        steps = [s for s in (info.get("steps") or []) if s][-6:]
+        # Strip any prior resume wrapper so repeated resumes never snowball the prompt.
+        while orig.startswith("继续上次中断未完成的任务："):
+            orig = orig[len("继续上次中断未完成的任务："):].strip()
+        for marker in ("\n上次中断前已执行：", "\n请直接观察当前屏幕"):
+            if marker in orig:
+                orig = orig.split(marker, 1)[0].strip()
+        steps = [
+            s for s in (info.get("steps") or [])
+            if s and not str(s).startswith(("语义理解：", "turn ", "gate:"))
+        ][-5:]
         steps_line = f"\n上次中断前已执行：{'; '.join(steps)}" if steps else ""
         prompt = (
             f"继续上次中断未完成的任务：{orig}{steps_line}\n"
@@ -2434,11 +2440,15 @@ class DesktopRuntime:
                             note_line += f" (actions: {steps_brief[:160]})"
                         history.append(note_line)
 
+            with self.lock:
+                if killswitch.stopped or self.active_tasks.get(tid) is not task:
+                    return "", False
+                # Start screen capture immediately so Frame 1 is ready in parallel with intent parsing.
+                capturer.start()
+
             intent_plan = None
             if semantic_enabled and task["mode"] != "guide":
-                # Keep Realtime cold start snappy: don't burn 6s waiting on a slow external Planner proxy
-                # when Realtime itself will drive execution; fall back quickly to the upgraded heuristic plan.
-                intent_timeout = 1.8 if route.kind == "realtime" else 6.0
+                intent_timeout = 1.5 if route.kind == "realtime" else 2.5
                 intent_plan = await understand_intent(
                     task_text,
                     provider,
@@ -2466,7 +2476,6 @@ class DesktopRuntime:
             with self.lock:
                 if killswitch.stopped or self.active_tasks.get(tid) is not task:
                     return "", False
-                capturer.start()
                 req = tasks.add(task_text, activate=True)
                 brain.note_task_id = req.id
                 if matched_apps:
@@ -2485,12 +2494,40 @@ class DesktopRuntime:
                 if tid in self._controls:
                     self._controls[tid]["brain_task"] = bt
             result = await bt
+            # Smart dual-brain resilience: if Realtime errored (e.g. quota/disconnect) while in
+            # `smart` strategy and a Main Planner provider is available, seamlessly hand off to
+            # Main Planner with any already-collected notes instead of failing the task.
+            if (
+                str(settings.get("execution_strategy") or "smart").strip().lower() == "smart"
+                and route.kind == "realtime"
+                and result.error
+                and not killswitch.stopped
+                and provider is not None
+            ):
+                self._append_step(task, f"实时通道异常（{str(result.error)[:60]}），已自动切换主规划大脑继续执行...")
+                with self.lock:
+                    if self.active_tasks.get(tid) is task:
+                        task["route"] = "planner"
+                        task["realtime_engine"] = ""
+                        task["context_engine"] = settings["provider"]
+                if task.get("notes"):
+                    for nk, nv in task["notes"]:
+                        tasks.note_for(req.id, f"已采集要点 - {nk}：{nv}")
+                fallback_bt = asyncio.create_task(
+                    run_desktop(brain, task_text, Route("planner", plan_first=False), None, "")
+                )
+                with self.lock:
+                    if tid in self._controls:
+                        self._controls[tid]["brain_task"] = fallback_bt
+                result = await fallback_bt
             raw_sum = (result.summary or "").strip()
             said_last = (brain.said[-1] if getattr(brain, "said", None) else "").strip()
             if said_last and (not raw_sum or len(said_last) > len(raw_sum) + 20):
                 raw_sum = said_last
+            is_rt_only = str(settings.get("execution_strategy") or "smart").strip().lower() == "realtime"
             if (
-                intent_plan is not None
+                not is_rt_only
+                and intent_plan is not None
                 and not result.error
                 and result.status == "done"
                 and not killswitch.stopped

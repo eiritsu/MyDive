@@ -29,12 +29,17 @@ function resolveDisplayProvider(st, full = false) {
   const task = st.current;
   if (["instant", "local_plan"].includes(task?.route)) return "本地快速执行";
   const strategy = st.settings?.execution_strategy || "smart";
+  const rtEngineId = st.settings?.realtime_engine || "openai";
+  const hasRtKey = (st.saved_key_envs || []).includes(st.realtime_engines?.[rtEngineId]?.key);
+  const mode = st.settings?.mode || "guide";
+  const willUseRt = strategy === "realtime" || (strategy === "smart" && hasRtKey && st.settings?.realtime_enabled !== false && mode !== "guide");
   const engine = task
     ? task.realtime_engine
-    : (strategy === "realtime" && st.settings?.realtime_engine);
+    : (willUseRt ? rtEngineId : "");
   if (engine && st.realtime_engines?.[engine]) {
     const name = st.realtime_engines[engine].title;
-    return `${task?.source === "mcp" ? "MCP → " : ""}${name} · 实时直操`;
+    const tag = strategy === "smart" ? "智能分流 · 实时加速" : "实时直操";
+    return `${task?.source === "mcp" ? "MCP → " : ""}${name} · ${tag}`;
   }
   const effortMap = { none: "思考关", minimal: "极低", low: "低思考", medium: "中思考", high: "高思考" };
   const ef = effortMap[st.settings?.reasoning_effort || ""] || "";

@@ -29,8 +29,11 @@ class DeepSeekProvider(OpenAICompatibleProvider):
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = super().payload(messages, images, max_tokens)
         effort = self.reasoning_effort.lower()
-        if effort in ("minimal", "low", "medium", "high"):
+        if effort in ("medium", "high"):
             p["thinking"] = {"type": "enabled"}
+            p["reasoning_effort"] = effort
+        elif effort in ("minimal", "low"):
+            p.pop("thinking", None)
             p["reasoning_effort"] = effort
         else:
             p["thinking"] = {"type": "disabled"}

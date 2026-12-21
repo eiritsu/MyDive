@@ -208,10 +208,22 @@ async def _collect_stream(
     from .model_meta import resolve_max_tokens
 
     eff_max = resolve_max_tokens(provider, role=role, requested=max_tokens)
+    prev_think_off = getattr(provider, "think_off", None)
+    prev_effort = getattr(provider, "reasoning_effort", None)
+    if prev_think_off is not None:
+        provider.think_off = True
+    if prev_effort is not None:
+        provider.reasoning_effort = "none"
     parts: list[str] = []
-    async for delta in provider.stream(messages, images=images, max_tokens=eff_max):
-        if delta:
-            parts.append(str(delta))
+    try:
+        async for delta in provider.stream(messages, images=images, max_tokens=eff_max):
+            if delta:
+                parts.append(str(delta))
+    finally:
+        if prev_think_off is not None:
+            provider.think_off = prev_think_off
+        if prev_effort is not None:
+            provider.reasoning_effort = prev_effort
     return "".join(parts).strip()
 
 
@@ -255,12 +267,16 @@ async def understand_intent(
     raw = base.raw_task
     if not raw:
         return base
-    # Skip LLM round-trip for very short pure-action commands like "打开微信" / "关闭标签页"
-    if provider is None or (len(raw) <= 10 and not base.needs_content_report and _PURE_ACTION_PREFIX_RE.search(raw)):
+    # Skip blocking LLM round-trip whenever the <1ms heuristic already classified
+    # inspection/search tasks or short direct actions, eliminating cold-start stalls.
+    if (
+        provider is None
+        or base.kind in ("inspect_report", "search_report")
+        or (len(raw) <= 24 and not base.needs_content_report)
+        or (_PURE_ACTION_PREFIX_RE.search(raw) and len(raw) <= 36)
+    ):
         return base
-    # Keep semantic intent refinement snappy for chat/search reports so slow cold-start proxies
-    # never stall the first screenshot; fall back cleanly to the rich deterministic rubric if slow.
-    effective_timeout = min(float(timeout_s), 3.0) if (base.needs_content_report and base.kind in ("inspect_report", "search_report")) else float(timeout_s)
+    effective_timeout = min(float(timeout_s), 2.5)
 
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M (%a, %z)")
     ctx_lines = [

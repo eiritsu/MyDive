@@ -147,9 +147,9 @@ function render() {
 // MARK: - 1. Models & Channels Workspace
 
 const STRATEGY_OPTIONS = [
-  { id: "smart", label: "智能分流（推荐）", note: "桌面文字与 MCP 任务默认走主规划大脑（高清视觉 + 思考链）；语音轻量问答自动走实时语音通道。" },
-  { id: "planner", label: "纯主规划", note: "所有入口（含语音转文字后）统一由主规划大脑执行，最稳定且无需 Realtime 额度。" },
-  { id: "realtime", label: "实时直操", note: "全部任务直接交由所选实时语音引擎执行（延迟最低，但视觉分辨率和推理深度弱于主规划）。" },
+  { id: "smart", label: "智能分流（推荐）", note: "双脑协同：实时引擎极速手脚执行（2–4s/步 + 防呆），主规划大脑负责报告提炼与异常自动兜底；未配 Realtime 时自动走主规划。" },
+  { id: "planner", label: "纯主规划", note: "全程每步由主规划大脑看高清原图决策，视觉与推理精度最高（速度取决于所选主模型延迟）。" },
+  { id: "realtime", label: "实时直操", note: "全流程纯实时语音/视觉引擎直连，不做主规划后置汇总，响应延迟最低。" },
 ];
 
 function realtimePanel(s) {
@@ -356,9 +356,9 @@ function renderModels() {
   const strategy = s.execution_strategy || "smart";
   const plannerRoleNote =
     strategy === "smart"
-      ? "核心大脑（桌面与 MCP 任务默认使用）"
+      ? "双脑协同（引导问答 / 报告提炼 / Realtime 异常自动兜底）"
       : strategy === "planner"
-        ? "全局大脑（全部任务使用）"
+        ? "全局大脑（全程每步由主规划决策）"
         : "备用（当前为实时直操模式）";
   const pv = state.planner_vision || { supported: true, known: false };
   const visionBadge = pv.known
