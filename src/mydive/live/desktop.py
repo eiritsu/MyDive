@@ -402,7 +402,9 @@ class DesktopSession:
             act = str(ev.args.get("action") or "status")
             br = str(ev.args.get("browser") or "auto")
             self.brain.print(f"浏览器直连({br})：{act} {ev.args.get('url') or ev.args.get('selector') or ev.args.get('text') or ''}".strip())
-            payload = await run_browser_op(ev.args)
+            bargs = dict(ev.args)
+            bargs.setdefault("background", bool(self.brain.cfg.background))
+            payload = await run_browser_op(bargs)
         else:
             ops = ev.args.get("ops") if isinstance(ev.args.get("ops"), list) else []
             kinds = ", ".join(str(o.get("kind") or "") for o in ops[:6] if isinstance(o, dict))

@@ -57,17 +57,32 @@
       let lastState = null;
       let voiceState = null;
       let hideTimer = null;
+      let lastEndedKey = "";
+      let endedCollapsed = false;
+
+      function collapseIdle(follow) {
+        if (follow) {
+          buoy.className = "buoy compact";
+          window.mydive.setOverlayVisible(true, true);
+        } else {
+          window.mydive.setOverlayVisible(false, false);
+        }
+      }
 
       function refresh() {
-        clearTimeout(hideTimer);
         const showPref = lastState?.settings?.show_overlay !== false;
         const follow = lastState?.settings?.follow_cursor !== false;
 
         if (!showPref) {
+          clearTimeout(hideTimer);
+          hideTimer = null;
           window.mydive.setOverlayVisible(false, follow);
           return;
         }
         if (voiceState?.active) {
+          clearTimeout(hideTimer);
+          hideTimer = null;
+          endedCollapsed = false;
           buoy.className = "buoy listening";
           dot.className = "dot error";
           label.textContent = voiceState.label || "聆听中";
@@ -77,6 +92,9 @@
         }
         const st = lastState?.status || "idle";
         if (st === "confirm" || lastState?.pending_confirm) {
+          clearTimeout(hideTimer);
+          hideTimer = null;
+          endedCollapsed = false;
           buoy.className = "buoy confirm";
           dot.className = "dot hold";
           label.textContent = "待确认";
@@ -87,30 +105,42 @@
         const active = st === "thinking" || st === "working";
         const ended = st === "done" || st === "error";
         if (active) {
+          clearTimeout(hideTimer);
+          hideTimer = null;
+          lastEndedKey = "";
+          endedCollapsed = false;
           buoy.className = "buoy working";
           dot.className = "dot working";
           label.textContent = st === "thinking" ? "思考中" : "执行中";
           note.textContent = lastState?.status_note || "";
           window.mydive.setOverlayVisible(true, follow);
         } else if (ended) {
+          const latestId = lastState?.recent?.[0]?.id || "";
+          const endedKey = `${st}|${latestId}|${lastState?.status_note || ""}`;
+          if (endedKey === lastEndedKey) {
+            // Same completion event arriving again via fallback poll: do NOT reset hideTimer or re-expand.
+            if (endedCollapsed) collapseIdle(follow);
+            return;
+          }
+          clearTimeout(hideTimer);
+          lastEndedKey = endedKey;
+          endedCollapsed = false;
           buoy.className = "buoy";
           dot.className = "dot " + (st === "error" ? "error" : "ready");
           label.textContent = st === "error" ? "异常" : "完成";
           note.textContent = lastState?.status_note || "";
           window.mydive.setOverlayVisible(true, follow);
           hideTimer = setTimeout(() => {
-            if (follow) {
-              buoy.className = "buoy compact";
-              window.mydive.setOverlayVisible(true, true);
-            } else {
-              window.mydive.setOverlayVisible(false, false);
-            }
+            hideTimer = null;
+            endedCollapsed = true;
+            collapseIdle(follow);
           }, 2600);
-        } else if (follow) {
-          buoy.className = "buoy compact";
-          window.mydive.setOverlayVisible(true, true);
         } else {
-          window.mydive.setOverlayVisible(false, false);
+          clearTimeout(hideTimer);
+          hideTimer = null;
+          lastEndedKey = "";
+          endedCollapsed = false;
+          collapseIdle(follow);
         }
       }
 

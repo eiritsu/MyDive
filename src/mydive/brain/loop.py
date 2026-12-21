@@ -2141,7 +2141,7 @@ class Brain:
                 br = parts.pop(0).lower()
             act = parts[0].lower() if parts else "status"
             rest = parts[1:]
-            bargs: dict[str, object] = {"action": act, "browser": br}
+            bargs: dict[str, object] = {"action": act, "browser": br, "background": bool(self.cfg.background)}
             if act in ("open", "navigate", "launch") and rest:
                 bargs["url"] = rest[0]
             elif act == "click" and rest:

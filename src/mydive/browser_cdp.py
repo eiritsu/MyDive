@@ -736,11 +736,128 @@ async def _pick_auto_browser(args: dict[str, Any]) -> str:
     return "chromium"
 
 
+_FOREGROUND_ACTIONS = frozenset({"launch", "open", "navigate", "click", "fill"})
+
+
+def _activate_browser_window(target: str) -> None:
+    """Bring the controlled browser window to the foreground on macOS and Windows."""
+    t = (target or "").strip().lower()
+    try:
+        if sys.platform == "darwin":
+            bundle_map = {
+                "firefox": ["org.mozilla.firefox"],
+                "safari": ["com.apple.Safari"],
+                "chrome": ["com.google.Chrome"],
+                "edge": ["com.microsoft.edgemac"],
+                "brave": ["com.brave.Browser"],
+                "arc": ["company.thebrowser.Browser"],
+                "chromium": [
+                    "com.google.Chrome",
+                    "com.microsoft.edgemac",
+                    "com.brave.Browser",
+                    "company.thebrowser.Browser",
+                ],
+            }
+            bundles = bundle_map.get(t, [])
+            for bid in bundles:
+                try:
+                    # Only activate an already-running browser bundle so we never spawn an extra browser.
+                    chk = subprocess.run(
+                        ["/usr/bin/lsappinfo", "find", f"bundleid={bid}"],
+                        capture_output=True,
+                        text=True,
+                        timeout=1.5,
+                        check=False,
+                    )
+                    if chk.returncode == 0 and (chk.stdout or "").strip() and "ASN:" in chk.stdout:
+                        subprocess.run(["/usr/bin/open", "-b", bid], capture_output=True, timeout=2.0, check=False)
+                        return
+                except Exception:
+                    continue
+        elif sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            exe_map = {
+                "firefox": {"firefox.exe"},
+                "chrome": {"chrome.exe"},
+                "edge": {"msedge.exe"},
+                "brave": {"brave.exe"},
+                "chromium": {"msedge.exe", "chrome.exe", "brave.exe"},
+            }
+            wanted = exe_map.get(t, set())
+            if not wanted:
+                return
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            found_hwnd: list[int] = []
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def _enum_cb(hwnd: int, _lp: int) -> bool:
+                if not user32.IsWindowVisible(hwnd) or user32.GetWindowTextLengthW(hwnd) <= 0:
+                    return True
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if not pid.value:
+                    return True
+                h = kernel32.OpenProcess(0x1000, False, int(pid.value))
+                if not h:
+                    return True
+                try:
+                    buf = ctypes.create_unicode_buffer(512)
+                    sz = wintypes.DWORD(len(buf))
+                    if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                        if os.path.basename(buf.value).lower() in wanted:
+                            found_hwnd.append(int(hwnd))
+                            return False
+                finally:
+                    kernel32.CloseHandle(h)
+                return True
+
+            user32.EnumWindows(_enum_cb, 0)
+            if not found_hwnd:
+                return
+            hwnd = found_hwnd[0]
+            cur_hwnd = int(user32.GetForegroundWindow() or 0)
+            if cur_hwnd == hwnd:
+                return
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            my_tid = int(kernel32.GetCurrentThreadId())
+            fg_tid = int(user32.GetWindowThreadProcessId(cur_hwnd, None)) if cur_hwnd else 0
+            tgt_tid = int(user32.GetWindowThreadProcessId(hwnd, None))
+            attached: list[tuple[int, int]] = []
+            try:
+                for other_tid in (fg_tid, tgt_tid):
+                    if other_tid and other_tid != my_tid and (my_tid, other_tid) not in attached:
+                        if user32.AttachThreadInput(my_tid, other_tid, True):
+                            attached.append((my_tid, other_tid))
+                user32.BringWindowToTop(hwnd)
+                user32.SetActiveWindow(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                for a, b in reversed(attached):
+                    try:
+                        user32.AttachThreadInput(a, b, False)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
 async def browser_dispatch(args: dict[str, Any]) -> dict[str, Any]:
     action = str(args.get("action") or "status").strip().lower()
     if action == "status":
         return await cdp_status(args.get("port"), browser=str(args.get("browser") or "auto"))
     target = await _pick_auto_browser(args)
+    bring_front = action in _FOREGROUND_ACTIONS and not bool(args.get("background", False))
+    res = await _browser_dispatch_inner(action, target, args)
+    if bring_front and isinstance(res, dict) and res.get("ok"):
+        await asyncio.to_thread(_activate_browser_window, target)
+    return res
+
+
+async def _browser_dispatch_inner(action: str, target: str, args: dict[str, Any]) -> dict[str, Any]:
     if target == "safari":
         return await _safari_action(action, args)
     if target == "firefox":
