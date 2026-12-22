@@ -131,8 +131,8 @@ Core operating principles (universal across all apps):
    - If `focus_drift` is reported (the foreground app changed away from your target app), NEVER send further input blindly; call `open "TargetApp"` first if you need to return.
 4. **Fast continuous scrolling (`scan_scroll`) & modal hygiene**:
    - **STRONGLY PREFER `scan_scroll(direction="up"|"down", stop_when=[...], max_steps=8)`** whenever you need to read across multiple screens of a chat, email thread, feed, list, or document! One `scan_scroll` call smoothly collects 6–10 screens locally in ~3s (filtering static sidebars automatically) and returns the complete stitched verbatim text so you can answer immediately without 10 slow single-scroll turns.
-   - When asked to read from the latest/newest end upward, FIRST check whether the pane is parked mid-history (e.g., a "Jump to latest" / "跳转到最新消息" / "回到底部" / "新消息" button is visible): click it first (or `scan_scroll(direction="down", max_steps=4)`), THEN run `scan_scroll(direction="up", stop_when=[...])`!
-   - If the target content and its boundary (e.g., an earlier date or full card) are ALREADY visible on one screen, do NOT waste turns scrolling—move to the next item or finish immediately.
+   - When asked to read from the latest/newest end upward, FIRST check whether the pane is parked mid-history (ONLY if a "Jump to latest" / "跳转到最新消息" / "回到底部" / "新消息" button is visibly shown): if so, click it first; do NOT blindly `scan_scroll("down")` when the latest message is already visible at the bottom!
+   - If the target content and its boundary (e.g., an earlier date or latest message already older than requested) are ALREADY visible on one screen, do NOT waste turns scrolling—finish immediately!
    - Use single `act(lines=["scroll X Y 0 -7"])` only when you need one tiny adjustment; if any unexpected preview, modal, or popup opens, press `escape` immediately to close it.
 5. **Search/filter verification & thorough deliverables**:
    - If the requested item/tab/chat is ALREADY open in the active window header, do NOT search or click it again—read or scroll directly. If it is ALREADY visible in a list on screen, `click "visible text"` directly instead of opening Search.
@@ -261,7 +261,9 @@ class DesktopSession:
             note += f" | Locked target app: {self.actions.locked_app}"
         ax_raw = table.lines("norm1000", limit=50) if table else []
         if ax_raw:
-            ax_lines, _ = self.state.format_ax_lines(ax_raw)
+            # Always send full AX elements after a screen change so targeting never degrades;
+            # only compress to AX diff when the frame didn't change.
+            ax_lines, _ = self.state.format_ax_lines(ax_raw, force_full=bool(frame.changed))
             note += "\nElements (#N, @ in 0-1000 grid):\n" + "\n".join(ax_lines)
 
         ocr_lines: list[str] = []
@@ -577,6 +579,9 @@ class DesktopSession:
         if done_if_ok and posted > 0 and not self.brain._stopping():
             self.brain._log("act_done_if_ok", posted=posted, batch=self.actions.batch)
             return RunResult("done", (done_summary or "已完成操作。")[:4096])
+        # Capture post-dispatch timestamp so FrameFence waits for a frame AFTER click/scroll
+        # actually finished executing (never matching a pre-click cursor-glide hover frame!).
+        post_done_t = self.brain.clock.now()
         changed = None
         changed_ok = False
         if posted:
@@ -587,10 +592,13 @@ class DesktopSession:
                 or (isinstance(l, str) and "return" in l.strip().lower() and l.strip().lower().startswith("press "))
                 for l in (lines if isinstance(lines, list) else ())
             )
+            # Use post_done_t - 0.04s (allows frames captured at the tail of dispatch, rejects pre-click hover frames)
+            fence_after_t = max(batch_start_t, post_done_t - 0.04)
             settled_frame, changed_ok = await self.fence.wait_settled(
-                batch_start_t,
+                fence_after_t,
                 is_navigation=is_nav,
                 check_stop=self.check,
+                capturer=getattr(self.brain, "capturer", None),
             )
             changed = settled_frame if changed_ok else None
             if low_check:

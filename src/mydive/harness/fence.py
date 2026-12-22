@@ -78,30 +78,40 @@ class FrameFence:
         is_navigation: bool = False,
         check_stop: Callable[[], None] | None = None,
         timeout_s: float | None = None,
+        capturer=None,
     ) -> tuple["Frame | None", bool]:
-        """Wait for the screen to respond after an action and settle cleanly.
+        """Wait for the screen to respond AFTER an action finishes executing and settle cleanly.
 
         Returns `(settled_frame, changed_after_post)`.
         """
-        wait_s = self.response_timeout_s if timeout_s is None else max(0.15, float(timeout_s))
+        if capturer is not None and hasattr(capturer, "trigger_now"):
+            with suppress(Exception):
+                capturer.trigger_now()
+        wait_s = self.response_timeout_s if timeout_s is None else max(0.20, float(timeout_s))
         changed = await self.ring.wait_change_after(after_t, wait_s)
         if check_stop is not None:
             check_stop()
         if changed is not None and is_navigation:
-            # Give window switch / search selection up to 2 short settle windows (~160ms each)
+            # Give window switch / search selection up to 2 short settle windows (~180ms each)
             for _ in range(2):
-                nxt = await self.ring.wait_change_after(changed.t, 0.16)
+                nxt = await self.ring.wait_change_after(changed.t, 0.18)
                 if nxt is None:
                     break
                 changed = nxt
                 if check_stop is not None:
                     check_stop()
         elif changed is not None:
-            # For scrolls/clicks, brief 120ms debounce catches momentum scroll tail without stalling
             with suppress(Exception):
-                nxt = await self.ring.wait_change_after(changed.t, 0.12)
+                nxt = await self.ring.wait_change_after(changed.t, 0.13)
                 if nxt is not None:
                     changed = nxt
                     if check_stop is not None:
                         check_stop()
+        elif capturer is not None and hasattr(capturer, "trigger_now"):
+            # Force one fresh post-action capture so we never return a stale pre-click frame
+            with suppress(Exception):
+                capturer.trigger_now()
+            fresh = await self.ring.wait_for(lambda f: f.t > after_t, timeout=0.22)
+            if fresh is not None:
+                return fresh, bool(fresh.changed)
         return (changed or self.ring.newest()), (changed is not None)

@@ -61,19 +61,40 @@ def _find_macos_app(name: str) -> str | None:
     return None
 
 
+_APP_TEXT_ALIASES: dict[str, tuple[str, ...]] = {
+    "wechat": ("微信", "wechat"),
+    "lark": ("飞书", "feishu", "lark"),
+    "feishu": ("飞书", "feishu", "lark"),
+    "dingtalk": ("钉钉", "dingtalk"),
+    "googlechrome": ("chrome", "谷歌浏览器"),
+    "microsoftedge": ("edge", "微软浏览器"),
+    "safari": ("safari",),
+    "finder": ("访达", "finder"),
+    "notes": ("备忘录", "notes"),
+    "mail": ("邮件", "mail"),
+    "terminal": ("终端", "terminal"),
+    "slack": ("slack",),
+    "notion": ("notion",),
+}
+
+
 def match_installed_apps_for_text(text: str) -> list[str]:
-    """Return installed app names whose normalized name appears in `text`."""
+    """Return installed app names whose normalized name or localized alias appears in `text`."""
     if sys.platform == "win32":
         from .win_apps import match_installed_apps_for_text as _win_match
 
         return _win_match(text)
     norm_text = _norm_app_key(text)
+    raw_low = str(text or "").lower()
     if not norm_text:
         return []
     hits: list[str] = []
     for stem, _ in list_installed_macos_apps():
         sk = _norm_app_key(stem)
-        if len(sk) >= 3 and sk in norm_text:
+        matched = len(sk) >= 3 and sk in norm_text
+        if not matched and sk in _APP_TEXT_ALIASES:
+            matched = any(alias in raw_low or alias in norm_text for alias in _APP_TEXT_ALIASES[sk])
+        if matched:
             hits.append(stem)
     return hits[:6]
 

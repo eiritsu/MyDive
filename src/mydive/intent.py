@@ -116,21 +116,6 @@ def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, s
     has_specific_chat = bool(specific_target) or bool(re.search(r"(进入群聊|打开群聊|群[「“\"']|给.{1,16}(发|看))", raw))
     forbid_iterate = bool(_NO_ITERATE_RE.search(raw))
 
-    if has_search:
-        return IntentPlan(
-            raw_task=raw,
-            kind="search_report",
-            core_goal=f"完成检索并提炼关键结果：{raw}",
-            subgoals=[
-                f"打开或切换到目标浏览器/应用{apps_hint}并执行检索",
-                "等待结果页完整加载，读取关键条目、数据、原因与结论",
-                "向用户输出基于页面真实内容的结构化摘要",
-            ],
-            deliverable="停留在结果页，并基于实际看到的内容提炼核心事实与要点（禁止仅回复「已搜索」）。",
-            needs_content_report=True,
-            follow_up_hint="" if source == "mcp" else "如需打开具体链接或继续深入检索，可随时告诉我。",
-            source_llm=False,
-        )
     if has_inspect and is_chat_task and has_specific_chat:
         target_label = f"「{specific_target}」" if specific_target else "目标会话"
         single_screen_only = bool(re.search(r"(只读最新一屏|只看最新一屏|只读当前|仅看当前)", raw))
@@ -152,6 +137,21 @@ def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, s
             deliverable=f"确认右侧聊天顶部标题为{target_label}后再输出今天可见的消息要点（截至 {now_hhmm}）；严禁把其他会话内容误报给用户。",
             needs_content_report=True,
             follow_up_hint="" if source == "mcp" else "如需翻看更早记录或代为回复，请告诉我。",
+            source_llm=False,
+        )
+    if has_search:
+        return IntentPlan(
+            raw_task=raw,
+            kind="search_report",
+            core_goal=f"完成检索并提炼关键结果：{raw}",
+            subgoals=[
+                f"打开或切换到目标浏览器/应用{apps_hint}并执行检索",
+                "等待结果页完整加载，读取关键条目、数据、原因与结论",
+                "向用户输出基于页面真实内容的结构化摘要",
+            ],
+            deliverable="停留在结果页，并基于实际看到的内容提炼核心事实与要点（禁止仅回复「已搜索」）。",
+            needs_content_report=True,
+            follow_up_hint="" if source == "mcp" else "如需打开具体链接或继续深入检索，可随时告诉我。",
             source_llm=False,
         )
     if has_inspect and is_chat_task and _DAILY_OVERVIEW_RE.search(raw):

@@ -316,7 +316,15 @@ class CheckedActions:
             if stop_after and stop_after(cmd, timing):
                 break
             if cmd.verb == "open" and idx < len(commands) - 1:
-                await asyncio.sleep(0.20)
+                await asyncio.sleep(0.22)
+            elif cmd.verb in ("click", "double") and idx < len(commands) - 1:
+                nxt_verb = commands[idx + 1].verb
+                if nxt_verb in ("type", "press"):
+                    # Let search boxes / dialogs finish focusing before typing or pressing Enter
+                    await asyncio.sleep(0.16)
+            elif cmd.verb == "type" and idx < len(commands) - 1 and commands[idx + 1].verb == "press":
+                # Let autocomplete / search results populate before pressing Return
+                await asyncio.sleep(0.18)
         capturer = getattr(b, "capturer", None)
         if capturer is not None and hasattr(capturer, "trigger_now"):
             capturer.trigger_now()

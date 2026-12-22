@@ -187,7 +187,6 @@ async def run_scan_scroll(
         if brain._stopping():
             stopped_reason = "interrupted"
             break
-        step_t0 = brain.clock.now()
         try:
             await actions.post([f"scroll {sx} {sy} 0 {signed_dy}"], cur_frame, space="norm1000")
         except Exception as exc:
@@ -202,14 +201,24 @@ async def run_scan_scroll(
                 error=str(exc)[:180],
             )
         steps_done += 1
-
-        # Wait briefly for smooth scroll to settle (~0.18-0.38s total per screen)
-        changed = await brain.ring.wait_change_after(step_t0, 0.45)
+        # Wait for a frame AFTER smooth scrolling finished (never a pre-scroll hover frame!)
+        post_done_t = brain.clock.now()
+        capturer = getattr(brain, "capturer", None)
+        if capturer is not None and hasattr(capturer, "trigger_now"):
+            with suppress(Exception):
+                capturer.trigger_now()
+        changed = await brain.ring.wait_change_after(max(0.0, post_done_t - 0.05), 0.45)
         if changed is not None:
             with suppress(Exception):
-                nxt = await brain.ring.wait_change_after(changed.t, 0.11)
+                nxt = await brain.ring.wait_change_after(changed.t, 0.12)
                 if nxt is not None:
                     changed = nxt
+        elif capturer is not None and hasattr(capturer, "trigger_now"):
+            with suppress(Exception):
+                capturer.trigger_now()
+            fresh = await brain.ring.wait_for(lambda f: f.t > post_done_t, timeout=0.20)
+            if fresh is not None:
+                cur_frame = fresh
         if brain._stopping():
             stopped_reason = "interrupted"
             break
