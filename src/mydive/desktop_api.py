@@ -823,6 +823,7 @@ class DesktopRuntime:
             return True
 
     def laya_status(self) -> dict[str, Any]:
+        import socket as _sock
         import urllib.request
 
         settings = load_settings()
@@ -830,18 +831,44 @@ class DesktopRuntime:
         installed = _laya_installed()
         running = False
         if url not in ("local", "inprocess"):
-            health_root = url[:-3] if url.endswith("/v1") else url
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            for probe in (f"{health_root}/health", f"{url}/health"):
-                try:
-                    with opener.open(probe, timeout=0.8) as r:
-                        if r.status < 500:
-                            running = True
-                            break
-                except Exception:
-                    pass
+            parts = urlsplit(url if "://" in url else f"http://{url}")
+            h = parts.hostname or "127.0.0.1"
+            p = parts.port or (443 if parts.scheme == "https" else 80)
+            tcp_open = False
+            try:
+                with _sock.create_connection((h, p), timeout=0.25):
+                    tcp_open = True
+            except OSError:
+                tcp_open = False
+            if tcp_open:
+                health_root = url[:-3] if url.endswith("/v1") else url
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                for probe in (f"{health_root}/health", f"{url}/health"):
+                    try:
+                        with opener.open(probe, timeout=0.8) as r:
+                            if r.status < 500:
+                                running = True
+                                break
+                    except Exception:
+                        pass
+        log_file = Path.home() / ".mydive" / "laya-serve.log"
+        log_tail = ""
+        if log_file.is_file():
+            try:
+                raw = log_file.read_text(encoding="utf-8", errors="replace")
+                lines = [ln.strip() for ln in raw.replace("\r", "\n").splitlines() if ln.strip()]
+                if lines:
+                    log_tail = lines[-1][-180:]
+            except Exception:
+                pass
+        start_error = ""
         with self.lock:
-            managed = self._laya_proc is not None and self._laya_proc.poll() is None
+            proc = self._laya_proc
+            managed = proc is not None and proc.poll() is None
+            if proc is not None and proc.poll() is not None and not running:
+                rc = proc.returncode
+                if rc not in (0, None, -15):
+                    start_error = f"laya-serve 已退出（code={rc}）" + (f"：{log_tail}" if log_tail else "")
             inst = dict(self.laya_install)
         return {
             "installed": installed,
@@ -850,6 +877,8 @@ class DesktopRuntime:
             "url": url,
             "model": str(settings.get("laya_model") or ""),
             "install": inst,
+            "log_tail": log_tail if managed and not running else "",
+            "start_error": start_error,
         }
 
     def start_laya_install(self) -> dict[str, Any]:
@@ -970,15 +999,23 @@ class DesktopRuntime:
         env["LAYA_MODELS"] = selected_model or "multilingual"
         env["LAYA_DEFAULT_MODEL"] = selected_model or "multilingual"
         env["LAYA_PRELOAD"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
         if settings.get("hf_endpoint"):
             env["HF_ENDPOINT"] = str(settings["hf_endpoint"])
-        proc = subprocess.Popen(
-            [exe],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **self._win_no_window(),
-        )
+        log_path = Path.home() / ".mydive" / "laya-serve.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_fh = open(log_path, "wb")
+        try:
+            proc = subprocess.Popen(
+                [exe],
+                env=env,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                **self._win_no_window(),
+            )
+        finally:
+            log_fh.close()
         with self.lock:
             self._laya_proc = proc
         return self.laya_status()

@@ -3,6 +3,7 @@ let cliStatus = {};
 let micDevices = [];
 let ttsVoices = [];
 let layaState = null;
+let layaFetchInFlight = false;
 let mcpState = null;
 let mcpSnippetTab = "stdio";
 let mcpTokenVisible = false;
@@ -109,7 +110,7 @@ function formatAccel(acc) {
 
 function clearTimers() {
   if (voicePollTimer) { clearInterval(voicePollTimer); voicePollTimer = null; }
-  if (layaPollTimer) { clearInterval(layaPollTimer); layaPollTimer = null; }
+  if (layaPollTimer) { clearTimeout(layaPollTimer); layaPollTimer = null; }
 }
 
 function render() {
@@ -577,8 +578,8 @@ function renderControl() {
           installing
             ? inst.note
             : starting
-              ? "laya-serve 进程已拉起，首次启动会从镜像下载/加载模型权重，请稍候…"
-              : inst.error || "非自回归 System-1 决策模型，单次评估约 30ms；服务地址填 local 可走进程内直连。"
+              ? (ls?.log_tail || "laya-serve 进程已拉起，首次启动会从镜像下载/加载模型权重，请稍候…")
+              : (ls?.start_error || inst.error || "非自回归 System-1 决策模型，单次评估约 30ms；服务地址填 local 可走进程内直连。")
         )}</div>
         <div class="row-actions">
           ${!ls?.installed ? `<button class="btn btn-sm btn-primary" id="btnLayaInstall" ${installing ? "disabled" : ""}>${installing ? "安装中…" : "一键安装 Laya"}</button>` : ""}
@@ -853,14 +854,34 @@ function renderControl() {
     };
   }
 
+  if (layaPollTimer) {
+    clearTimeout(layaPollTimer);
+    layaPollTimer = null;
+  }
   if (dMode === "laya") {
     const refreshLaya = async () => {
-      layaState = await api("/api/decider/laya/status").catch(() => null);
+      if (layaFetchInFlight) return;
+      layaFetchInFlight = true;
+      try {
+        const res = await api("/api/decider/laya/status");
+        if (res) layaState = res;
+      } catch (err) {
+        layaState = {
+          installed: Boolean(layaState?.installed),
+          running: false,
+          managed: false,
+          install: { status: "error", note: "", error: `状态检测失败：${err?.message || "本地服务暂未响应"}` },
+        };
+      } finally {
+        layaFetchInFlight = false;
+      }
       if (currentPane === "control") renderControl();
     };
-    if (!layaState) refreshLaya();
-    if (layaState?.install?.status === "installing" || (layaState?.managed && !layaState?.running)) {
-      layaPollTimer = setInterval(refreshLaya, 2000);
+    if (!layaState) {
+      refreshLaya();
+    } else if (layaState?.install?.status === "installing" || (layaState?.managed && !layaState?.running)) {
+      // Single-shot setTimeout avoids exponential timer amplification across re-renders.
+      layaPollTimer = setTimeout(refreshLaya, 2500);
     }
     if ($("inpLayaUrl")) $("inpLayaUrl").onchange = (e) => { layaState = null; saveSettings({ laya_url: e.target.value.trim() }); };
     if ($("inpLayaModel")) $("inpLayaModel").onchange = (e) => saveSettings({ laya_model: e.target.value.trim() });
@@ -875,7 +896,6 @@ function renderControl() {
       $("btnLayaStart").onclick = async () => {
         try {
           layaState = await post("/api/decider/laya/start", {});
-          setTimeout(refreshLaya, 1800);
           renderControl();
         } catch (err) {
           $("saveError").textContent = err.message;
