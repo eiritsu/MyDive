@@ -307,13 +307,21 @@ class CheckedActions:
             elif cmd.verb == "open":
                 self.last_pointer_px = None
                 self.last_pointer_action = ""
-                # Refresh window lock to the newly activated app
-                await asyncio.sleep(0.15)
-                new_owner = b.frontmost_app()
-                if new_owner:
-                    self.locked_app = new_owner
-                else:
-                    self.locked_app = str(cmd.args.get("text") or "").strip() or None
+                # Refresh window lock to the newly activated app; poll briefly so OS focus switch completes
+                # before the next command (e.g. `press ctrl+l`) is checked by the focus-drift guard.
+                open_target = str(cmd.args.get("text") or "").strip()
+                target_key = _norm_owner_key(open_target)
+                is_url = open_target.startswith(("http://", "https://", "mailto:"))
+                matched_owner = None
+                for _ in range(15):
+                    await asyncio.sleep(0.10)
+                    cand = b.frontmost_app()
+                    if cand:
+                        ck = _norm_owner_key(cand)
+                        if is_url or not target_key or ck == target_key or target_key in ck or ck in target_key:
+                            matched_owner = cand
+                            break
+                self.locked_app = matched_owner or open_target or None
             b._log("desktop_action", batch=self.batch, verb=cmd.verb, dispatch_ms=timing.clocks()["dispatch"])
             if stop_after and stop_after(cmd, timing):
                 break

@@ -215,6 +215,155 @@ class ExecResult:
     opened_app: str | None = None
 
 
+def _win_hwnd_proc_stem(hwnd: int) -> tuple[int, str]:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    k32 = ctypes.windll.kernel32
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return 0, ""
+    hproc = k32.OpenProcess(0x1000, False, pid.value)
+    if not hproc:
+        return int(pid.value), ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(len(buf))
+        if k32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+            return int(pid.value), os.path.splitext(os.path.basename(buf.value))[0].strip().lower()
+    finally:
+        k32.CloseHandle(hproc)
+    return int(pid.value), ""
+
+
+def _win_expected_stems(target: str, resolved: str) -> set[str]:
+    stems: set[str] = set()
+    for raw in (resolved, target):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        base = os.path.splitext(os.path.basename(s))[0].strip().lower()
+        norm = "".join(ch for ch in base if ch.isalnum())
+        if norm:
+            stems.add(norm)
+    alias_map = {
+        "microsoftedge": {"msedge", "edge"},
+        "edge": {"msedge"},
+        "googlechrome": {"chrome"},
+        "chrome": {"chrome"},
+        "wechat": {"weixin", "wechat"},
+        "weixin": {"weixin", "wechat"},
+        "微信": {"weixin", "wechat"},
+        "feishu": {"feishu", "lark"},
+        "lark": {"feishu", "lark"},
+        "飞书": {"feishu", "lark"},
+        "dingtalk": {"dingtalk"},
+        "钉钉": {"dingtalk"},
+        "notepad": {"notepad"},
+        "记事本": {"notepad"},
+        "code": {"code"},
+        "vscode": {"code"},
+        "visualstudiocode": {"code"},
+    }
+    for key in list(stems):
+        if key in alias_map:
+            stems.update(alias_map[key])
+    low_t = "".join(ch for ch in str(target or "").lower() if ch.isalnum())
+    if low_t in alias_map:
+        stems.update(alias_map[low_t])
+    return stems
+
+
+def _activate_windows_app(target: str, resolved: str, timeout_s: float = 2.0) -> bool:
+    """Bring the opened Windows app window to foreground reliably (bypasses background Foreground Lock)."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    expected = _win_expected_stems(target, resolved)
+    if not expected:
+        return False
+    user32 = ctypes.windll.user32
+    k32 = ctypes.windll.kernel32
+    SW_RESTORE = 9
+    GW_OWNER = 4
+
+    def _matches(stem: str) -> bool:
+        norm = "".join(ch for ch in stem.lower() if ch.isalnum())
+        return bool(norm) and (norm in expected or any(e in norm or norm in e for e in expected if len(e) >= 4))
+
+    def _find_target_hwnd() -> int:
+        found: list[tuple[int, int]] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _lp):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            if user32.GetWindow(hwnd, GW_OWNER):
+                return True
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+            w, h = rect.right - rect.left, rect.bottom - rect.top
+            if not user32.IsIconic(hwnd) and (w < 120 or h < 80):
+                return True
+            _, stem = _win_hwnd_proc_stem(hwnd)
+            if _matches(stem):
+                found.append((w * h, int(hwnd)))
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        if not found:
+            return 0
+        found.sort(key=lambda item: item[0], reverse=True)
+        return found[0][1]
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        fg = user32.GetForegroundWindow()
+        if fg:
+            _, fg_stem = _win_hwnd_proc_stem(int(fg))
+            if _matches(fg_stem):
+                return True
+        hwnd = _find_target_hwnd()
+        if hwnd:
+            try:
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                fg_hwnd = user32.GetForegroundWindow()
+                cur_tid = k32.GetCurrentThreadId()
+                fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+                tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+                attached_fg = bool(fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(cur_tid, fg_tid, True))
+                attached_tgt = bool(tgt_tid and tgt_tid != cur_tid and user32.AttachThreadInput(cur_tid, tgt_tid, True))
+                try:
+                    user32.BringWindowToTop(hwnd)
+                    user32.SetForegroundWindow(hwnd)
+                finally:
+                    if attached_tgt:
+                        user32.AttachThreadInput(cur_tid, tgt_tid, False)
+                    if attached_fg:
+                        user32.AttachThreadInput(cur_tid, fg_tid, False)
+                if user32.GetForegroundWindow() != hwnd:
+                    # Fallback: brief Alt key pulse unlocks Windows Foreground Lock for SetForegroundWindow
+                    user32.keybd_event(0x12, 0, 0, 0)
+                    user32.keybd_event(0x12, 0, 2, 0)
+                    user32.SetForegroundWindow(hwnd)
+                    user32.BringWindowToTop(hwnd)
+            except Exception:
+                pass
+            fg2 = user32.GetForegroundWindow()
+            if fg2:
+                _, fg2_stem = _win_hwnd_proc_stem(int(fg2))
+                if _matches(fg2_stem):
+                    return True
+        time.sleep(0.08)
+    return False
+
+
 class Executor:
     def __init__(
         self,
@@ -371,7 +520,13 @@ class Executor:
                         if hasattr(self.backend, "target_hwnd"):
                             self.backend.target_hwnd = None
                     else:
-                        os.startfile(app_name)  # type: ignore[attr-defined]
+                        is_url_or_path = target.startswith(("http://", "https://", "mailto:")) or os.path.exists(
+                            os.path.expanduser(target)
+                        )
+                        if is_url_or_path or not await asyncio.to_thread(_activate_windows_app, target, app_name, 0.25):
+                            os.startfile(app_name)  # type: ignore[attr-defined]
+                            if not is_url_or_path:
+                                await asyncio.to_thread(_activate_windows_app, target, app_name, 2.0)
                 res.opened_app = app_name
                 res.posted_t = self.clock.now()
                 res.injected = True
