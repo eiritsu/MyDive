@@ -159,15 +159,24 @@
 
       window.mydive.onBuddyVoice((v) => { voiceState = v; refresh(); });
       let lastSseAt = 0;
+      let lastFallbackPollAt = 0;
       const es = new EventSource(`${bridgeURL}/api/events`);
       es.onmessage = (e) => { lastSseAt = Date.now(); try { lastState = JSON.parse(e.data); refresh(); } catch {} };
+      es.addEventListener("ping", () => { lastSseAt = Date.now(); });
+      // Fallback poll only when SSE stops delivering; throttle heavily while idle to avoid
+      // exhausting Windows ephemeral ports on hosts with WFP/DLP loopback filters.
       setInterval(async () => {
-        if (Date.now() - lastSseAt < 2200) return;
+        const now = Date.now();
+        if (now - lastSseAt < 10000) return;
+        const active = lastState && (lastState.status === "running" || lastState.status === "confirming");
+        const minGap = active ? 2500 : 15000;
+        if (now - lastFallbackPollAt < minGap) return;
+        lastFallbackPollAt = now;
         try {
           const res = await fetch(`${bridgeURL}/api/state`, { cache: "no-store" });
           if (res.ok) { lastState = await res.json(); refresh(); }
         } catch {}
-      }, 1500);
+      }, 2500);
     })();
   </script>
 </body>

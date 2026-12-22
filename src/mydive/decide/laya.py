@@ -35,7 +35,22 @@ class LayaDecider:
 
     def _get_router(self):
         if self._router is None:
-            from laya import Router
+            try:
+                from laya import Router
+            except ImportError:
+                import sys
+                from pathlib import Path
+
+                venv_dir = Path.home() / ".mydive" / "laya-venv"
+                candidates = (
+                    [venv_dir / "Lib" / "site-packages"]
+                    if sys.platform == "win32"
+                    else list((venv_dir / "lib").glob("python*/site-packages"))
+                )
+                for sp in candidates:
+                    if sp.is_dir() and str(sp) not in sys.path:
+                        sys.path.append(str(sp))
+                from laya import Router
 
             self._router = Router(preload=True)
         return self._router

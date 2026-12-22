@@ -520,19 +520,33 @@ metaReady.then(({ bridgeURL, shortcut, voiceShortcut, stopShortcut }) => {
     lastSseAt = Date.now();
     render(JSON.parse(e.data));
   };
+  es.addEventListener("ping", () => {
+    lastSseAt = Date.now();
+  });
   es.onerror = () => {
-    if (Date.now() - lastSseAt < 4000) return;
+    if (Date.now() - lastSseAt < 8000) return;
     connected = false;
     syncRun();
     $("statusLabel").textContent = "重连中";
     $("statusDot").className = "dot hold";
   };
-  // Safety fallback poll when a local firewall/WFP driver drops subsequent SSE chunks.
-  setInterval(async () => {
-    if (Date.now() - lastSseAt < 2200) return;
+  const pollStateOnce = async () => {
     try {
       const res = await fetch(`${bridgeURL}/api/state`, { cache: "no-store" });
       if (res.ok) render(await res.json());
     } catch {}
-  }, 1500);
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && Date.now() - lastSseAt >= 6000) pollStateOnce();
+  });
+  window.addEventListener("focus", () => {
+    if (Date.now() - lastSseAt >= 6000) pollStateOnce();
+  });
+  // Safety fallback poll when a local firewall/WFP driver drops subsequent SSE chunks.
+  // Skip while hidden so Windows WFP drivers never exhaust ephemeral TCP ports during idle.
+  setInterval(async () => {
+    if (document.hidden) return;
+    if (Date.now() - lastSseAt < 10000) return;
+    await pollStateOnce();
+  }, 3000);
 });

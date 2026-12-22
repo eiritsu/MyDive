@@ -214,6 +214,7 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
             host=host,
             port=port,
             stateless_http=http,
+            json_response=http,
             lifespan=None if http else lifespan,
         )
 
@@ -445,7 +446,13 @@ def run(http, *, mode: str | None = None):
                         extra["transport_security"] = TransportSecuritySettings(enable_dns_rebinding_protection=False)
                     except Exception:
                         pass
-                await srv.run_streamable_http_async(host=host, port=int(port), stateless_http=True, **extra)
+                await srv.run_streamable_http_async(
+                    host=host,
+                    port=int(port),
+                    stateless_http=True,
+                    json_response=True,
+                    **extra,
+                )
             else:
                 await srv.run_streamable_http_async()
         finally:

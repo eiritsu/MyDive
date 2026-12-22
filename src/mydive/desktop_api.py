@@ -357,6 +357,71 @@ def _preflight(live: bool) -> None:
         raise ValueError(f"请在 macOS 系统设置的“隐私与安全性”中为 MyDive 开启{'、'.join(missing)}权限，并重启 MyDive。")
 
 
+def _laya_venv_paths() -> tuple[Path, Path, Path]:
+    venv_dir = Path.home() / ".mydive" / "laya-venv"
+    if sys.platform == "win32":
+        return venv_dir, venv_dir / "Scripts" / "python.exe", venv_dir / "Scripts" / "laya-serve.exe"
+    return venv_dir, venv_dir / "bin" / "python", venv_dir / "bin" / "laya-serve"
+
+
+def _find_laya_serve() -> str | None:
+    import shutil
+
+    _, _, venv_serve = _laya_venv_paths()
+    if venv_serve.is_file():
+        return str(venv_serve)
+    bin_dir = Path(sys.executable).parent
+    candidates = (
+        [bin_dir / "laya-serve.exe", bin_dir / "Scripts" / "laya-serve.exe"]
+        if sys.platform == "win32"
+        else [bin_dir / "laya-serve"]
+    )
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return shutil.which("laya-serve")
+
+
+def _find_uv_binary() -> str | None:
+    import shutil
+
+    found = shutil.which("uv")
+    if found:
+        return found
+    home = Path.home()
+    names = ["uv.exe"] if sys.platform == "win32" else ["uv"]
+    for base in (home / ".local" / "bin", home / ".cargo" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
+        for name in names:
+            p = base / name
+            if p.is_file():
+                return str(p)
+    return None
+
+
+def _clean_subprocess_env() -> dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("PYTHON", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"))
+    }
+
+
+def _laya_installed() -> bool:
+    import importlib.util
+
+    if _find_laya_serve():
+        return True
+    venv_dir, _, _ = _laya_venv_paths()
+    if sys.platform == "win32":
+        if (venv_dir / "Lib" / "site-packages" / "laya").exists():
+            return True
+    else:
+        for sp in (venv_dir / "lib").glob("python*/site-packages/laya"):
+            if sp.exists():
+                return True
+    return importlib.util.find_spec("laya") is not None
+
+
 class DesktopRuntime:
     def __init__(self) -> None:
         self.lock = threading.RLock()
@@ -758,18 +823,18 @@ class DesktopRuntime:
             return True
 
     def laya_status(self) -> dict[str, Any]:
-        import importlib.util
         import urllib.request
 
         settings = load_settings()
         url = str(settings.get("laya_url") or "http://127.0.0.1:8000/v1").strip().rstrip("/")
-        installed = importlib.util.find_spec("laya") is not None
+        installed = _laya_installed()
         running = False
         if url not in ("local", "inprocess"):
             health_root = url[:-3] if url.endswith("/v1") else url
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             for probe in (f"{health_root}/health", f"{url}/health"):
                 try:
-                    with urllib.request.urlopen(probe, timeout=0.8) as r:
+                    with opener.open(probe, timeout=0.8) as r:
                         if r.status < 500:
                             running = True
                             break
@@ -788,24 +853,93 @@ class DesktopRuntime:
         }
 
     def start_laya_install(self) -> dict[str, Any]:
-        import shutil
         import subprocess
 
         with self.lock:
             if self.laya_install.get("status") == "installing":
                 return dict(self.laya_install)
-            self.laya_install = {"status": "installing", "note": "正在安装 laya[serve]（首次含 PyTorch 约需几分钟）…", "error": ""}
+            self.laya_install = {
+                "status": "installing",
+                "note": "正在准备独立虚拟环境 ~/.mydive/laya-venv…",
+                "error": "",
+            }
+
+        def _set_note(msg: str) -> None:
+            with self.lock:
+                if self.laya_install.get("status") == "installing":
+                    self.laya_install["note"] = msg
 
         def worker() -> None:
             try:
-                uv_bin = shutil.which("uv")
-                if uv_bin:
-                    cmd = [uv_bin, "pip", "install", "--python", sys.executable, "laya[serve]"]
-                else:
-                    cmd = [sys.executable, "-m", "pip", "install", "laya[serve]"]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-                if proc.returncode != 0:
-                    raise RuntimeError((proc.stderr or proc.stdout or "pip install failed").strip()[-300:])
+                venv_dir, venv_python, _ = _laya_venv_paths()
+                venv_dir.parent.mkdir(parents=True, exist_ok=True)
+                env = _clean_subprocess_env()
+                win_kw = self._win_no_window()
+                uv_bin = _find_uv_binary()
+
+                if not venv_python.is_file():
+                    if uv_bin:
+                        init_cmd = [uv_bin, "venv", "--python", sys.executable, str(venv_dir)]
+                    else:
+                        init_cmd = [sys.executable, "-m", "venv", str(venv_dir)]
+                    p_venv = subprocess.run(init_cmd, capture_output=True, text=True, timeout=180, env=env, **win_kw)
+                    if p_venv.returncode != 0 or not venv_python.is_file():
+                        raise RuntimeError((p_venv.stderr or p_venv.stdout or "创建虚拟环境失败").strip()[-300:])
+
+                if not uv_bin:
+                    # Ensure pip is available inside the dedicated venv (bundled runtime strips site-packages pip
+                    # but ships stdlib ensurepip).
+                    p_pip_chk = subprocess.run(
+                        [str(venv_python), "-m", "pip", "--version"],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        env=env,
+                        **win_kw,
+                    )
+                    if p_pip_chk.returncode != 0:
+                        _set_note("正在初始化内置 pip（ensurepip）…")
+                        p_ep = subprocess.run(
+                            [str(venv_python), "-m", "ensurepip", "--upgrade"],
+                            capture_output=True,
+                            text=True,
+                            timeout=180,
+                            env=env,
+                            **win_kw,
+                        )
+                        if p_ep.returncode != 0:
+                            raise RuntimeError((p_ep.stderr or p_ep.stdout or "ensurepip 初始化失败").strip()[-300:])
+
+                _set_note("正在安装 laya[serve]（首次含 PyTorch 约需几分钟）…")
+                indexes = [
+                    "https://pypi.tuna.tsinghua.edu.cn/simple",
+                    "https://mirrors.aliyun.com/pypi/simple/",
+                    "https://pypi.org/simple",
+                ]
+                last_err = "pip install failed"
+                installed_ok = False
+                for idx in indexes:
+                    if uv_bin:
+                        cmd = [uv_bin, "pip", "install", "--python", str(venv_python), "--index-url", idx, "laya[serve]"]
+                    else:
+                        cmd = [
+                            str(venv_python),
+                            "-m",
+                            "pip",
+                            "install",
+                            "--disable-pip-version-check",
+                            "--no-input",
+                            "-i",
+                            idx,
+                            "laya[serve]",
+                        ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=env, **win_kw)
+                    if proc.returncode == 0:
+                        installed_ok = True
+                        break
+                    last_err = (proc.stderr or proc.stdout or last_err).strip()[-300:]
+                if not installed_ok:
+                    raise RuntimeError(last_err)
                 with self.lock:
                     self.laya_install = {"status": "done", "note": "laya[serve] 安装完成", "error": ""}
             except Exception as exc:
@@ -816,7 +950,6 @@ class DesktopRuntime:
         return dict(self.laya_install)
 
     def start_laya_server(self) -> dict[str, Any]:
-        import shutil
         import subprocess
 
         with self.lock:
@@ -827,12 +960,10 @@ class DesktopRuntime:
         parts = urlsplit(url if "://" in url else f"http://{url}")
         host = parts.hostname or "127.0.0.1"
         port = str(parts.port or 8000)
-        bin_dir = Path(sys.executable).parent
-        laya_exe = bin_dir / ("laya-serve.exe" if sys.platform == "win32" else "laya-serve")
-        exe = str(laya_exe) if laya_exe.is_file() else shutil.which("laya-serve")
+        exe = _find_laya_serve()
         if not exe:
             raise ValueError("未找到 laya-serve，请先点击「一键安装 Laya」或手动执行 pip install 'laya[serve]'。")
-        env = dict(os.environ)
+        env = _clean_subprocess_env()
         env["LAYA_HOST"] = host
         env["LAYA_PORT"] = port
         selected_model = str(settings.get("laya_model") or "").strip()
@@ -2048,7 +2179,7 @@ class DesktopRuntime:
                 orig = orig.split(marker, 1)[0].strip()
         steps = [
             s for s in (info.get("steps") or [])
-            if s and not str(s).startswith(("语义理解：", "turn ", "gate:"))
+            if s and not str(s).startswith(("语义理解：", "turn ", "gate:", "decide "))
         ][-5:]
         steps_line = f"\n上次中断前已执行：{'; '.join(steps)}" if steps else ""
         prompt = (
@@ -2157,9 +2288,27 @@ class DesktopRuntime:
         if mode == "laya":
             from .decide.laya import LayaDecider
 
+            laya_url = str(settings.get("laya_url") or "http://127.0.0.1:8000/v1").strip()
+            if laya_url in ("local", "inprocess"):
+                if not _laya_installed():
+                    return get_decider("local", cfg)
+            else:
+                import socket as _sock
+
+                parts = urlsplit(laya_url if "://" in laya_url else f"http://{laya_url}")
+                h = parts.hostname or "127.0.0.1"
+                p = parts.port or (443 if parts.scheme == "https" else 80)
+                try:
+                    with _sock.create_connection((h, p), timeout=0.25):
+                        pass
+                except OSError:
+                    # Laya HTTP server is not running; gracefully fall back to local rules
+                    # instead of failing every step with ConnectError / TimeoutError.
+                    return get_decider("local", cfg)
+
             return LayaDecider(
                 model=str(settings.get("laya_model") or "").strip(),
-                base_url=str(settings.get("laya_url") or "http://127.0.0.1:8000/v1").strip(),
+                base_url=laya_url,
                 api_key=cfg.api_key("laya"),
             )
         if mode == "systemone":
@@ -2926,10 +3075,12 @@ def make_handler(runtime: DesktopRuntime):
                     self.wfile.flush()
                     while True:
                         try:
-                            msg = q.get(timeout=15)
+                            msg = q.get(timeout=5)
                             self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
                         except queue.Empty:
-                            self.wfile.write(b": keepalive\n\n")
+                            # Emit a real SSE event so renderer EventSource refreshes lastSseAt
+                            # and avoids unnecessary fallback /api/state polling while idle.
+                            self.wfile.write(b"event: ping\ndata: {}\n\n")
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
