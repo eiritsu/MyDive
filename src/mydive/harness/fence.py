@@ -23,6 +23,7 @@ def _norm_app_token(name: str) -> str:
         s = s[:-3]
     aliases = {
         "微信": "wechat",
+        "weixin": "wechat",
         "飞书": "lark",
         "feishu": "lark",
         "钉钉": "dingtalk",

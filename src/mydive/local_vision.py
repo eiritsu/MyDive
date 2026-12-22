@@ -107,20 +107,36 @@ def frontmost_window_info(frame: Frame | None) -> dict | None:
                 bounds = (bx, by, bx + bw, by + bh)
                 break
         elif sys.platform == "win32":
+            import ctypes
+            import os as _os
+            from ctypes import wintypes
+
             win = foreground()
             pid = int(win.pid)
             bounds = tuple(float(v) for v in win.bounds)  # type: ignore[assignment]
+            owner = ""
             try:
-                import psutil  # type: ignore[import-not-found]
-
-                owner = str(psutil.Process(pid).name() or "")
+                k32 = ctypes.windll.kernel32
+                hproc = k32.OpenProcess(0x1000, False, pid)
+                if hproc:
+                    try:
+                        buf = ctypes.create_unicode_buffer(512)
+                        size = wintypes.DWORD(len(buf))
+                        if k32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                            owner = _os.path.splitext(_os.path.basename(buf.value))[0].strip()
+                    finally:
+                        k32.CloseHandle(hproc)
             except Exception:
+                owner = ""
+            if not owner:
                 try:
                     import win32gui
 
                     owner = str(win32gui.GetWindowText(win.handle) or "")
                 except Exception:
                     owner = ""
+            if owner.lower() in ("mydive", "mydive.exe"):
+                return None
     except Exception:
         return None
     if bounds is None:

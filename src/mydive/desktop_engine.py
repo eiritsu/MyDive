@@ -67,6 +67,7 @@ def _norm_owner_key(name: str | None) -> str:
         s = s[:-3]
     aliases = {
         "微信": "wechat",
+        "weixin": "wechat",
         "飞书": "lark",
         "feishu": "lark",
         "钉钉": "dingtalk",
@@ -75,6 +76,7 @@ def _norm_owner_key(name: str | None) -> str:
         "备忘录": "notes",
         "邮件": "mail",
         "msedge": "microsoftedge",
+        "edge": "microsoftedge",
         "chrome": "googlechrome",
     }
     return aliases.get(s, s)

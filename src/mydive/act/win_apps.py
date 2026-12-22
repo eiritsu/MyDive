@@ -72,15 +72,52 @@ def list_start_menu_apps() -> list[tuple[str, str]]:
     return out
 
 
+_WIN_TEXT_ALIASES: dict[str, tuple[str, ...]] = {
+    "wechat": ("微信", "wechat", "weixin"),
+    "weixin": ("微信", "wechat", "weixin"),
+    "微信": ("微信", "wechat", "weixin"),
+    "feishu": ("飞书", "feishu", "lark"),
+    "lark": ("飞书", "feishu", "lark"),
+    "飞书": ("飞书", "feishu", "lark"),
+    "dingtalk": ("钉钉", "dingtalk"),
+    "钉钉": ("钉钉", "dingtalk"),
+    "microsoftedge": ("edge", "微软浏览器", "msedge"),
+    "googlechrome": ("chrome", "谷歌浏览器"),
+    "firefox": ("firefox", "火狐"),
+    "qq": ("qq",),
+}
+
+
 def match_installed_apps_for_text(text: str) -> list[str]:
     norm_text = _norm_key(text)
+    raw_low = str(text or "").lower()
     if not norm_text:
         return []
     hits: list[str] = []
+    seen: set[str] = set()
     for stem, _ in list_start_menu_apps():
         sk = _norm_key(stem)
-        if len(sk) >= 2 and sk in norm_text:
+        matched = len(sk) >= 2 and sk in norm_text
+        if not matched and sk in _WIN_TEXT_ALIASES:
+            matched = any(alias in raw_low or alias in norm_text for alias in _WIN_TEXT_ALIASES[sk])
+        if matched and sk not in seen:
+            seen.add(sk)
             hits.append(stem)
+    # Fallback to well-known installed Windows APPS (e.g. Weixin.exe / Feishu.exe / msedge.exe)
+    # when Start Menu shortcut uses a localized or different display name.
+    if not hits:
+        for app_key in ("wechat", "lark", "dingtalk", "edge", "chrome", "firefox", "qq"):
+            aliases = _WIN_TEXT_ALIASES.get(app_key, (app_key,))
+            if any(a in raw_low or a in norm_text for a in aliases):
+                try:
+                    resolved = resolve_app(app_key)
+                    if resolved and os.path.isfile(resolved):
+                        stem = os.path.splitext(ntpath.basename(resolved))[0]
+                        if stem.lower() not in seen:
+                            seen.add(stem.lower())
+                            hits.append(stem)
+                except Exception:
+                    pass
     return hits[:6]
 
 
