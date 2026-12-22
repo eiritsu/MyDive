@@ -6,6 +6,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
@@ -349,8 +350,10 @@ def _activate_windows_app(target: str, resolved: str, timeout_s: float = 2.0) ->
                         user32.AttachThreadInput(cur_tid, fg_tid, False)
                 if user32.GetForegroundWindow() != hwnd:
                     # Fallback: brief Alt key pulse unlocks Windows Foreground Lock for SetForegroundWindow
-                    user32.keybd_event(0x12, 0, 0, 0)
-                    user32.keybd_event(0x12, 0, 2, 0)
+                    from .._win32 import OUR_TAG
+
+                    user32.keybd_event(0x12, 0, 0, OUR_TAG)
+                    user32.keybd_event(0x12, 0, 2, OUR_TAG)
                     user32.SetForegroundWindow(hwnd)
                     user32.BringWindowToTop(hwnd)
             except Exception:
