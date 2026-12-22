@@ -829,8 +829,9 @@ class DesktopRuntime:
         settings = load_settings()
         url = str(settings.get("laya_url") or "http://127.0.0.1:8000/v1").strip().rstrip("/")
         installed = _laya_installed()
-        running = False
-        if url not in ("local", "inprocess"):
+        inprocess = url.lower() in ("local", "inprocess")
+        running = installed if inprocess else False
+        if not inprocess:
             parts = urlsplit(url if "://" in url else f"http://{url}")
             h = parts.hostname or "127.0.0.1"
             p = parts.port or (443 if parts.scheme == "https" else 80)
@@ -864,21 +865,22 @@ class DesktopRuntime:
         start_error = ""
         with self.lock:
             proc = self._laya_proc
-            managed = proc is not None and proc.poll() is None
-            if proc is not None and proc.poll() is not None and not running:
+            managed = (not inprocess) and proc is not None and proc.poll() is None
+            if (not inprocess) and proc is not None and proc.poll() is not None and not running:
                 rc = proc.returncode
                 if rc not in (0, None, -15):
                     start_error = f"laya-serve 已退出（code={rc}）" + (f"：{log_tail}" if log_tail else "")
             inst = dict(self.laya_install)
         return {
             "installed": installed,
+            "inprocess": inprocess,
             "running": running,
             "managed": managed,
             "url": url,
             "model": str(settings.get("laya_model") or ""),
             "install": inst,
             "log_tail": log_tail if managed and not running else "",
-            "start_error": start_error,
+            "start_error": "" if inprocess else start_error,
         }
 
     def start_laya_install(self) -> dict[str, Any]:
@@ -986,6 +988,8 @@ class DesktopRuntime:
                 return self.laya_status()
         settings = load_settings()
         url = str(settings.get("laya_url") or "http://127.0.0.1:8000/v1").strip()
+        if url.lower() in ("local", "inprocess"):
+            raise ValueError("当前为 local 进程内直连模式，无需启动独立本地服务。")
         parts = urlsplit(url if "://" in url else f"http://{url}")
         host = parts.hostname or "127.0.0.1"
         port = str(parts.port or 8000)
@@ -2806,7 +2810,19 @@ class DesktopRuntime:
                 req = tasks.add(task_text, activate=True)
                 brain.note_task_id = req.id
                 if matched_apps:
-                    tasks.note_for(req.id, f"Matching installed apps on this computer: {', '.join(matched_apps)}")
+                    _browser_names = {"google chrome", "microsoft edge", "firefox", "safari", "brave browser", "arc"}
+                    non_browsers = [a for a in matched_apps if a.strip().lower() not in _browser_names]
+                    browsers_hit = [a for a in matched_apps if a.strip().lower() in _browser_names]
+                    if non_browsers:
+                        tasks.note_for(req.id, f"Matching installed apps on this computer: {', '.join(non_browsers)}")
+                    if browsers_hit:
+                        if intent_plan is not None and intent_plan.kind == "search_report":
+                            tasks.note_for(
+                                req.id,
+                                f"Installed browser(s): {', '.join(browsers_hit)} — use direct `browser \"open https://...\"` + `browser \"read\"` (CDP/BiDi) instead of desktop `open`.",
+                            )
+                        else:
+                            tasks.note_for(req.id, f"Matching installed apps on this computer: {', '.join(browsers_hit)}")
                 for note_line in history:
                     tasks.note_for(req.id, note_line)
                 intent_notes: list[str] = []
@@ -2855,6 +2871,10 @@ class DesktopRuntime:
             ledger = getattr(brain, "viewport_ledger", None)
             ledger_screens = int(ledger.screen_count) if ledger is not None else 0
             ledger_text = ledger.render_ledger(max_chars=7500) if ledger is not None and ledger_screens > 0 else ""
+            browser_reads = getattr(brain, "_browser_reads", None) or []
+            if browser_reads and not ledger_text:
+                ledger_text = "\n\n---\n\n".join(browser_reads[-3:])[:7500]
+                ledger_screens = max(ledger_screens, len(browser_reads[-3:]))
             if ledger_text:
                 with self.lock:
                     if self.active_tasks.get(tid) is task:

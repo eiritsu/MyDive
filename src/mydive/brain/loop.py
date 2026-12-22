@@ -478,6 +478,8 @@ class Brain:
         self.takeovers = 0
         self.task_from_partial = False
         self._done_summary: str | None = None
+        self._last_answer: str = ""
+        self._browser_reads: list[str] = []
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
@@ -1470,6 +1472,7 @@ class Brain:
         elif cmd.verb in ("answer", "el_answer"):
             self.print(f"answer: {len(cmd.args['text'])} chars")
             self.said.append(cmd.args["text"])
+            self._last_answer = str(cmd.args["text"] or "")
         elif cmd.verb == "inspect":
             self._inspect(cmd, frame)
         elif cmd.verb == "done":
@@ -2283,13 +2286,77 @@ class Brain:
             restarts=guard.restarts,
         )
         if not planning and n_cmds == 0:
-            self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
-            if parser.prose:
-                self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
+            prose_report = self._extract_prose_report("".join(text_parts))
+            if prose_report is not None:
+                self._done_summary = prose_report
+                self.print(f"model prose accepted as structured report ({len(prose_report)} chars)")
+            else:
+                self.feedback.append(
+                    "Your last reply had no valid command lines. Reply with commands only "
+                    '(e.g. browser "open https://...", browser "read", click "text", or done "### 核心结论\\n...").'
+                )
+                if parser.prose:
+                    self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
         # App-response watchers keep running into the next turn: they only
         # fill in clocks, and the loop waits for the screen to react itself.
         # The dispatcher may have stopped after the provider's last chunk.
         return n_cmds, stopped or self.killswitch.stopped
+
+    def _extract_prose_report(self, raw_text: str) -> str | None:
+        """Accept a rich, grounded Markdown report emitted as prose after real actions
+        so models that forget to wrap the final summary in `done "..."` do not spin."""
+        if self.cfg.guide or self._stopping():
+            return None
+        if not self.confirmed:
+            return None
+        has_work = any(
+            any(k in c for k in ("browser ", "fetch ", "scan_scroll", "scroll ", "press return", "click "))
+            for c in self.confirmed
+        )
+        if not has_work:
+            return None
+        body = (raw_text or "").strip()
+        if body.startswith("```markdown"):
+            body = re.sub(r"^```markdown\s*", "", body, flags=re.I)
+            body = re.sub(r"\s*```$", "", body).strip()
+        if len(body) < 120:
+            return None
+        low = body.lower()
+        for bad_tok in (
+            "xdotool",
+            "pyautogui",
+            "playwright",
+            "selenium",
+            "subprocess",
+            "computer.",
+            "```python",
+            "```bash",
+            "```sh",
+            "```powershell",
+            "```ps1",
+            "```cmd",
+            "```json",
+            "start-process",
+            "curl ",
+        ):
+            if bad_tok in low:
+                return None
+        if len(body) < 220 and re.search(
+            r"(接下来我将|下一步我|我现在需要|先打开|让我先|let me |i will |next,\s*i\b)",
+            body,
+            re.I,
+        ):
+            return None
+        has_structure = (
+            "###" in body
+            or "##" in body
+            or "\n- " in body
+            or "\n* " in body
+            or "\n1." in body
+            or "**" in body
+            or (body.count("\n") >= 2 and ("：" in body or ":" in body))
+        )
+        return body if has_structure else None
 
     def _asked(self) -> bool:
         """This turn said something and did nothing else: no action, no wait,
@@ -2336,6 +2403,10 @@ class Brain:
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
         right after our own action) triggers a `needs_replan` question."""
+        if getattr(self.decider, "text_only", False):
+            # A text-only decider (e.g. Laya) cannot inspect images=[f] to judge whether a pixel
+            # change invalidated the current plan; querying it causes repeated blind turn aborts.
+            return
         checked_seq = 0
         base = self.ring.newest()  # what the planner was shown
         while True:
@@ -2490,7 +2561,7 @@ class Brain:
             rest = parts[1:]
             bargs: dict[str, object] = {"action": act, "browser": br, "background": bool(self.cfg.background)}
             if act in ("open", "navigate", "launch") and rest:
-                bargs["url"] = rest[0]
+                bargs["url"] = " ".join(rest).replace(" ", "%20")
             elif act == "click" and rest:
                 target = " ".join(rest)
                 if target.startswith(("#", ".", "[")):
@@ -2509,11 +2580,16 @@ class Brain:
             elif act == "close" and rest:
                 bargs["tab_id"] = rest[0]
             res = await run_browser_op(bargs)
+            if act == "read" and isinstance(res, dict) and res.get("ok") and res.get("text"):
+                title = str(res.get("title") or "").strip()
+                url = str(res.get("url") or "").strip()
+                txt = str(res.get("text") or "").strip()
+                self._browser_reads.append(f"[{title}]({url})\n{txt}"[:3600])
         timing.dispatched_t = self.clock.now()
         timing.extra["verdict"] = "allow"
         brief = _json.dumps(res, ensure_ascii=False)
-        if len(brief) > 2600:
-            brief = brief[:2600] + "…"
+        if len(brief) > 4200:
+            brief = brief[:4200] + "…"
         self.confirmed.append(f"{cmd.as_written} -> {'ok' if res.get('ok') else 'err'}")
         self.feedback.append(f"Result of {cmd.as_written}: {brief}")
         self._finish_timing(timing)
@@ -2773,6 +2849,8 @@ class Brain:
     async def _run(self, task: str) -> RunResult:
         self.task = task
         self._done_summary = None
+        self._last_answer = ""
+        self._browser_reads = []
         self.extra_images = []  # zooms belong to the run that requested them
         self._prev_ocr_lines = None
         self._prev_turn_verbs = set()
@@ -2945,6 +3023,8 @@ class Brain:
                 inspect_streak = 0
             if self._done_summary is not None:
                 summary = self._done_summary
+                if self._last_answer and len(self._last_answer.strip()) > len(summary.strip()) + 20:
+                    summary = self._last_answer.strip()
                 acted = self._last_mutating_cmd is not None
                 if (self.cfg.verify_done or acted) and await self._settle():
                     # The done turn's own action changed nothing on screen

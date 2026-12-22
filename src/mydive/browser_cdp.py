@@ -14,8 +14,10 @@ import asyncio
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -24,6 +26,21 @@ from typing import Any
 
 DEFAULT_CDP_PORTS = (9222, 9223, 9333)
 DEFAULT_FIREFOX_PORT = 9229
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _ws_connect_kwargs() -> dict[str, Any]:
+    """Return kwargs for websockets.connect bypassing system proxies for loopback CDP/BiDi."""
+    import inspect
+    import websockets
+
+    kw: dict[str, Any] = {"max_size": 4 * 1024 * 1024, "open_timeout": 3.0}
+    try:
+        if "proxy" in inspect.signature(websockets.connect).parameters:
+            kw["proxy"] = None
+    except Exception:
+        pass
+    return kw
 
 
 def _cdp_ports(preferred: int | None = None) -> list[int]:
@@ -40,7 +57,7 @@ def _cdp_ports(preferred: int | None = None) -> list[int]:
 
 def _http_json(port: int, path: str, *, method: str = "GET", timeout: float = 1.2) -> Any:
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="ignore").strip()
     return json.loads(raw) if raw else {}
 
@@ -238,6 +255,8 @@ def launch_cdp_browser(port: int = 9222, *, url: str = "about:blank", prefer: st
         f"--user-data-dir={profile}",
         "--no-first-run",
         "--no-default-browser-check",
+        "--disable-fre",
+        *(["--do-not-de-elevate"] if sys.platform == "win32" else []),
         _norm_url(url),
     ])
     deadline = time.monotonic() + 5.0
@@ -253,7 +272,7 @@ async def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = No
     import websockets
 
     async with asyncio.timeout(timeout):
-        async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, open_timeout=3.0) as ws:
+        async with websockets.connect(ws_url, **_ws_connect_kwargs()) as ws:
             await ws.send(json.dumps({"id": 1, "method": method, "params": params or {}}))
             while True:
                 msg = json.loads(await ws.recv())
@@ -281,6 +300,15 @@ def _list_tabs_sync(port: int) -> list[dict[str, Any]]:
     return tabs
 
 
+def _is_internal_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return (
+        not u
+        or u == "about:blank"
+        or u.startswith(("chrome://", "edge://", "devtools://", "chrome-extension://", "brave://"))
+    )
+
+
 def _pick_tab(tabs: list[dict[str, Any]], tab_id: str | None = None) -> dict[str, Any]:
     if not tabs:
         raise RuntimeError("浏览器当前没有打开的页面标签")
@@ -288,7 +316,488 @@ def _pick_tab(tabs: list[dict[str, Any]], tab_id: str | None = None) -> dict[str
         for t in tabs:
             if t["id"] == tab_id or t["id"].startswith(tab_id):
                 return t
+    for t in tabs:
+        if not _is_internal_url(str(t.get("url") or "")):
+            return t
     return tabs[0]
+
+
+async def _wait_cdp_tab_ready(ws_url: str, fallback_url: str, fallback_title: str, *, max_wait: float = 4.5) -> tuple[str, str]:
+    """Wait briefly until the newly opened/navigated tab finishes initial DOM load."""
+    if not ws_url or fallback_url == "about:blank":
+        return fallback_url, fallback_title
+    deadline = time.monotonic() + max_wait
+    cur_url, cur_title = fallback_url, fallback_title
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.25)
+        try:
+            st = await _cdp_call(
+                ws_url,
+                "Runtime.evaluate",
+                {
+                    "expression": (
+                        "JSON.stringify({ready: document.readyState, url: location.href, "
+                        "title: document.title, len: (document.body?.innerText || '').trim().length})"
+                    ),
+                    "returnByValue": True,
+                },
+                timeout=2.5,
+            )
+            val = json.loads((st.get("result") or {}).get("value") or "{}")
+            cur_url = str(val.get("url") or cur_url)
+            cur_title = str(val.get("title") or cur_title)
+            ready = str(val.get("ready") or "")
+            body_len = int(val.get("len") or 0)
+            if (ready == "complete" and body_len >= 40) or (ready in ("interactive", "complete") and body_len >= 120):
+                return cur_url, cur_title
+        except Exception:
+            continue
+    return cur_url, cur_title
+
+
+# ------------------------------------------------------------------ Windows Native CDP Pipe (zero TCP / WFP-proof)
+
+class _WindowsCdpPipe:
+    """Chromium CDP client over Win32 anonymous pipes (`--remote-debugging-pipe`, fd 3/4).
+
+    Completely bypasses loopback TCP/WebSockets so corporate WFP/DLP network drivers
+    on Windows cannot drop CDP frames, with ~15-30ms per call and zero port conflicts.
+    """
+
+    def __init__(self, exe: str, initial_url: str = "about:blank") -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._k32 = kernel32
+        self._wintypes = wintypes
+        HANDLE_FLAG_INHERIT = 0x0001
+        FOPEN_FPIPE = 0x01 | 0x08
+
+        class SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", wintypes.LPVOID),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        class STARTUPINFOW(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+                ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+                ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD), ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+                ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE),
+            ]
+
+        class PROCESS_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD),
+            ]
+
+        kernel32.CreatePipe.argtypes = [ctypes.POINTER(wintypes.HANDLE), ctypes.POINTER(wintypes.HANDLE), ctypes.POINTER(SECURITY_ATTRIBUTES), wintypes.DWORD]
+        kernel32.CreatePipe.restype = wintypes.BOOL
+        kernel32.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
+        kernel32.SetHandleInformation.restype = wintypes.BOOL
+        kernel32.CreateProcessW.argtypes = [
+            wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.POINTER(SECURITY_ATTRIBUTES), ctypes.POINTER(SECURITY_ATTRIBUTES),
+            wintypes.BOOL, wintypes.DWORD, wintypes.LPVOID, wintypes.LPCWSTR,
+            ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+        ]
+        kernel32.CreateProcessW.restype = wintypes.BOOL
+        kernel32.WriteFile.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+        kernel32.WriteFile.restype = wintypes.BOOL
+        kernel32.ReadFile.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+        kernel32.ReadFile.restype = wintypes.BOOL
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        def _make_pipe():
+            r, w = wintypes.HANDLE(), wintypes.HANDLE()
+            sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), None, True)
+            if not kernel32.CreatePipe(ctypes.byref(r), ctypes.byref(w), ctypes.byref(sa), 0):
+                raise OSError(f"CreatePipe failed: {ctypes.get_last_error()}")
+            return r, w
+
+        in_r, in_w = _make_pipe()
+        out_r, out_w = _make_pipe()
+        kernel32.SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0)
+        kernel32.SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0)
+
+        ptr_fmt = "Q" if ctypes.sizeof(ctypes.c_void_p) == 8 else "I"
+        inv = (1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1
+        reserved = struct.pack("<I5B", 5, 0, 0, 0, FOPEN_FPIPE, FOPEN_FPIPE) + struct.pack(
+            f"<{ptr_fmt * 5}", inv, inv, inv, int(in_r.value), int(out_w.value)
+        )
+        res_arr = (ctypes.c_byte * len(reserved)).from_buffer_copy(reserved)
+
+        si = STARTUPINFOW()
+        si.cb = ctypes.sizeof(STARTUPINFOW)
+        si.cbReserved2 = len(reserved)
+        si.lpReserved2 = res_arr
+        pi = PROCESS_INFORMATION()
+
+        profile = Path.home() / ".config" / "mydive" / "cdp-pipe-profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        cmdline = subprocess.list2cmdline([
+            exe,
+            "--remote-debugging-pipe",
+            "--do-not-de-elevate",
+            f"--user-data-dir={profile}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-fre",
+            _norm_url(initial_url),
+        ])
+        ok = kernel32.CreateProcessW(
+            None, ctypes.create_unicode_buffer(cmdline), None, None, True, 0, None, None, ctypes.byref(si), ctypes.byref(pi)
+        )
+        kernel32.CloseHandle(in_r)
+        kernel32.CloseHandle(out_w)
+        if not ok:
+            kernel32.CloseHandle(in_w)
+            kernel32.CloseHandle(out_r)
+            raise OSError(f"CreateProcessW failed: {ctypes.get_last_error()}")
+
+        self._hproc = pi.hProcess
+        self._hthread = pi.hThread
+        self._in_w = in_w
+        self._out_r = out_r
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._pending: dict[int, list[Any]] = {}
+        self._sessions: dict[str, str] = {}
+        self._seq = 0
+        self._closed = False
+        self.browser_name = ""
+        self.exe = exe
+        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True, name="mydive-cdp-pipe")
+        self._reader_thread.start()
+
+        ver = self.call("Browser.getVersion", {}, timeout=6.0)
+        self.browser_name = str(ver.get("product") or "Chromium (Pipe)")
+
+    def is_alive(self) -> bool:
+        if self._closed:
+            return False
+        # WAIT_TIMEOUT (258) means process is still running.
+        return int(self._k32.WaitForSingleObject(self._hproc, 0)) == 258
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for h in (self._in_w, self._out_r, self._hthread, self._hproc):
+            try:
+                self._k32.CloseHandle(h)
+            except Exception:
+                pass
+        with self._lock:
+            for box in self._pending.values():
+                box[1].set()
+            self._pending.clear()
+
+    def _reader_loop(self) -> None:
+        import ctypes
+
+        buf = bytearray()
+        chunk = ctypes.create_string_buffer(65536)
+        nread = self._wintypes.DWORD(0)
+        while not self._closed:
+            ok = self._k32.ReadFile(self._out_r, chunk, 65536, ctypes.byref(nread), None)
+            if not ok or nread.value <= 0:
+                break
+            buf.extend(chunk.raw[: nread.value])
+            while True:
+                idx = buf.find(0)
+                if idx < 0:
+                    break
+                raw = bytes(buf[:idx])
+                del buf[: idx + 1]
+                try:
+                    msg = json.loads(raw.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                mid = msg.get("id")
+                if mid is not None:
+                    with self._lock:
+                        box = self._pending.pop(mid, None)
+                    if box is not None:
+                        box[0] = msg
+                        box[1].set()
+        self._closed = True
+        with self._lock:
+            for box in self._pending.values():
+                box[1].set()
+            self._pending.clear()
+
+    def call(self, method: str, params: dict[str, Any] | None = None, *, session_id: str | None = None, timeout: float = 8.0) -> dict[str, Any]:
+        import ctypes
+
+        if self._closed or not self.is_alive():
+            raise RuntimeError("CDP pipe browser is not running")
+        with self._lock:
+            self._seq += 1
+            mid = self._seq
+            ev = threading.Event()
+            box: list[Any] = [None, ev]
+            self._pending[mid] = box
+        payload: dict[str, Any] = {"id": mid, "method": method, "params": params or {}}
+        if session_id:
+            payload["sessionId"] = session_id
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\x00"
+        nw = self._wintypes.DWORD(0)
+        with self._write_lock:
+            ok = self._k32.WriteFile(self._in_w, data, len(data), ctypes.byref(nw), None)
+        if not ok:
+            with self._lock:
+                self._pending.pop(mid, None)
+            raise RuntimeError(f"CDP pipe write failed: {ctypes.get_last_error()}")
+        if not ev.wait(timeout):
+            with self._lock:
+                self._pending.pop(mid, None)
+            raise TimeoutError(f"CDP pipe call timeout: {method}")
+        msg = box[0]
+        if not isinstance(msg, dict):
+            raise RuntimeError("CDP pipe closed while waiting for response")
+        if "error" in msg:
+            err = msg["error"]
+            raise RuntimeError(str(err.get("message") if isinstance(err, dict) else err))
+        return msg.get("result") or {}
+
+    def list_tabs(self) -> list[dict[str, Any]]:
+        res = self.call("Target.getTargets", {}, timeout=4.0)
+        tabs: list[dict[str, Any]] = []
+        for item in res.get("targetInfos") or []:
+            if item.get("type") != "page":
+                continue
+            url = str(item.get("url") or "")
+            if url.startswith(("devtools://", "chrome-extension://")):
+                continue
+            tabs.append({
+                "id": str(item.get("targetId") or ""),
+                "title": str(item.get("title") or "")[:120],
+                "url": url[:300],
+            })
+        return tabs
+
+    def _session_for(self, target_id: str) -> str:
+        sid = self._sessions.get(target_id)
+        if sid:
+            return sid
+        res = self.call("Target.attachToTarget", {"targetId": target_id, "flatten": True}, timeout=4.0)
+        sid = str(res.get("sessionId") or "")
+        if not sid:
+            raise RuntimeError(f"Target.attachToTarget returned no sessionId for {target_id}")
+        self._sessions[target_id] = sid
+        return sid
+
+    def tab_call(self, target_id: str, method: str, params: dict[str, Any] | None = None, *, timeout: float = 8.0) -> dict[str, Any]:
+        sid = self._session_for(target_id)
+        try:
+            return self.call(method, params, session_id=sid, timeout=timeout)
+        except Exception:
+            # Session may have been detached after navigation; re-attach once.
+            self._sessions.pop(target_id, None)
+            sid = self._session_for(target_id)
+            return self.call(method, params, session_id=sid, timeout=timeout)
+
+    def wait_ready(self, target_id: str, fallback_url: str, fallback_title: str, *, max_wait: float = 4.8) -> tuple[str, str]:
+        if not target_id or fallback_url == "about:blank":
+            return fallback_url, fallback_title
+        deadline = time.monotonic() + max_wait
+        cur_url, cur_title = fallback_url, fallback_title
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            try:
+                st = self.tab_call(
+                    target_id,
+                    "Runtime.evaluate",
+                    {
+                        "expression": (
+                            "JSON.stringify({ready: document.readyState, url: location.href, "
+                            "title: document.title, len: (document.body?.innerText || '').trim().length})"
+                        ),
+                        "returnByValue": True,
+                    },
+                    timeout=2.5,
+                )
+                val = json.loads((st.get("result") or {}).get("value") or "{}")
+                cur_url = str(val.get("url") or cur_url)
+                cur_title = str(val.get("title") or cur_title)
+                ready = str(val.get("ready") or "")
+                body_len = int(val.get("len") or 0)
+                if (ready == "complete" and body_len >= 40) or (ready in ("interactive", "complete") and body_len >= 120):
+                    return cur_url, cur_title
+            except Exception:
+                continue
+        return cur_url, cur_title
+
+
+_WIN_PIPE: _WindowsCdpPipe | None = None
+_WIN_PIPE_LOCK = threading.Lock()
+
+
+def _get_win_pipe(*, create: bool = False, url: str = "about:blank", prefer: str = "") -> tuple[_WindowsCdpPipe | None, bool]:
+    """Return active `_WindowsCdpPipe` on Windows, optionally spawning one. Returns (pipe, launched_now)."""
+    global _WIN_PIPE
+    if sys.platform != "win32":
+        return None, False
+    with _WIN_PIPE_LOCK:
+        if _WIN_PIPE is not None:
+            if _WIN_PIPE.is_alive():
+                return _WIN_PIPE, False
+            _WIN_PIPE.close()
+            _WIN_PIPE = None
+        if not create:
+            return None, False
+        exe = _find_chromium_binary(prefer)
+        if not exe:
+            raise RuntimeError("未找到 Chrome / Edge / Brave 浏览器")
+        _WIN_PIPE = _WindowsCdpPipe(exe, initial_url=url)
+        return _WIN_PIPE, True
+
+
+def _win_pipe_action_sync(action: str, args: dict[str, Any], prefer_bin: str) -> dict[str, Any]:
+    tab_id = args.get("tab_id") or None
+    if action == "launch":
+        target_url = _norm_url(str(args.get("url") or "about:blank"))
+        pipe, launched = _get_win_pipe(create=True, url=target_url, prefer=prefer_bin)
+        assert pipe is not None
+        return {
+            "ok": True,
+            "browser_kind": "chromium",
+            "transport": "pipe",
+            "browser": pipe.browser_name,
+            "launched": launched,
+        }
+    if action == "tabs":
+        pipe, _ = _get_win_pipe(create=False)
+        if pipe is None:
+            return {"ok": False, "browser_kind": "chromium", "tabs": [], "error": "浏览器直连管道未启动"}
+        return {"ok": True, "browser_kind": "chromium", "transport": "pipe", "tabs": pipe.list_tabs()}
+    if action == "open":
+        target_url = _norm_url(str(args.get("url") or "about:blank"))
+        pipe, launched = _get_win_pipe(create=True, url=target_url, prefer=prefer_bin)
+        assert pipe is not None
+        if launched:
+            # Initial tab already navigated to target_url; wait for page target to appear and settle.
+            deadline = time.monotonic() + 3.0
+            tabs: list[dict[str, Any]] = []
+            while time.monotonic() < deadline:
+                tabs = pipe.list_tabs()
+                if any(not _is_internal_url(t["url"]) for t in tabs) or tabs:
+                    break
+                time.sleep(0.15)
+            tab = _pick_tab(tabs, None)
+            cur_url, cur_title = pipe.wait_ready(tab["id"], tab["url"] or target_url, tab["title"])
+            return {
+                "ok": True,
+                "browser_kind": "chromium",
+                "transport": "pipe",
+                "tab_id": tab["id"],
+                "url": cur_url,
+                "title": cur_title,
+            }
+        # Reuse existing pipe: if only a blank/internal tab exists, navigate it; else create a new tab.
+        tabs = pipe.list_tabs()
+        if len(tabs) == 1 and _is_internal_url(tabs[0]["url"]) and target_url != "about:blank":
+            tab = tabs[0]
+            pipe.tab_call(tab["id"], "Page.navigate", {"url": target_url})
+            cur_url, cur_title = pipe.wait_ready(tab["id"], target_url, tab["title"])
+            return {"ok": True, "browser_kind": "chromium", "transport": "pipe", "tab_id": tab["id"], "url": cur_url, "title": cur_title}
+        created = pipe.call("Target.createTarget", {"url": target_url}, timeout=6.0)
+        tid = str(created.get("targetId") or "")
+        if not tid:
+            raise RuntimeError("Target.createTarget failed")
+        try:
+            pipe.call("Target.activateTarget", {"targetId": tid}, timeout=3.0)
+        except Exception:
+            pass
+        cur_url, cur_title = pipe.wait_ready(tid, target_url, "")
+        return {"ok": True, "browser_kind": "chromium", "transport": "pipe", "tab_id": tid, "url": cur_url, "title": cur_title}
+    if action == "navigate":
+        target_url = _norm_url(str(args.get("url") or ""))
+        pipe, launched = _get_win_pipe(create=True, url=target_url, prefer=prefer_bin)
+        assert pipe is not None
+        tabs = pipe.list_tabs()
+        if not tabs:
+            return _win_pipe_action_sync("open", args, prefer_bin)
+        tab = _pick_tab(tabs, tab_id)
+        if not launched:
+            pipe.tab_call(tab["id"], "Page.navigate", {"url": target_url})
+        cur_url, cur_title = pipe.wait_ready(tab["id"], target_url, tab["title"])
+        return {"ok": True, "browser_kind": "chromium", "transport": "pipe", "tab_id": tab["id"], "url": cur_url, "title": cur_title}
+    if action == "close":
+        pipe, _ = _get_win_pipe(create=False)
+        if pipe is None:
+            return {"ok": False, "error": "浏览器直连管道未启动"}
+        tabs = pipe.list_tabs()
+        tab = _pick_tab(tabs, tab_id)
+        pipe.call("Target.closeTarget", {"targetId": tab["id"]}, timeout=4.0)
+        pipe._sessions.pop(tab["id"], None)
+        return {"ok": True, "browser_kind": "chromium", "transport": "pipe", "closed": tab["id"]}
+
+    pipe, _ = _get_win_pipe(create=False)
+    if pipe is None:
+        return {"ok": False, "error": "浏览器直连管道未启动，请先执行 browser \"open https://...\""}
+    tabs = pipe.list_tabs()
+    tab = _pick_tab(tabs, tab_id)
+    if action == "read":
+        res = pipe.tab_call(tab["id"], "Runtime.evaluate", {"expression": _READ_JS, "returnByValue": True}, timeout=8.0)
+        raw = (res.get("result") or {}).get("value") or "{}"
+        data = json.loads(raw) if isinstance(raw, str) else {}
+        text = str(data.get("text") or "")
+        max_chars = int(args.get("max_chars") or 3600)
+        if len(text) > max_chars:
+            text = text[:max_chars] + "…"
+        return {
+            "ok": True,
+            "browser_kind": "chromium",
+            "transport": "pipe",
+            "tab_id": tab["id"],
+            "url": str(data.get("url") or tab["url"]),
+            "title": str(data.get("title") or tab["title"]),
+            "text": text,
+            "elements": data.get("elements") or [],
+        }
+    if action == "click":
+        res = pipe.tab_call(
+            tab["id"],
+            "Runtime.evaluate",
+            {"expression": _click_js(str(args.get("selector") or ""), str(args.get("text") or "")), "returnByValue": True},
+            timeout=6.0,
+        )
+        return {"browser_kind": "chromium", "transport": "pipe", **json.loads((res.get("result") or {}).get("value") or '{"ok":false}')}
+    if action == "fill":
+        res = pipe.tab_call(
+            tab["id"],
+            "Runtime.evaluate",
+            {
+                "expression": _fill_js(
+                    str(args.get("selector") or ""),
+                    str(args.get("text") or args.get("value") or ""),
+                    bool(args.get("submit", False)),
+                ),
+                "returnByValue": True,
+            },
+            timeout=6.0,
+        )
+        return {"browser_kind": "chromium", "transport": "pipe", **json.loads((res.get("result") or {}).get("value") or '{"ok":false}')}
+    if action == "eval":
+        res = pipe.tab_call(
+            tab["id"],
+            "Runtime.evaluate",
+            {"expression": str(args.get("js") or args.get("expression") or ""), "returnByValue": True, "awaitPromise": True},
+            timeout=8.0,
+        )
+        if "exceptionDetails" in res:
+            return {"ok": False, "browser_kind": "chromium", "transport": "pipe", "error": str(res["exceptionDetails"].get("text") or "JS error")}
+        return {"ok": True, "browser_kind": "chromium", "transport": "pipe", "value": (res.get("result") or {}).get("value")}
+    return {"ok": False, "error": f"unknown browser action: {action}"}
 
 
 async def _ensure_cdp_port(preferred: int | None = None, *, auto_launch: bool = True, prefer_bin: str = "") -> int:
@@ -350,7 +859,7 @@ async def _bidi_session(port: int, fn, timeout: float = 12.0) -> Any:
 
     ws_url = f"ws://127.0.0.1:{port}/session"
     async with asyncio.timeout(timeout):
-        async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, open_timeout=3.0) as ws:
+        async with websockets.connect(ws_url, **_ws_connect_kwargs()) as ws:
             seq = 0
 
             async def send(method: str, params: dict[str, Any]) -> Any:
@@ -671,20 +1180,36 @@ async def cdp_status(preferred: int | None = None, *, browser: str = "auto") -> 
         return await _safari_action("status", {})
     if b == "firefox":
         return await _firefox_action("status", {"port": preferred})
-    port, info = await asyncio.to_thread(discover_cdp_port, preferred)
     chromium = {"available": False, "port": None, "browser": "", "tabs": []}
-    if port:
-        try:
-            tabs = await asyncio.to_thread(_list_tabs_sync, port)
-        except Exception:
-            tabs = []
-        chromium = {
-            "available": True,
-            "browser_kind": "chromium",
-            "port": port,
-            "browser": str(info.get("Browser") or ""),
-            "tabs": [{k: v for k, v in t.items() if k != "ws"} for t in tabs[:20]],
-        }
+    if sys.platform == "win32":
+        pipe, _ = await asyncio.to_thread(_get_win_pipe)
+        if pipe is not None:
+            try:
+                tabs = await asyncio.to_thread(pipe.list_tabs)
+            except Exception:
+                tabs = []
+            chromium = {
+                "available": True,
+                "browser_kind": "chromium",
+                "transport": "pipe",
+                "port": None,
+                "browser": pipe.browser_name,
+                "tabs": tabs[:20],
+            }
+    if not chromium["available"]:
+        port, info = await asyncio.to_thread(discover_cdp_port, preferred)
+        if port:
+            try:
+                tabs = await asyncio.to_thread(_list_tabs_sync, port)
+            except Exception:
+                tabs = []
+            chromium = {
+                "available": True,
+                "browser_kind": "chromium",
+                "port": port,
+                "browser": str(info.get("Browser") or ""),
+                "tabs": [{k: v for k, v in t.items() if k != "ws"} for t in tabs[:20]],
+            }
     if b in ("chrome", "edge", "chromium", "brave", "arc"):
         return chromium
     # auto: aggregate Chromium CDP + Firefox BiDi + macOS Safari
@@ -718,6 +1243,10 @@ async def _pick_auto_browser(args: dict[str, Any]) -> str:
     if explicit == "safari":
         return "safari"
     # Auto-select whichever browser engine is already live, else Chromium -> Firefox -> Safari.
+    if sys.platform == "win32":
+        pipe, _ = await asyncio.to_thread(_get_win_pipe)
+        if pipe is not None:
+            return "chromium"
     port, _ = await asyncio.to_thread(discover_cdp_port, args.get("port"))
     if port:
         return "chromium"
@@ -867,6 +1396,17 @@ async def _browser_dispatch_inner(action: str, target: str, args: dict[str, Any]
     port = args.get("port")
     tab_id = args.get("tab_id") or None
     prefer_bin = target if target in ("chrome", "edge", "brave", "arc") else ""
+    if sys.platform == "win32" and not port:
+        # On Windows, use native anonymous-pipe CDP (`--remote-debugging-pipe`, fd 3/4)
+        # by default so loopback TCP/WebSocket interception by corporate WFP/DLP drivers
+        # can never stall `read`/`click`/`fill`/`eval`.
+        pipe, _ = await asyncio.to_thread(_get_win_pipe)
+        if pipe is not None or action in ("launch", "open", "navigate"):
+            return await asyncio.to_thread(_win_pipe_action_sync, action, args, prefer_bin)
+        # If no pipe is open yet and caller ran `read`/`tabs`, fall back to any user-started TCP port if present.
+        discovered, _ = await asyncio.to_thread(discover_cdp_port, None)
+        if not discovered:
+            return await asyncio.to_thread(_win_pipe_action_sync, action, args, prefer_bin)
     if action == "launch":
         return await asyncio.to_thread(launch_cdp_browser, int(port or 9222), url=str(args.get("url") or "about:blank"), prefer=prefer_bin)
     if action == "tabs":
@@ -875,6 +1415,21 @@ async def _browser_dispatch_inner(action: str, target: str, args: dict[str, Any]
     if action == "open":
         p = await _ensure_cdp_port(port, auto_launch=True, prefer_bin=prefer_bin)
         target_url = _norm_url(str(args.get("url") or "about:blank"))
+        # If the CDP browser only has a single blank tab, navigate it directly instead of spawning a spare blank tab.
+        try:
+            existing_tabs = await asyncio.to_thread(_list_tabs_sync, p)
+        except Exception:
+            existing_tabs = []
+        if (
+            len(existing_tabs) == 1
+            and str(existing_tabs[0].get("url") or "").strip().lower() in ("about:blank", "chrome://newtab/", "edge://newtab/")
+            and existing_tabs[0].get("ws")
+            and target_url != "about:blank"
+        ):
+            tab = existing_tabs[0]
+            await _cdp_call(tab["ws"], "Page.navigate", {"url": target_url})
+            cur_url, cur_title = await _wait_cdp_tab_ready(tab["ws"], target_url, tab["title"])
+            return {"ok": True, "browser_kind": "chromium", "tab_id": tab["id"], "url": cur_url, "title": cur_title}
         q = urllib.parse.quote(target_url, safe=":/?&=%#+-_.")
         created = None
         for meth in ("PUT", "GET"):
@@ -889,17 +1444,23 @@ async def _browser_dispatch_inner(action: str, target: str, args: dict[str, Any]
             bws = str(info.get("webSocketDebuggerUrl") or "")
             res = await _cdp_call(bws, "Target.createTarget", {"url": target_url})
             tid = str(res.get("targetId") or "")
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.35)
             tabs = await asyncio.to_thread(_list_tabs_sync, p)
             tab = _pick_tab(tabs, tid)
-            return {"ok": True, "browser_kind": "chromium", "tab_id": tab["id"], "url": tab["url"], "title": tab["title"]}
-        await asyncio.sleep(0.5)
+            cur_url, cur_title = await _wait_cdp_tab_ready(tab.get("ws", ""), tab["url"], tab["title"])
+            return {"ok": True, "browser_kind": "chromium", "tab_id": tab["id"], "url": cur_url, "title": cur_title}
+        tab_ws = str(created.get("webSocketDebuggerUrl") or "")
+        cur_url, cur_title = await _wait_cdp_tab_ready(
+            tab_ws,
+            str(created.get("url") or target_url),
+            str(created.get("title") or ""),
+        )
         return {
             "ok": True,
             "browser_kind": "chromium",
             "tab_id": str(created.get("id") or ""),
-            "url": str(created.get("url") or target_url),
-            "title": str(created.get("title") or ""),
+            "url": cur_url,
+            "title": cur_title,
         }
     if action == "navigate":
         p = await _ensure_cdp_port(port, auto_launch=True, prefer_bin=prefer_bin)
@@ -909,25 +1470,12 @@ async def _browser_dispatch_inner(action: str, target: str, args: dict[str, Any]
         tab = _pick_tab(tabs, tab_id)
         target_url = _norm_url(str(args.get("url") or ""))
         await _cdp_call(tab["ws"], "Page.navigate", {"url": target_url})
-        for _ in range(8):
-            await asyncio.sleep(0.2)
-            try:
-                st = await _cdp_call(
-                    tab["ws"],
-                    "Runtime.evaluate",
-                    {"expression": "JSON.stringify({ready: document.readyState, url: location.href, title: document.title})", "returnByValue": True},
-                    timeout=3.0,
-                )
-                val = json.loads((st.get("result") or {}).get("value") or "{}")
-                if val.get("ready") in ("interactive", "complete"):
-                    return {"ok": True, "browser_kind": "chromium", "tab_id": tab["id"], "url": val.get("url", target_url), "title": val.get("title", "")}
-            except Exception:
-                continue
-        return {"ok": True, "browser_kind": "chromium", "tab_id": tab["id"], "url": target_url, "title": tab["title"]}
+        cur_url, cur_title = await _wait_cdp_tab_ready(tab["ws"], target_url, tab["title"])
+        return {"ok": True, "browser_kind": "chromium", "tab_id": tab["id"], "url": cur_url, "title": cur_title}
     if action == "close":
         p = await _ensure_cdp_port(port, auto_launch=False)
         url_close = f"http://127.0.0.1:{p}/json/close/{urllib.parse.quote(str(tab_id or ''))}"
-        await asyncio.to_thread(lambda: urllib.request.urlopen(url_close, timeout=1.5).read())
+        await asyncio.to_thread(lambda: _NO_PROXY_OPENER.open(url_close, timeout=1.5).read())
         return {"ok": True, "browser_kind": "chromium", "closed": str(tab_id or "")}
 
     p = await _ensure_cdp_port(port, auto_launch=False)

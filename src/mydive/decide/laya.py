@@ -10,6 +10,7 @@ Supports two local deployment paths:
 from __future__ import annotations
 
 import asyncio
+import threading
 from time import perf_counter
 
 from ..providers._http import client
@@ -19,6 +20,9 @@ from .structured import levels, validate
 
 DEFAULT_MODEL = ""
 DEFAULT_URL = "http://127.0.0.1:8000/v1"
+
+_SHARED_ROUTER = None
+_SHARED_ROUTER_LOCK = threading.Lock()
 
 
 class LayaDecider:
@@ -34,31 +38,37 @@ class LayaDecider:
         self._router = None
 
     def _get_router(self):
-        if self._router is None:
-            try:
-                from laya import Router
-            except ImportError:
-                import sys
-                from pathlib import Path
+        global _SHARED_ROUTER
+        if self._router is not None:
+            return self._router
+        with _SHARED_ROUTER_LOCK:
+            if _SHARED_ROUTER is None:
+                try:
+                    from laya import Router
+                except ImportError:
+                    import sys
+                    from pathlib import Path
 
-                venv_dir = Path.home() / ".mydive" / "laya-venv"
-                candidates = (
-                    [venv_dir / "Lib" / "site-packages"]
-                    if sys.platform == "win32"
-                    else list((venv_dir / "lib").glob("python*/site-packages"))
-                )
-                for sp in candidates:
-                    if sp.is_dir() and str(sp) not in sys.path:
-                        sys.path.append(str(sp))
-                from laya import Router
+                    venv_dir = Path.home() / ".mydive" / "laya-venv"
+                    candidates = (
+                        [venv_dir / "Lib" / "site-packages"]
+                        if sys.platform == "win32"
+                        else list((venv_dir / "lib").glob("python*/site-packages"))
+                    )
+                    for sp in candidates:
+                        if sp.is_dir() and str(sp) not in sys.path:
+                            sys.path.append(str(sp))
+                    from laya import Router
 
-            self._router = Router(preload=True)
+                # Lazy-load only the requested checkpoint on demand instead of preloading all repos.
+                _SHARED_ROUTER = Router(preload=False, default=self.model or "multilingual")
+            self._router = _SHARED_ROUTER
         return self._router
 
     def _predict_local(self, questions, text: str, start: float) -> list[Answer]:
         router = self._get_router()
         q_map = systemone_questions(questions)
-        raw = router.predict(text or "", q_map, model=self.model or None)
+        raw = router.predict(text or "", q_map, model=self.model or "multilingual")
         reply = raw if isinstance(raw, dict) and "answers" in raw else {"answers": raw}
         try:
             return systemone_answers(questions, reply, self.name, start)

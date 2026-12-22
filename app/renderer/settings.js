@@ -557,17 +557,20 @@ function renderControl() {
     const ls = layaState;
     const inst = ls?.install || {};
     const installing = inst.status === "installing";
-    const starting = Boolean(ls?.managed && !ls?.running);
+    const inprocess = Boolean(ls?.inprocess);
+    const starting = Boolean(!inprocess && ls?.managed && !ls?.running);
     const statusText = !ls
       ? "检测中…"
-      : ls.running
-        ? "本地 laya-serve 运行中"
-        : starting
-          ? "服务启动中（加载权重）…"
-          : ls.installed
-            ? "已安装 laya，服务未启动"
-            : "本机尚未安装 laya[serve]";
-    const pillCls = ls?.running ? "ok" : (ls?.installed || starting) ? "warn" : "";
+      : inprocess && ls.installed
+        ? "进程内直连就绪（免启动服务）"
+        : ls.running
+          ? "本地 laya-serve 运行中"
+          : starting
+            ? "服务启动中（加载权重）…"
+            : ls.installed
+              ? "已安装 laya，服务未启动"
+              : "本机尚未安装 laya[serve]";
+    const pillCls = (ls?.running || (inprocess && ls?.installed)) ? "ok" : (ls?.installed || starting) ? "warn" : "";
     layaBlock = `
       <div class="row stack">
         <div class="row-head">
@@ -577,14 +580,16 @@ function renderControl() {
         <div class="row-sub" id="layaMsg">${esc(
           installing
             ? inst.note
-            : starting
-              ? (ls?.log_tail || "laya-serve 进程已拉起，首次启动会从镜像下载/加载模型权重，请稍候…")
-              : (ls?.start_error || inst.error || "非自回归 System-1 决策模型，单次评估约 30ms；服务地址填 local 可走进程内直连。")
+            : inprocess && ls?.installed
+              ? "已启用 local 进程内直连，任务执行时直接调用 ~/.mydive/laya-venv 推理（无需启动独立服务）。"
+              : starting
+                ? (ls?.log_tail || "laya-serve 进程已拉起，首次启动会从镜像下载/加载模型权重，请稍候…")
+                : (ls?.start_error || inst.error || "非自回归 System-1 决策模型，单次评估约 30ms；服务地址填 local 可走进程内直连。")
         )}</div>
         <div class="row-actions">
           ${!ls?.installed ? `<button class="btn btn-sm btn-primary" id="btnLayaInstall" ${installing ? "disabled" : ""}>${installing ? "安装中…" : "一键安装 Laya"}</button>` : ""}
-          ${ls?.installed && !ls?.running && !starting ? `<button class="btn btn-sm btn-primary" id="btnLayaStart">启动本地服务</button>` : ""}
-          ${ls?.managed ? `<button class="btn btn-sm btn-danger" id="btnLayaStop">停止服务</button>` : ""}
+          ${ls?.installed && !inprocess && !ls?.running && !starting ? `<button class="btn btn-sm btn-primary" id="btnLayaStart">启动本地服务</button>` : ""}
+          ${ls?.managed && !inprocess ? `<button class="btn btn-sm btn-danger" id="btnLayaStop">停止服务</button>` : ""}
           <button class="btn btn-sm" id="btnLayaRefresh">刷新状态</button>
         </div>
       </div>

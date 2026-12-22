@@ -284,6 +284,38 @@ def _options(verb: str, opts: list[str]) -> dict[str, Any] | Bad:
     return out
 
 
+def _recover_inner_quoted_tokens(verb: str, rest: str) -> list[str] | None:
+    """Recover `answer "..."` / `card X Y "..."` when inner quotes (e.g. Chinese “” -> "")
+    were left unescaped inside the quoted body, splitting normal tokenization."""
+    if verb not in ("answer", "card"):
+        return None
+    s = rest.strip()
+    if verb == "answer" and s.startswith(":"):
+        s = s[1:].strip()
+    prefix: list[str] = []
+    m_el = re.match(r"^(#\d{1,6})(?:[\s,]+|$)", s)
+    if m_el:
+        prefix.append(m_el.group(1))
+        s = s[m_el.end() :].strip()
+    else:
+        m_xy = re.match(r"^(-?\d+(?:\.\d+)?)[\s,]+(-?\d+(?:\.\d+)?)(?:[\s,]+|$)", s)
+        if m_xy:
+            prefix.extend([m_xy.group(1), m_xy.group(2)])
+            s = s[m_xy.end() :].strip()
+    if len(s) < 2 or s[0] not in "\"'":
+        return None
+    q = s[0]
+    last_q = s.rfind(q)
+    if last_q <= 0:
+        return None
+    quoted_body = s[: last_q + 1]
+    tail = s[last_q + 1 :].strip()
+    tail_toks = [t for t in re.split(r"[\s,]+", tail) if t] if tail else []
+    if tail_toks and isinstance(_options(verb, tail_toks), Bad):
+        return None
+    return [*prefix, quoted_body, *tail_toks]
+
+
 def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds, size, elements, command_cls):
     """One draw line, or None for prose ("Label the field", "Step 1: open it").
 
@@ -301,7 +333,11 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
         return command_cls("clear", {}, "clear", index, source=raw if raw != "clear" else None) if not rest else None
     toks = tokens(rest)
     if isinstance(toks, Bad):
-        return bad(toks.reason)
+        recovered = _recover_inner_quoted_tokens(verb, rest)
+        if recovered is not None:
+            toks = recovered
+        else:
+            return bad(toks.reason)
     if verb == "answer" and toks and toks[0].startswith(":"):
         toks[0] = toks[0][1:]
         if not toks[0]:
@@ -349,6 +385,17 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
             return bad(f"{verb} takes no text")
         i += 1
     opts = _options(verb, toks[i:])
+    if isinstance(opts, Bad):
+        recovered = _recover_inner_quoted_tokens(verb, rest)
+        if recovered is not None:
+            # Locate the quoted body token directly.
+            q_idx = next((idx for idx, t in enumerate(recovered) if _quoted(t)), -1)
+            if q_idx >= 0:
+                rec_text = _text(recovered[q_idx], verb)
+                rec_opts = _options(verb, recovered[q_idx + 1 :])
+                if not isinstance(rec_text, Bad) and not isinstance(rec_opts, Bad):
+                    text = rec_text
+                    opts = rec_opts
     if isinstance(opts, Bad):
         return bad(opts.reason)
     if verb in NEEDS_TEXT and text is None:

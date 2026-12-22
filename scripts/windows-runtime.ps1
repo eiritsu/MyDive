@@ -5,7 +5,7 @@ Assert-WindowsX64
 if (@(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'mydive-*-py3-none-any.whl').Count -ne 1) {
     throw 'Run the copy in the installed MyDive resources directory.'
 }
-$venv = Join-Path $env:LOCALAPPDATA 'MyDiveRuntime\0.3.0-rt.5'
+$venv = Join-Path $env:LOCALAPPDATA 'MyDiveRuntime\0.3.1-rt.1'
 $config = Join-Path $env:USERPROFILE '.config\mydive\runtime.json'
 if (-not $Apply) {
     Write-Host "Preview only. Re-run with -Apply to install in $venv and update $config."

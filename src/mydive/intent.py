@@ -66,6 +66,23 @@ class IntentPlan:
 
 
 _CHAT_APP_RE = re.compile(r"(微信|wechat|飞书|lark|feishu|钉钉|dingtalk|slack|聊天|消息|群聊|对话)", re.I)
+_WEB_BROWSER_RE = re.compile(
+    r"(浏览器|chrome|edge|firefox|safari|google|谷歌|bing|必应|百度|baidu|网址|网页|网站|https?://|www\.)",
+    re.I,
+)
+
+
+def _detect_named_browser(raw: str) -> str:
+    low = (raw or "").lower()
+    if "chrome" in low or "谷歌浏览器" in low:
+        return "chrome"
+    if "edge" in low:
+        return "edge"
+    if "firefox" in low or "火狐" in low:
+        return "firefox"
+    if "safari" in low:
+        return "safari"
+    return ""
 _SPECIFIC_TARGET_RE = re.compile(
     r"(群聊|群里|和|与|给|找|进入|打开|点开)[\"“'「]?([\u4e00-\u9fa5A-Za-z0-9_·\-]{2,20})[\"”'」]?(群|的聊天|聊天|消息)?",
     re.I,
@@ -134,22 +151,33 @@ def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, s
                 scroll_subgoal,
                 "整理清晰要点回报用户（发送人、时间、核心内容）",
             ],
-            deliverable=f"确认右侧聊天顶部标题为{target_label}后再输出今天可见的消息要点（截至 {now_hhmm}）；严禁把其他会话内容误报给用户。",
+            deliverable=f"确认右侧聊天顶部标题为{target_label}后再输出结构化 Markdown 摘要（### 核心结论 + ### 关键明细，列出发送人、时间与要点，截至 {now_hhmm}）；严禁把其他会话内容误报给用户。",
             needs_content_report=True,
             follow_up_hint="" if source == "mcp" else "如需翻看更早记录或代为回复，请告诉我。",
             source_llm=False,
         )
     if has_search:
+        named_br = _detect_named_browser(raw)
+        is_web_search = bool(_WEB_BROWSER_RE.search(raw)) or not is_chat_task
+        if is_web_search:
+            br_prefix = f"{named_br} " if named_br else ""
+            subgoals = [
+                f"直接走浏览器 CDP/BiDi 直连通道打开检索页（如 browser \"{br_prefix}open https://www.google.com/search?q=关键词\"），不要先调用桌面 open 启动非 CDP 窗口再慢速点击",
+                "使用 browser \"read\" 直接提取搜索结果页正文与关键条目（必要时可继续 browser \"open <链接>\" + browser \"read\" 补全详情）",
+                "基于真实读取到的页面内容，按结构化 Markdown（### 核心结论、### 关键明细含时间/来源/要点、### 补充说明）向用户汇报",
+            ]
+        else:
+            subgoals = [
+                f"打开或切换到目标应用{apps_hint}并执行检索",
+                "等待结果页完整加载，读取关键条目、数据、原因与结论",
+                "向用户输出基于页面真实内容的结构化 Markdown 摘要",
+            ]
         return IntentPlan(
             raw_task=raw,
             kind="search_report",
-            core_goal=f"完成检索并提炼关键结果：{raw}",
-            subgoals=[
-                f"打开或切换到目标浏览器/应用{apps_hint}并执行检索",
-                "等待结果页完整加载，读取关键条目、数据、原因与结论",
-                "向用户输出基于页面真实内容的结构化摘要",
-            ],
-            deliverable="停留在结果页，并基于实际看到的内容提炼核心事实与要点（禁止仅回复「已搜索」）。",
+            core_goal=f"完成检索并输出结构化关键结果：{raw}",
+            subgoals=subgoals,
+            deliverable="停留在结果页，并基于实际看到的内容输出结构化 Markdown 摘要（包含 ### 核心结论、### 关键明细 分点/表格含时间与来源、### 补充说明；禁止仅回复「已搜索」或大段无排版纯文本）。",
             needs_content_report=True,
             follow_up_hint="" if source == "mcp" else "如需打开具体链接或继续深入检索，可随时告诉我。",
             source_llm=False,
@@ -374,13 +402,24 @@ def format_intent_notes(plan: IntentPlan, *, source: str = "desktop") -> list[st
         notes.append(f"Derived subgoals: {steps}")
     if plan.deliverable:
         notes.append(f"Deliverable / acceptance criteria: {plan.deliverable}")
+    if plan.kind == "search_report" and (_WEB_BROWSER_RE.search(plan.raw_task) or not _CHAT_APP_RE.search(plan.raw_task)):
+        named_br = _detect_named_browser(plan.raw_task)
+        br_prefix = f"{named_br} " if named_br else ""
+        notes.append(
+            f'FAST WEB LANE (CDP/BiDi): Start directly with `browser "{br_prefix}open https://..."` '
+            f'followed by `browser "read"` (you may emit both lines in turn 1, e.g. Google search URL '
+            f'https://www.google.com/search?q=...). Do NOT call desktop `open "Google Chrome"` / `open "Microsoft Edge"` '
+            f'first — that opens a non-CDP window and slows execution by 5-10x!'
+        )
     if plan.needs_content_report:
         notes.append(
             "IMPORTANT: Do NOT finish with a bare '已打开/已查看/已搜索' summary. "
-            "Read the actual visible screen/OCR content and write concrete extracted findings in answer/done."
+            "Read the actual visible screen/browser content and format your final report in clean structured Markdown "
+            "(using \\n for newlines inside done/answer, and 「」 instead of inner unescaped double quotes): "
+            "### 核心结论 (1-2 sentence overview) -> ### 关键明细 (bullet list `- **主题**：要点（时间/来源）` or Markdown table) -> optional ### 补充说明."
         )
     if source == "mcp":
-        notes.append("Caller is an external MCP agent host: return concise, factual, structured findings with no small talk.")
+        notes.append("Caller is an external MCP agent host: return concise, factual, structured Markdown findings with no small talk.")
     return notes
 
 
@@ -417,19 +456,21 @@ def needs_post_synthesis(
 
 _SYNTHESIS_SYSTEM_DESKTOP = """你是 MyDive 桌面助手的「结果提炼与语义交付大脑」。
 手脚刚刚替用户执行完桌面操作，下面会给你：用户原始请求、语义理解目标、操作期间自动录制并按时间/滚动顺序拼接的【多屏精准本机 OCR 账本】（`[L]`/`[C]`/`[R]` 表示在当前窗口内的左/中/右位置）以及代表性高清截屏。
-请严格基于多屏账本与截屏里的**真实可见证据**，向用户交付完整、准确的结果：
+请严格基于多屏账本与截屏里的**真实可见证据**，向用户交付完整、准确、**结构化 Markdown 排版**的结果：
 1. **以多屏精准 OCR 账本的原文、时间戳和昵称为最高事实准绳**：执行器的初步回报可能来自低清视觉记忆（可能漏掉滚出屏幕的消息、记串时间或看错汉字），请以多屏 OCR 账本和高清截屏为准完整补全并纠正，**严禁编造**账本与截屏中不存在的内容。
 2. **核对标题严防张冠李戴**：核对当前查看的窗口/会话标题是否与目标一致；不匹配则明确指出。
-3. **跨屏内容按顺序完整整理**：聊天/消息/邮件/长文档类任务按时间先后或自上而下完整列出核心条目（含可见时间、发送者/区块、原文要点、图片/卡片标注；右侧气泡 `[R]` 若无昵称通常为用户本人发出，可注明“自己/右侧气泡”，切勿把左侧会话列表 `[L]` 混入右侧正文），**不要原文照抄密码、密钥或验证码**。
-4. 搜索/调研类任务：直接提炼核心结论、编号/时间/原因等关键事实，分点列出。
-5. 语言简洁自然（中文为主，除非用户使用其他语言），结尾可附带 1 句自然跟进建议。"""
+3. **强制结构化 Markdown 输出**（严禁输出无分行的纯文本大段落）：
+   - `### 核心结论`：1–2 句直给核心发现/状态。
+   - `### 关键明细`：使用清晰的无序列表（`- **时间 / 发送人或来源**：关键内容`）或 Markdown 表格（如新闻/对比/清单类）按顺序完整列出核心条目，保留可见时间、出处、编号与关键数据；聊天记录中右侧气泡 `[R]` 若无昵称请注明“自己/右侧气泡”，切勿把左侧会话列表 `[L]` 混入右侧正文；**不要原文照抄密码、密钥或验证码**。
+   - `### 补充说明`（可选）：如有缺失、需验证项或 1 句自然跟进建议，放在末尾。
+4. 语言简洁自然（中文为主，除非用户使用其他语言）。"""
 
 _SYNTHESIS_SYSTEM_MCP = """You are MyDive's result synthesis layer returning structured, high-accuracy desktop findings to an external MCP agent host.
 You receive: the user's request, the executor's preliminary summary, the **automatically stitched Multi-Screen On-Device OCR Ledger** (captured across every visited/scrolled screen in chronological order, where `[L]`/`[C]`/`[R]` indicates horizontal band inside the active window), and representative high-res keyframes.
 1. **Treat the stitched Multi-Screen OCR Ledger and keyframes as the authoritative ground truth**: the executor's preliminary summary may come from low-resolution realtime vision (which can drop earlier scrolled screens, misread timestamps, or typo CJK names). Reconcile, correct, and include ALL concrete observable items across all captured screens without omission.
 2. Verify active window/chat header title: if the requested target does not match the active header, explicitly report the mismatch.
 3. Preserve exact visible timestamps, sender labels (note right-aligned `[R]` self messages clearly rather than confusing `[L]` sidebar items with main content), key text, and image/card annotations. NEVER hallucinate unseen content, and NEVER output passwords, tokens, or secrets.
-4. Keep the response concise, factual, chronologically ordered, and well-structured. Do NOT include conversational greetings or follow-up questions."""
+4. **Always format in clean structured Markdown** (never an unformatted single paragraph): use `### 核心结论` (or `### Summary`), `### 关键明细` (bullet list or Markdown table with timestamps/sources/facts), and optional `### 补充说明` for caveats/mismatches. Do NOT include conversational greetings or follow-up questions."""
 
 
 def _run_local_ocr_lines(frame: Frame) -> list[str]:
