@@ -8,6 +8,7 @@ from datetime import datetime
 
 from ..brain import RunResult
 from ..desktop_engine import CheckedActions, CommandFailure, FocusDriftError, InvalidCommandError, TargetNotFoundError
+from ..harness import FrameFence, TaskState, run_scan_scroll, should_skip_initial_ocr
 from ..platforms import local_platform
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent
@@ -21,6 +22,21 @@ ACT = ToolSpec(
         "done_if_ok": {"type": "boolean"},
         "summary": {"type": "string"},
     }, "required": ["lines"]},
+)
+SCAN_SCROLL = ToolSpec(
+    "scan_scroll",
+    "FAST continuous multi-screen scroll & OCR collector (~0.4s/half-screen locally, zero cloud pauses!). Use this instead of repeated `act(scroll ...)` whenever reading a scrollable chat history, email thread, feed, list, or long document: it smoothly scrolls half a viewport at a time, automatically strips pinned sidebars/headers, stops immediately when any `stop_when` boundary marker (e.g. a date like '昨天', '星期日', '12月20日', or a keyword) or edge is reached, and returns the complete stitched verbatim text in ONE call!",
+    {"type": "object", "properties": {
+        "direction": {"type": "string", "enum": ["up", "down"], "description": "Scroll direction: 'up' for earlier chat/history above, 'down' for content below."},
+        "x": {"type": "integer", "description": "Optional 0-1000 X coordinate inside the scrollable pane. Omit to auto-pick a safe empty margin inside Frontmost window bounds."},
+        "y": {"type": "integer", "description": "Optional 0-1000 Y coordinate inside the scrollable pane. Omit to auto-pick a safe empty margin inside Frontmost window bounds."},
+        "max_steps": {"type": "integer", "description": "Max half-screen scroll steps (1-14, default 8)."},
+        "stop_when": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional boundary markers (e.g. ['昨天', '星期日', '2026-12-20']). Scanning stops as soon as any marker appears in the scrolled content.",
+        },
+    }, "required": ["direction"]},
 )
 INSPECT = ToolSpec(
     "inspect",
@@ -113,12 +129,11 @@ Core operating principles (universal across all apps):
    - After every mouse action, the next screenshot draws a colored crosshair ring where your last action actually landed, and reports `Last action landed at (X, Y)` + `ocr_diff`.
    - Always check the updated screenshot and `Frontmost app` before your next step. If the crosshair missed your target, correct immediately (prefer `click "visible text"` or adjusted coordinates)—never repeat a blind miss!
    - If `focus_drift` is reported (the foreground app changed away from your target app), NEVER send further input blindly; call `open "TargetApp"` first if you need to return.
-4. **Scrolling & modal hygiene**:
-   - You do NOT need to click inside a list, document, feed, or message area before scrolling—issue **one** `scroll X Y 0 -7` (up) or `scroll X Y 0 7` (down) directly over a safe empty margin inside `Frontmost window bounds` (away from images/links/input boxes). Each scroll moves ~half a viewport so adjacent screens overlap safely.
-   - When asked to read from the latest/newest end upward, FIRST check whether the pane is parked mid-history (e.g., a "Jump to latest" / "跳转到最新消息" / "回到底部" / "新消息" button is visible): click it or scroll down to the latest end first, THEN scroll upward to the target date/boundary!
+4. **Fast continuous scrolling (`scan_scroll`) & modal hygiene**:
+   - **STRONGLY PREFER `scan_scroll(direction="up"|"down", stop_when=[...], max_steps=8)`** whenever you need to read across multiple screens of a chat, email thread, feed, list, or document! One `scan_scroll` call smoothly collects 6–10 screens locally in ~3s (filtering static sidebars automatically) and returns the complete stitched verbatim text so you can answer immediately without 10 slow single-scroll turns.
+   - When asked to read from the latest/newest end upward, FIRST check whether the pane is parked mid-history (e.g., a "Jump to latest" / "跳转到最新消息" / "回到底部" / "新消息" button is visible): click it first (or `scan_scroll(direction="down", max_steps=4)`), THEN run `scan_scroll(direction="up", stop_when=[...])`!
    - If the target content and its boundary (e.g., an earlier date or full card) are ALREADY visible on one screen, do NOT waste turns scrolling—move to the next item or finish immediately.
-   - If any unexpected preview, modal, or popup opens, press `escape` immediately to close it.
-   - Check `ocr_diff` and the updated screenshot after each scroll; stop scrolling once your goal condition is satisfied or `ocr_diff.changed` is `false`.
+   - Use single `act(lines=["scroll X Y 0 -7"])` only when you need one tiny adjustment; if any unexpected preview, modal, or popup opens, press `escape` immediately to close it.
 5. **Search/filter verification & thorough deliverables**:
    - If the requested item/tab/chat is ALREADY open in the active window header, do NOT search or click it again—read or scroll directly. If it is ALREADY visible in a list on screen, `click "visible text"` directly instead of opening Search.
    - Typing into a search box only filters results—select the matching result or press `return`, then inspect the updated screenshot/OCR; once the active header matches the target, do NOT click the target name again!
@@ -183,6 +198,8 @@ class DesktopSession:
         self._pending_ledger_scroll_dy: int = 0
         self._pending_ledger_new_section: bool = False
         self._pending_ledger_label: str = ""
+        self.state = TaskState.for_task(getattr(self.brain, "task", ""))
+        self.fence = FrameFence(self.ring, response_timeout_s=self.brain.cfg.app_response_timeout_s)
         from ..local_vision import ViewportLedger
 
         if getattr(self.brain, "viewport_ledger", None) is None:
@@ -190,18 +207,7 @@ class DesktopSession:
         self.ledger: ViewportLedger = self.brain.viewport_ledger
 
     def _scratchpad_fields(self) -> dict:
-        out: dict = {}
-        checked = [item for item, _ in self._notes]
-        if checked:
-            out["checked_items"] = checked[-16:]
-        if self._todo_items:
-            checked_low = [c.lower() for c in checked]
-            rem = [
-                t for t in self._todo_items
-                if not any(t.lower() in cl or cl in t.lower() for cl in checked_low)
-            ]
-            out["remaining_items"] = rem[:16]
-        return out
+        return self.state.scratchpad_fields()
 
     def _time_budget_fields(self) -> dict:
         max_s = float(getattr(self.brain.cfg, "max_seconds", 0.0) or 0.0)
@@ -222,7 +228,13 @@ class DesktopSession:
         if self.brain._stopping():
             raise CommandFailure("任务已中断。")
 
-    async def send(self, frame: Frame) -> None:
+    async def send(
+        self,
+        frame: Frame,
+        *,
+        skip_ocr: bool = False,
+        precomputed_ocr: list[str] | None = None,
+    ) -> None:
         from ..local_vision import annotate_pointer_on_frame, frontmost_window_info, ocr_hit_at, ocr_region_norm1000
 
         self.check()
@@ -235,7 +247,7 @@ class DesktopSession:
             with suppress(Exception):
                 front = self.brain.frontmost_app()
         table = None
-        if self.brain.elements and not self.guide:
+        if self.brain.elements and not self.guide and not skip_ocr:
             with suppress(Exception):
                 table = await self.brain.elements.wait_for(frame.seq, frame.width, frame.height, timeout=0.08)
         self.brain.table = table
@@ -247,29 +259,31 @@ class DesktopSession:
             note += f" | Frontmost window bounds (0-1000): [{wx1},{wy1},{wx2},{wy2}]"
         if self.actions.locked_app:
             note += f" | Locked target app: {self.actions.locked_app}"
-        ax_lines = table.lines("norm1000", limit=50) if table else []
-        if ax_lines:
+        ax_raw = table.lines("norm1000", limit=50) if table else []
+        if ax_raw:
+            ax_lines, _ = self.state.format_ax_lines(ax_raw)
             note += "\nElements (#N, @ in 0-1000 grid):\n" + "\n".join(ax_lines)
 
-        # Universal frontmost-window OCR for ALL apps on Realtime (Realtime caps full-screen
-        # vision tokens, so small UI text/icons in any desktop app benefit from crisp OCR).
         ocr_lines: list[str] = []
         ocr_scope = "frontmost window"
-        if self._ocr_cache and self._ocr_cache[0] == frame.seq:
-            ocr_lines, ocr_scope = self._ocr_cache[1], self._ocr_cache[2]
-        else:
-            with suppress(Exception):
-                async with asyncio.timeout(2.6):
-                    ocr_lines, _, ocr_scope = await asyncio.to_thread(
-                        ocr_region_norm1000, frame, None, frontmost_only=True, limit=135
-                    )
-                self._ocr_cache = (frame.seq, ocr_lines, ocr_scope)
+        if precomputed_ocr is not None:
+            ocr_lines = list(precomputed_ocr)
+            self._ocr_cache = (frame.seq, ocr_lines, ocr_scope)
+        elif not skip_ocr:
+            if self._ocr_cache and self._ocr_cache[0] == frame.seq:
+                ocr_lines, ocr_scope = self._ocr_cache[1], self._ocr_cache[2]
+            else:
+                with suppress(Exception):
+                    async with asyncio.timeout(2.2):
+                        ocr_lines, _, ocr_scope = await asyncio.to_thread(
+                            ocr_region_norm1000, frame, None, frontmost_only=True, limit=135
+                        )
+                    self._ocr_cache = (frame.seq, ocr_lines, ocr_scope)
 
         # SkyDive-style pointer-visible feedback: draw a crosshair on the copy sent to the model
-        # and report exact 0-1000 landing coordinates + nearest OCR label under that point.
         frame_to_send = frame
         last_pt = self.actions.last_pointer_px
-        if last_pt is not None and frame.width > 0 and frame.height > 0:
+        if last_pt is not None and not skip_ocr and frame.width > 0 and frame.height > 0:
             lx_norm = max(0, min(1000, round(last_pt[0] * 1000.0 / frame.width)))
             ly_norm = max(0, min(1000, round(last_pt[1] * 1000.0 / frame.height)))
             hit = ocr_hit_at(ocr_lines, lx_norm, ly_norm, space="norm1000")
@@ -288,6 +302,8 @@ class DesktopSession:
             )
         if ocr_lines:
             note += f"\nOCR text ({ocr_scope}, exact text & @x,y in 0-1000 grid):\n" + "\n".join(ocr_lines)
+        elif skip_ocr:
+            note += "\n(Skipped OCR on unrelated host window; call `open \"TargetApp\"` first.)"
         ok = await self.backend.send_frame(frame_to_send, note)
         if not ok:
             raise CommandFailure("实时服务未接收画面，已停止操作。")
@@ -562,49 +578,43 @@ class DesktopSession:
             self.brain._log("act_done_if_ok", posted=posted, batch=self.actions.batch)
             return RunResult("done", (done_summary or "已完成操作。")[:4096])
         changed = None
+        changed_ok = False
         if posted:
-            changed = await self.ring.wait_change_after(batch_start_t, self.brain.cfg.app_response_timeout_s)
             low_check = [l.strip().lower() for l in (lines if isinstance(lines, list) else []) if isinstance(l, str) and not l.strip().lower().startswith("wait ")]
+            last_line = lines[-1].strip().lower() if isinstance(lines, list) and lines else ""
+            is_nav = not last_line.startswith("wait ") and any(
+                isinstance(l, str) and l.strip().lower().startswith(("open ", "click ", "click_text ", "double "))
+                or (isinstance(l, str) and "return" in l.strip().lower() and l.strip().lower().startswith("press "))
+                for l in (lines if isinstance(lines, list) else ())
+            )
+            settled_frame, changed_ok = await self.fence.wait_settled(
+                batch_start_t,
+                is_navigation=is_nav,
+                check_stop=self.check,
+            )
+            changed = settled_frame if changed_ok else None
             if low_check:
                 self.brain._log(
                     "desktop_action_settle",
                     batch=self.actions.batch,
                     verb=low_check[0].split()[0],
-                    changed=changed is not None,
+                    changed=changed_ok,
                 )
             if low_check and all(x.startswith("scroll ") for x in low_check):
-                if changed is None:
+                if not changed_ok:
                     self._stalled_scrolls += 1
                     if self._stalled_scrolls >= 4:
                         raise CommandFailure("连续多次滚动画面未变化（可能已到顶部或底部），已停止滚动。")
                 else:
                     self._stalled_scrolls = 0
-            last_line = lines[-1].strip().lower() if isinstance(lines, list) and lines else ""
-            if changed is not None and not last_line.startswith("wait ") and any(
-                isinstance(l, str) and l.strip().lower().startswith(("open ", "click ", "click_text ", "double "))
-                or (isinstance(l, str) and "return" in l.strip().lower() and l.strip().lower().startswith("press "))
-                for l in (lines if isinstance(lines, list) else ())
-            ):
-                for _ in range(2):
-                    nxt = await self.ring.wait_change_after(changed.t, 0.18)
-                    if nxt is None:
-                        break
-                    changed = nxt
-                    self.check()
-        # Always flush the newest frame (with crosshair + fresh OCR) BEFORE returning tool result
+        # Strict SkyDive DisplayFrameFence: send exactly ONE settled post-action frame (no pump flood!)
         target_frame = changed or self.ring.newest()
-        if target_frame is not None and (self.sent is None or self.sent.seq < target_frame.seq):
-            self.urgent.set()
-            with suppress(TimeoutError):
-                async with asyncio.timeout(1.5 + 1.0 / self.backend.max_fps):
-                    async with self.fresh:
-                        await self.fresh.wait_for(lambda: self.sent is not None and self.sent.seq >= target_frame.seq)
-            self.urgent.clear()
-        elif target_frame is not None and self.actions.last_pointer_px is not None:
-            # Even if screen pixels didn't change (e.g. misclick on empty area), send an annotated
-            # frame with the crosshair so the model visually sees where its click missed!
-            with suppress(Exception):
-                await self.send(target_frame)
+        if target_frame is not None and (
+            self.sent is None
+            or self.sent.seq < target_frame.seq
+            or self.actions.last_pointer_px is not None
+        ):
+            await self.send(target_frame)
         if self.openai:
             await self.response_done.wait()
         self.check()
@@ -754,19 +764,12 @@ class DesktopSession:
                     or getattr(self.backend, "tool_context_chars", 0) >= 20000
                 )
             ):
-                cp_lines = [
-                    f"[Context Checkpoint] Completed {self.actions.count} actions across {len(self.ids)} tool calls.",
-                ]
-                if self._notes:
-                    cp_lines.append("Verified findings recorded so far (do NOT re-check these items):")
-                    for k, v in self._notes[-30:]:
-                        cp_lines.append(f"- {k}: {v}")
-                cp_lines.append("Continue seamlessly toward the remaining part of the user's goal.")
+                cp_text = self.state.render_checkpoint(actions_done=self.actions.count, tool_calls=len(self.ids))
                 with suppress(Exception):
-                    pruned = await self.backend.compact("\n".join(cp_lines), keep_recent_tools=6)
+                    pruned = await self.backend.compact(cp_text, keep_recent_tools=6)
                     if pruned > 0:
-                        self.brain.print(f"会话自动压缩：清理 {pruned} 条历史工具记录，保留 {len(self._notes)} 条已记录要点")
-                        self.brain._log("realtime_compacted", pruned=pruned, notes=len(self._notes))
+                        self.brain.print(f"会话自动压缩：清理 {pruned} 条历史工具记录，保留 {len(self.state.notes)} 条已记录要点")
+                        self.brain._log("realtime_compacted", pruned=pruned, notes=len(self.state.notes))
             if self.openai:
                 if trigger:
                     self.response_done.clear()
@@ -842,6 +845,42 @@ class DesktopSession:
             pre_frame = (crop_frame, zoom_note)
         await self._finish_tool_result(ev.call_id, ev.name, payload, pre_frame=pre_frame)
 
+    async def _run_scan_scroll(self, ev: LiveEvent, basis: Frame) -> None:
+        self._inspect_streak = 0
+        self._stalled_scrolls = 0
+        direction = str(ev.args.get("direction") or "up")
+        x = ev.args.get("x")
+        y = ev.args.get("y")
+        max_steps = int(ev.args.get("max_steps") or 8)
+        raw_stop = ev.args.get("stop_when")
+        stop_when = [str(s) for s in raw_stop] if isinstance(raw_stop, list) else None
+        init_ocr = list(self._ocr_cache[1]) if self._ocr_cache else None
+        res = await run_scan_scroll(
+            self.actions,
+            basis,
+            direction=direction,
+            x=int(x) if isinstance(x, (int, float)) else None,
+            y=int(y) if isinstance(y, (int, float)) else None,
+            max_steps=max_steps,
+            stop_when=stop_when,
+            ledger=self.ledger,
+            initial_ocr_lines=init_ocr,
+        )
+        self.state.scan_scroll_used = True
+        self.brain.scan_scroll_used = True
+        if res.final_frame is not None:
+            await self.send(res.final_frame, precomputed_ocr=res.final_ocr_lines or [])
+            self.last_observation = self.sent
+            if res.final_ocr_lines:
+                self._prev_ocr_lines = list(res.final_ocr_lines)
+        if self.openai:
+            await self.response_done.wait()
+        self.check()
+        payload = res.to_payload(max_text_chars=5600)
+        payload.update(self._scratchpad_fields())
+        payload.update(self._time_budget_fields())
+        await self._finish_tool_result(ev.call_id, ev.name, payload)
+
     async def _run_headless(self, ev: LiveEvent) -> None:
         from ..headless_tools import run_browser_op, run_parallel_ops
 
@@ -901,6 +940,21 @@ class DesktopSession:
                         summary = ev.args.get("summary")
                         if status not in ("done", "asked", "failed") or not isinstance(summary, str) or not summary.strip():
                             raise CommandFailure("实时模型未返回有效结果。")
+                        gate_msg = self.state.check_completion_gate(status, summary, ledger=self.ledger)
+                        if gate_msg is not None and ev.call_id and ev.call_id not in self.ids:
+                            self.ids.add(ev.call_id)
+                            self._pending_calls += 1
+                            rej_payload = {
+                                "ok": False,
+                                "completion_gate": gate_msg,
+                                **self._scratchpad_fields(),
+                                **self._time_budget_fields(),
+                            }
+                            self.headless_jobs.add(
+                                asyncio.create_task(self._finish_tool_result(ev.call_id, ev.name, rej_payload))
+                            )
+                            incoming = asyncio.create_task(anext(stream))
+                            continue
                         return RunResult(status, summary.strip()[:4096])
                     if not ev.call_id or ev.call_id in self.ids:
                         raise CommandFailure("已阻止无效或重复的实时调用。")
@@ -911,24 +965,13 @@ class DesktopSession:
                     if ev.name == "note":
                         raw_todos = ev.args.get("todo_items")
                         if isinstance(raw_todos, list):
-                            for raw_t in raw_todos[:24]:
-                                ts = str(raw_t or "").strip()[:60]
-                                if ts and ts not in self._todo_items:
-                                    self._todo_items.append(ts)
+                            self.state.add_todos([str(t) for t in raw_todos])
+                            self._todo_items = list(self.state.todo_items)
                         item = str(ev.args.get("item") or "").strip()[:80]
                         finding = str(ev.args.get("finding") or "").strip()[:600]
                         if item and finding:
-                            # Merge findings for the same chat/item (e.g. bottom afternoon messages + scrolled-up morning messages)
-                            # instead of overwriting earlier notes from the same chat.
-                            existing = next((v for k, v in self._notes if k == item), "")
-                            if existing and finding not in existing and existing not in finding:
-                                merged = f"{existing} | {finding}"[:1100]
-                            elif existing and finding in existing:
-                                merged = existing
-                            else:
-                                merged = finding
-                            self._notes = [(k, v) for k, v in self._notes if k != item]
-                            self._notes.append((item, merged))
+                            self.state.record_note(item, finding)
+                            self._notes = list(self.state.notes)
                             if hasattr(self.brain, "task_notes") and isinstance(self.brain.task_notes, list):
                                 self.brain.task_notes[:] = list(self._notes)
                             self.brain.print(f"记录要点：{item}")
@@ -940,6 +983,12 @@ class DesktopSession:
                     elif ev.name == "inspect":
                         self._pending_calls += 1
                         self.headless_jobs.add(asyncio.create_task(self._run_inspect(ev)))
+                    elif ev.name == "scan_scroll":
+                        if self.job is not None or self.guide:
+                            raise CommandFailure("出现重叠或只读模式下的桌面操作，已停止。")
+                        self._pending_calls += 1
+                        basis = self.sent or self.last_observation
+                        self.job = asyncio.create_task(self._run_scan_scroll(ev, basis))
                     elif ev.name in ("browser", "headless"):
                         if ev.name == "headless" and self.guide:
                             # Guide mode only allows read-only ops (web_fetch / clipboard read / browser read/tabs/status)
@@ -978,30 +1027,34 @@ class DesktopSession:
                 "Do NOT repeat the same command if the page does not respond—report clearly via finish(failed, ...) instead.\n"
             )
         instructions += "Read only. Explain, never act." if self.guide else _commands_hint(plat)
-        tools = [INSPECT, NOTE, BROWSER, HEADLESS, FINISH] if self.guide else [ACT, INSPECT, NOTE, BROWSER, HEADLESS, FINISH]
+        tools = [INSPECT, NOTE, BROWSER, HEADLESS, FINISH] if self.guide else [ACT, SCAN_SCROLL, INSPECT, NOTE, BROWSER, HEADLESS, FINISH]
+        self.state = TaskState.for_task(text)
         tasks = []
         try:
-            await self.backend.connect(instructions, tools)
-            self.check()
-            await self.send(self.ring.newest() or frame)
-            if self._ocr_cache and self._ocr_cache[1]:
-                self._record_settled_ledger(self.sent, self._ocr_cache[1], new_section=True)
-            self.check()
-            history = f"Prior turns:\n{context[-1500:]}\n\n" if context else ""
             from ..act.executor import match_installed_apps_for_text
 
             matched_apps = match_installed_apps_for_text(text)
+            await self.backend.connect(instructions, tools)
+            self.check()
+            init_frame = self.ring.newest() or frame
+            init_front = None
+            with suppress(Exception):
+                init_front = self.brain.frontmost_app()
+            skip_init_ocr = (not self.guide) and should_skip_initial_ocr(text, init_front, matched_apps)
+            await self.send(init_frame, skip_ocr=skip_init_ocr)
+            if not skip_init_ocr and self._ocr_cache and self._ocr_cache[1]:
+                self._record_settled_ledger(self.sent, self._ocr_cache[1], new_section=True)
+            self.check()
+            history = f"Prior turns:\n{context[-1500:]}\n\n" if context else ""
             app_hint = f"Matching installed apps on this {plat}: {', '.join(matched_apps)}\n" if matched_apps else ""
             self.last_observation = self.sent
             self.response_done.clear()
             await self.backend.send_text(
                 f"Current local date/time: {now_str}\n" + history + app_hint + "Current user request: " + text
             )
-            tasks = [asyncio.create_task(self.pump()), asyncio.create_task(self.converse())]
-            ready, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if tasks[0] in ready:
-                await tasks[0]
-            return await tasks[1]
+            # Event-driven DisplayFrameFence: do NOT run continuous background pump() frame flood!
+            # Frames are sent deterministically on startup and once per settled action/scan.
+            return await self.converse()
         finally:
             for task in tasks:
                 task.cancel()

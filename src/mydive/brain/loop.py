@@ -502,6 +502,8 @@ class Brain:
         self._last_resolved_target: str | None = None
         self._last_scroll_dy: int = 0
         self.viewport_ledger = None
+        self.scan_scroll_used: bool = False
+        self._prev_ax_lines: list[str] | None = None
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
         # Mouse drawing this turn (commands.MAX_STROKES_PER_TURN, MAX_STROKE_POINTS):
@@ -1477,6 +1479,11 @@ class Brain:
                 assessment.cancel()
             await self._run_headless_cmd(cmd, timing)
             return
+        elif cmd.verb == "scan_scroll":
+            if assessment is not None:
+                assessment.cancel()
+            await self._run_scan_scroll_cmd(cmd, timing, frame)
+            return
 
         if assessment is None:
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
@@ -1991,6 +1998,13 @@ class Brain:
         if len(confirmed_view) > 24:
             omitted = len(confirmed_view) - 18
             confirmed_view = [f"[compacted: {omitted} earlier completed actions omitted]"] + list(confirmed_view[-18:])
+        raw_ax = table.lines(self.space) if table else None
+        ax_for_turn = raw_ax
+        if raw_ax:
+            from ..harness import compute_ax_diff
+
+            ax_for_turn, _ = compute_ax_diff(self._prev_ax_lines, raw_ax)
+            self._prev_ax_lines = list(raw_ax)
         parts = dict(
             task=self.task,
             frame=frame,
@@ -2006,7 +2020,7 @@ class Brain:
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
-            elements=table.lines(self.space) if table else None,
+            elements=ax_for_turn,
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
@@ -2408,6 +2422,49 @@ class Brain:
             return False
         return rect[2] * rect[3] < self.cfg.replan_min_area * f.width * f.height
 
+    async def _run_scan_scroll_cmd(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
+        from ..desktop_engine import CheckedActions
+        from ..harness import run_scan_scroll
+        from ..local_vision import ViewportLedger
+
+        if self.viewport_ledger is None:
+            self.viewport_ledger = ViewportLedger()
+        acts = CheckedActions(self)
+        acts.locked_app = self._locked_app
+        raw_x = cmd.args.get("x")
+        raw_y = cmd.args.get("y")
+        # Convert pixel coords from Planner to 0-1000 norm coords when provided
+        nx = max(0, min(1000, round(raw_x * 1000.0 / frame.width))) if (raw_x is not None and frame.width > 0) else None
+        ny = max(0, min(1000, round(raw_y * 1000.0 / frame.height))) if (raw_y is not None and frame.height > 0) else None
+        res = await run_scan_scroll(
+            acts,
+            frame,
+            direction=str(cmd.args.get("direction") or "up"),
+            x=nx,
+            y=ny,
+            max_steps=int(cmd.args.get("max_steps") or 8),
+            stop_when=list(cmd.args.get("stop_when") or []),
+            ledger=self.viewport_ledger,
+            initial_ocr_lines=self._prev_ocr_lines,
+        )
+        self.scan_scroll_used = True
+        if res.final_ocr_lines:
+            self._prev_ocr_lines = list(res.final_ocr_lines)
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "allow"
+        marker_note = f", matched {res.matched_marker!r}" if res.matched_marker else ""
+        self.confirmed.append(
+            f"{cmd.as_written} (ok: {res.steps_executed} scrolls, {res.stopped_reason}{marker_note}, {res.captured_screens} screens)"
+        )
+        if res.stitched_text:
+            self.feedback.append(
+                f"scan_scroll collected {res.captured_screens} screen(s) ({res.stopped_reason}{marker_note}). "
+                f"Stitched verbatim OCR (static sidebars filtered, earliest->latest):\n{res.stitched_text[:5200]}"
+            )
+        elif res.error:
+            self.feedback.append(f"scan_scroll error: {res.error}")
+        self._finish_timing(timing)
+
     async def _run_headless_cmd(self, cmd: Command, timing: ActionTiming) -> None:
         import json as _json
         import shlex as _shlex
@@ -2724,6 +2781,8 @@ class Brain:
         self._last_pointer_action = ""
         self._last_resolved_target = None
         self._last_scroll_dy = 0
+        self.scan_scroll_used = False
+        self._prev_ax_lines = None
         from ..local_vision import ViewportLedger
 
         if self.viewport_ledger is None:

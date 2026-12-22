@@ -51,6 +51,7 @@ VERBS = {
     "double",
     "drag",
     "scroll",
+    "scan_scroll",
     "type",
     "press",
     "hold",
@@ -78,6 +79,8 @@ VERB_ALIASES = {
     "right_click": "click",
     "clicktext": "click_text",
     "click_label": "click_text",
+    "scanscroll": "scan_scroll",
+    "scan": "scan_scroll",
     "mouse_move": "move",
     "hover": "move",
     "key": "press",
@@ -91,7 +94,7 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "click_text", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+MUTATING = {"click", "click_text", "double", "drag", "type", "press", "hold", "scroll", "scan_scroll", "open", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -550,6 +553,42 @@ def parse_line(
         if not in_bounds(v[0], v[1]):
             return bad("scroll point outside screenshot")
         return Command("scroll", {"x": v[0], "y": v[1], "dx": v[2], "dy": v[3]}, raw, index)
+
+    if verb == "scan_scroll":
+        # Syntax: scan_scroll up|down [max_steps] ["marker1|marker2"]
+        #     or: scan_scroll up|down X Y [max_steps] ["marker1|marker2"]
+        m_q = re.search(r'"([^"]*)"', rest)
+        markers_raw = m_q.group(1) if m_q else ""
+        head = (rest[: m_q.start()] if m_q else rest).strip()
+        parts = [t.strip(",") for t in head.split() if t.strip(",")]
+        if not parts or parts[0].lower() not in ("up", "down"):
+            return bad('scan_scroll needs direction: scan_scroll up|down [max_steps] ["marker1|marker2"]')
+        direction = parts[0].lower()
+        nums: list[int] = []
+        for p in parts[1:]:
+            try:
+                nums.append(int(round(float(p))))
+            except ValueError:
+                pass
+        sx = sy = None
+        max_steps = 8
+        if len(nums) >= 3:
+            sx, sy, max_steps = nums[0], nums[1], nums[2]
+        elif len(nums) == 2:
+            if nums[0] > 20 and nums[1] > 20:
+                sx, sy = nums[0], nums[1]
+            else:
+                max_steps = nums[0]
+        elif len(nums) == 1:
+            max_steps = nums[0]
+        max_steps = max(1, min(14, max_steps))
+        stop_when = [s.strip() for s in re.split(r"[|｜,，;；]", markers_raw) if s.strip()]
+        return Command(
+            "scan_scroll",
+            {"direction": direction, "x": sx, "y": sy, "max_steps": max_steps, "stop_when": stop_when},
+            raw,
+            index,
+        )
 
     if verb == "inspect":
         v = _nums(tokens, 4)

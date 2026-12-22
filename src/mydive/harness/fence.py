@@ -1,0 +1,107 @@
+"""Event-driven DisplayFrameFence (inspired by SkyDive's DisplayFrameFence.swift).
+
+Replaces noisy background `pump()` frame flooding with a strict fence:
+  1) Initial observation (skipping wasted OCR on unrelated host windows before `open "App"`),
+  2) Wait for exactly ONE settled frame after each completed action or scan,
+  3) Optional slow idle heartbeat only if the screen changed externally while waiting.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from ..capture.ring import FrameRing
+    from ..types import Frame
+
+
+def _norm_app_token(name: str) -> str:
+    s = "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+    if s.endswith("exe") and len(s) > 3:
+        s = s[:-3]
+    aliases = {
+        "微信": "wechat",
+        "飞书": "lark",
+        "feishu": "lark",
+        "钉钉": "dingtalk",
+        "访达": "finder",
+        "终端": "terminal",
+        "备忘录": "notes",
+        "邮件": "mail",
+        "msedge": "microsoftedge",
+        "edge": "microsoftedge",
+        "chrome": "googlechrome",
+    }
+    return aliases.get(s, s)
+
+
+def should_skip_initial_ocr(
+    task_text: str,
+    frontmost_app: str | None,
+    matched_apps: list[str] | None,
+) -> bool:
+    """True when the first frame shows an unrelated host window and the model will first `open` another app.
+
+    Skipping ~1.0-1.5s Vision OCR on an unrelated caller window (like DeepSeek Harness,
+    Antigravity, or Terminal) cuts cold-start latency dramatically AND prevents leaking
+    unrelated caller text into View 1 of ViewportLedger.
+    """
+    if not matched_apps or not frontmost_app:
+        return False
+    front_norm = _norm_app_token(frontmost_app)
+    if not front_norm:
+        return False
+    for app in matched_apps:
+        target_norm = _norm_app_token(app)
+        if not target_norm:
+            continue
+        if front_norm == target_norm or front_norm in target_norm or target_norm in front_norm:
+            return False
+    # Frontmost app does NOT match any app explicitly referenced by the task -> skip initial OCR!
+    _ = task_text
+    return True
+
+
+class FrameFence:
+    """Strict post-action frame settle fence: wait once, observe one crisp settled frame."""
+
+    def __init__(self, ring: "FrameRing", *, response_timeout_s: float = 0.65):
+        self.ring = ring
+        self.response_timeout_s = max(0.25, float(response_timeout_s))
+
+    async def wait_settled(
+        self,
+        after_t: float,
+        *,
+        is_navigation: bool = False,
+        check_stop: Callable[[], None] | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple["Frame | None", bool]:
+        """Wait for the screen to respond after an action and settle cleanly.
+
+        Returns `(settled_frame, changed_after_post)`.
+        """
+        wait_s = self.response_timeout_s if timeout_s is None else max(0.15, float(timeout_s))
+        changed = await self.ring.wait_change_after(after_t, wait_s)
+        if check_stop is not None:
+            check_stop()
+        if changed is not None and is_navigation:
+            # Give window switch / search selection up to 2 short settle windows (~160ms each)
+            for _ in range(2):
+                nxt = await self.ring.wait_change_after(changed.t, 0.16)
+                if nxt is None:
+                    break
+                changed = nxt
+                if check_stop is not None:
+                    check_stop()
+        elif changed is not None:
+            # For scrolls/clicks, brief 120ms debounce catches momentum scroll tail without stalling
+            with suppress(Exception):
+                nxt = await self.ring.wait_change_after(changed.t, 0.12)
+                if nxt is not None:
+                    changed = nxt
+                    if check_stop is not None:
+                        check_stop()
+        return (changed or self.ring.newest()), (changed is not None)

@@ -2687,6 +2687,7 @@ class DesktopRuntime:
                     raw_sum,
                     ledger_screens=ledger_screens,
                     route_kind=eff_route,
+                    scan_scroll_used=bool(getattr(brain, "scan_scroll_used", False)),
                 )
             ):
                 if hasattr(capturer, "trigger_now"):

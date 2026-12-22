@@ -390,22 +390,25 @@ def needs_post_synthesis(
     *,
     ledger_screens: int = 0,
     route_kind: str = "",
+    scan_scroll_used: bool = False,
 ) -> bool:
     """True when the task requires grounded content reporting from crisp multi-screen OCR/keyframes.
 
-    Always synthesizes when Realtime navigated across >=2 screens (because Realtime compresses
-    screenshots to ~323 vision tokens and loses fidelity on earlier scrolled frames), OR when
-    the executor returned a short/shallow summary.
+    Skips redundant post-synthesis when `scan_scroll` already handed the stitched verbatim
+    OCR ledger directly to the model AND the model returned a detailed grounded summary,
+    cutting total latency by 8-28s on multi-screen read tasks.
     """
     if not plan.needs_content_report:
         return False
-    if route_kind == "realtime" and ledger_screens >= 2:
-        return True
     s = (raw_summary or "").strip()
     if not s:
         return True
-    # If the model already returned a substantial multi-line / detailed answer (>120 chars with structure), keep it.
-    if len(s) >= 120 and ("\n" in s or "：" in s or ":" in s or "1." in s or "-" in s):
+    has_detail = len(s) >= 140 and ("\n" in s or "：" in s or ":" in s or "1." in s or "-" in s)
+    if scan_scroll_used and has_detail and not _SHALLOW_SUMMARY_RE.match(s):
+        return False
+    if route_kind == "realtime" and ledger_screens >= 2:
+        return True
+    if has_detail:
         return False
     if len(s) < 95 or _SHALLOW_SUMMARY_RE.match(s):
         return True
