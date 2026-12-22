@@ -424,6 +424,76 @@ def _start_parent_watchdog() -> None:
     threading.Thread(target=_watch, daemon=True).start()
 
 
+def _run_win_single_packet_uvicorn(starlette_app, host: str, port: int):
+    """Run uvicorn on Windows coalescing HTTP headers + body into a single send().
+
+    Some Windows WFP/LSP security filters (e.g. DGS/Huorong) drop the second
+    send() on localhost sockets when headers and body are written separately.
+    """
+    import uvicorn
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+
+    class _CoalescingTransport:
+        def __init__(self, inner, loop):
+            self._inner = inner
+            self._loop = loop
+            self._hdr_buf = None
+            self._timer = None
+
+        def _flush_hdr(self):
+            self._timer = None
+            if self._hdr_buf is not None:
+                buf = self._hdr_buf
+                self._hdr_buf = None
+                self._inner.write(buf)
+
+        def write(self, data):
+            if not data:
+                return
+            if self._hdr_buf is not None:
+                if self._timer is not None:
+                    self._timer.cancel()
+                    self._timer = None
+                combined = self._hdr_buf + data
+                self._hdr_buf = None
+                self._inner.write(combined)
+                return
+            if data.startswith(b"HTTP/1.") and data.endswith(b"\r\n\r\n"):
+                low = data.lower()
+                if b"content-length: 0\r\n" not in low and not data.startswith(
+                    (b"HTTP/1.1 204 ", b"HTTP/1.1 304 ")
+                ):
+                    self._hdr_buf = data
+                    self._timer = self._loop.call_later(0.01, self._flush_hdr)
+                    return
+            self._inner.write(data)
+
+        def close(self):
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            if self._hdr_buf is not None:
+                self._flush_hdr()
+            return self._inner.close()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class _SinglePacketH11Protocol(H11Protocol):
+        def connection_made(self, transport):
+            super().connection_made(_CoalescingTransport(transport, self.loop))
+
+    cfg = uvicorn.Config(
+        starlette_app,
+        host=host,
+        port=port,
+        http=_SinglePacketH11Protocol,
+        headers=[("connection", "close")],
+        log_level="warning",
+    )
+    return uvicorn.Server(cfg).serve()
+
+
 def run(http, *, mode: str | None = None):
     _start_parent_watchdog()
     if not http:
@@ -446,15 +516,28 @@ def run(http, *, mode: str | None = None):
                         extra["transport_security"] = TransportSecuritySettings(enable_dns_rebinding_protection=False)
                     except Exception:
                         pass
-                await srv.run_streamable_http_async(
-                    host=host,
-                    port=int(port),
-                    stateless_http=True,
-                    json_response=True,
-                    **extra,
-                )
+                if sys.platform == "win32":
+                    starlette_app = srv.streamable_http_app(
+                        host=host,
+                        stateless_http=True,
+                        json_response=True,
+                        **extra,
+                    )
+                    await _run_win_single_packet_uvicorn(starlette_app, host, int(port))
+                else:
+                    await srv.run_streamable_http_async(
+                        host=host,
+                        port=int(port),
+                        stateless_http=True,
+                        json_response=True,
+                        **extra,
+                    )
             else:
-                await srv.run_streamable_http_async()
+                if sys.platform == "win32":
+                    starlette_app = srv.streamable_http_app()
+                    await _run_win_single_packet_uvicorn(starlette_app, host, int(port))
+                else:
+                    await srv.run_streamable_http_async()
         finally:
             await bridge.close()
 
