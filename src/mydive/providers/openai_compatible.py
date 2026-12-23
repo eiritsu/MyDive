@@ -123,6 +123,9 @@ class OpenAICompatibleProvider:
         retried = False
         while True:
             yielded = False
+            saw_text = False
+            last_ended_nl = True
+            saw_reasoning_since = False
             try:
                 async for ev in sse_json(
                     f"{self.base_url}/chat/completions",
@@ -141,8 +144,20 @@ class OpenAICompatibleProvider:
                         if text:
                             yielded = True
                             self.timing.mark_token()
+                            if (
+                                saw_text
+                                and saw_reasoning_since
+                                and not last_ended_nl
+                                and not text.startswith(("\n", "\r"))
+                            ):
+                                yield "\n"
+                            saw_text = True
+                            saw_reasoning_since = False
+                            last_ended_nl = text.endswith(("\n", "\r"))
                             yield text
                         elif delta.get("reasoning_content") or delta.get("reasoning"):
+                            if saw_text:
+                                saw_reasoning_since = True
                             # Keepalive heartbeat while the upstream reasoning model is actively thinking,
                             # so Brain._turn never falsely times out a healthy reasoning stream.
                             yield ""

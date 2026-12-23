@@ -88,6 +88,9 @@ class OpenAIResponses:
                         reason = _safe_error_text(await response.aread(), limit=200)
                         raise ProviderError(f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""))
                     saw_event = False
+                    last_text_key: tuple | None = None
+                    last_ended_nl = True
+                    part_closed = False
                     async for line in response.aiter_lines():
                         if not line.startswith("data:"):
                             continue
@@ -102,8 +105,32 @@ class OpenAIResponses:
                         saw_event = True
                         kind = event.get("type") if isinstance(event, dict) else None
                         if kind == "response.output_text.delta":
-                            self.timing.mark_token()
-                            yield event["delta"]
+                            delta = event.get("delta") or ""
+                            if delta:
+                                self.timing.mark_token()
+                                key = (
+                                    event.get("item_id"),
+                                    event.get("output_index"),
+                                    event.get("content_index"),
+                                )
+                                if (
+                                    last_text_key is not None
+                                    and (part_closed or key != last_text_key)
+                                    and not last_ended_nl
+                                    and not delta.startswith(("\n", "\r"))
+                                ):
+                                    yield "\n"
+                                last_text_key = key
+                                part_closed = False
+                                last_ended_nl = delta.endswith(("\n", "\r"))
+                                yield delta
+                        elif kind in (
+                            "response.output_text.done",
+                            "response.content_part.done",
+                            "response.output_item.done",
+                        ):
+                            if last_text_key is not None:
+                                part_closed = True
                         elif kind == "response.completed":
                             self.timing.mark_done()
                             usage = event["response"].get("usage") or {}

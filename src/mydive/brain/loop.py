@@ -2112,9 +2112,11 @@ class Brain:
 
         done_queued = False
         planning = False
+        turn_has_reader = False
+        _read_before_done = frozenset({"browser", "fetch", "cmd", "scan_scroll", "inspect"})
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued
+            nonlocal n_cmds, done_queued, turn_has_reader
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -2128,8 +2130,20 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     continue
+                if turn_has_reader and p.verb in ("done", "answer", "el_answer"):
+                    # Do not let a model hallucinate final findings in the same turn as
+                    # browser/fetch/cmd/scan_scroll/inspect before seeing its actual output.
+                    self.print(f"deferred premature {p.verb} in same turn as data-reading command")
+                    self._log("premature_done_deferred", turn=turn, verb=p.verb)
+                    self.feedback.append(
+                        f"Deferred premature {p.verb} emitted in the same turn as a data-reading command "
+                        "before seeing its output. Read the actual tool result below, then write your grounded structured Markdown done/answer."
+                    )
+                    continue
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
+                if p.verb in _read_before_done:
+                    turn_has_reader = True
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
@@ -2208,7 +2222,7 @@ class Brain:
                     continue
                 if line_start is None and chunk.strip():
                     line_start = now
-                if "\n" in chunk:
+                if "\n" in chunk or "\r" in chunk:
                     parsed = parser.feed(chunk)
                     handle(parsed, now, line_start)
                     line_start = now if parser.buffer.strip() else None

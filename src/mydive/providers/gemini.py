@@ -135,6 +135,9 @@ class GeminiProvider:
         retried = False
         while True:
             yielded = False
+            saw_text = False
+            last_ended_nl = True
+            saw_non_text_since = False
             try:
                 async for ev in sse_json(
                     url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
@@ -145,15 +148,30 @@ class GeminiProvider:
                         detail = redact_provider_text(str(err.get("message") or ""))[:200]
                         raise ProviderError(f"Gemini error: {status}" + (f": {detail}" if detail else ""))
                     for cand in ev.get("candidates", []):
-                        for part in cand.get("content", {}).get("parts", []):
+                        parts = cand.get("content", {}).get("parts", [])
+                        emitted_in_cand = False
+                        for part in parts:
                             text = part.get("text")
                             if text and not part.get("thought"):
                                 self.timing.mark_token()
+                                if (
+                                    saw_text
+                                    and (saw_non_text_since or emitted_in_cand)
+                                    and not last_ended_nl
+                                    and not text.startswith(("\n", "\r"))
+                                ):
+                                    yield "\n"
                                 # Any output rules out retrying the first request.
                                 # Only a nonblank reply confirms the fallback.
                                 if not yielded:
                                     yielded = not retried or not text.isspace()
+                                saw_text = True
+                                saw_non_text_since = False
+                                emitted_in_cand = True
+                                last_ended_nl = text.endswith(("\n", "\r"))
                                 yield text
+                            elif saw_text:
+                                saw_non_text_since = True
                     usage = ev.get("usageMetadata")
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")

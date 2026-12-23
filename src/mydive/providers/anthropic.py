@@ -105,21 +105,40 @@ class AnthropicProvider:
             effort,
             upstream_max_output=meta.max_output_tokens if meta is not None else 0,
         )
+        last_block_idx = None
+        last_ended_nl = True
+        saw_block_boundary = False
         async for ev in sse_json(
             f"{self.base_url}/messages", headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
         ):
             kind = ev.get("type")
-            if kind == "content_block_delta":
+            if kind in ("content_block_start", "content_block_stop"):
+                if last_block_idx is not None:
+                    saw_block_boundary = True
+            elif kind == "content_block_delta":
                 delta = ev.get("delta")
                 if not isinstance(delta, dict):
                     raise ProviderError("Anthropic sent an invalid content block delta")
                 if delta.get("type") != "text_delta":
+                    if last_block_idx is not None:
+                        saw_block_boundary = True
                     continue
                 text = delta.get("text")
                 if not isinstance(text, str):
                     raise ProviderError("Anthropic sent an invalid content block delta")
                 if text:
                     self.timing.mark_token()
+                    idx = ev.get("index")
+                    if (
+                        last_block_idx is not None
+                        and (saw_block_boundary or idx != last_block_idx)
+                        and not last_ended_nl
+                        and not text.startswith(("\n", "\r"))
+                    ):
+                        yield "\n"
+                    last_block_idx = idx
+                    saw_block_boundary = False
+                    last_ended_nl = text.endswith(("\n", "\r"))
                     yield text
             elif kind == "message_start":
                 usage = ev.get("message", {}).get("usage", {})

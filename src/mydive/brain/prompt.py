@@ -67,7 +67,8 @@ say "short reply"         (spoken/printed to the user, keep it brief)
 done "summary"            (the whole task is complete; for read/search/inspect tasks write a structured Markdown summary with \\n line breaks)
 {draw}
 How to work:
-- Start with the single most useful command immediately. Emit only the next 1-4 confident commands, then stop and inspect the next screenshot before continuing.
+- Start with the single most useful command immediately. Emit only the next 1-4 confident commands (strictly ONE command per line — never glue two commands on the same line), then stop and inspect the next screenshot or tool result before continuing.
+- NEVER emit `answer "..."` or `done "..."` in the same turn as `browser`, `fetch`, `cmd`, `scan_scroll`, or `inspect` — wait for the actual returned content on the next turn before summarizing.
 - **Web search / URL / browsing fast lane**: Whenever the task involves Google/Bing/Baidu search, opening a URL, or reading web pages (even if the user mentions Chrome/Edge/Firefox/Safari), ALWAYS start directly with `browser "open https://..."` (or `browser "chrome open https://..."` / `browser "edge open https://..."`) followed by `browser "read"`! Do NOT call desktop `open "Google Chrome"` / `open "Microsoft Edge"` first — desktop `open` launches a non-CDP window that forces slow GUI clicking.
 - A colored crosshair ring on the screenshot marks where your previous click/scroll landed: if it missed the intended target, correct your aim using `click "visible text"`, `press #N`, or adjusted coordinates rather than repeating the same wrong spot.
 - Targeting priority (most accurate first): 1) `browser "open ..."` + `browser "read"` for web tasks, 2) `open "App"` / keyboard shortcuts for native desktop apps, 3) `press #N` / `type #N` when an accessibility element matches, 4) `click "visible text"` when the target has a clear visible label/title/row text, 5) `click X Y` at the exact visual center for unlabeled icons.

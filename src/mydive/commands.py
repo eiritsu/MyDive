@@ -734,6 +734,183 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     return out
 
 
+_ALL_START_VERBS = VERBS | set(VERB_ALIASES.keys())
+_QUOTED_FIRST_VERBS = (
+    (STRING_VERBS - {"done"})
+    | {"click", "double", "click_text", "scan_scroll", "task"}
+    | draw.LABELED
+    | draw.NEEDS_TEXT
+)
+# Fixed-arity non-quoted command head patterns used to detect two commands glued onto one line
+# (e.g. `click 100 200 type "hi"`, `wait 500 click 300 400`, `press ctrl+l; type "abc"`).
+_FIXED_HEAD_PATTERNS = (
+    re.compile(r"^clear\b"),
+    re.compile(rf"^wait[\s,]+({_NUM})"),
+    re.compile(rf"^(?:move|mouse_move|hover)[\s,]+({_NUM})[\s,]+({_NUM})"),
+    re.compile(rf"^(?:double|doubleclick|double_click|dblclick)[\s,]+({_NUM})[\s,]+({_NUM})"),
+    re.compile(
+        rf"^(?:click|rightclick|right_click)[\s,]+({_NUM})[\s,]+({_NUM})"
+        r"(?:[\s,]+(?:left|right|middle|x[1-3]))?(?:[\s,]+(?:left|right|middle|x[1-3]))?",
+        re.I,
+    ),
+    re.compile(rf"^(?:drag|inspect|copy)[\s,]+({_NUM})[\s,]+({_NUM})[\s,]+({_NUM})[\s,]+({_NUM})"),
+    re.compile(rf"^scroll[\s,]+({_NUM})[\s,]+({_NUM})[\s,]+({_NUM})(?:[\s,]+({_NUM}))?"),
+    re.compile(r"^(?:press|key|hotkey|keypress|click|focus)[\s,]+#\d{1,6}"),
+    re.compile(r"^(?:press|key|hotkey|keypress)\s+[A-Za-z0-9_+-]+"),
+    re.compile(r"^(?:hold|release)\s+(?:mouse(?:\s+(?:left|right|middle))?|all|[A-Za-z0-9_]+)", re.I),
+)
+
+
+def _looks_like_strict_command_start(tail: str) -> bool:
+    """True when `tail` begins with a lowercase command verb followed by strict syntax,
+    preventing false splits on ordinary prose or inner unquoted words."""
+    m = re.match(r"^([a-z][a-z_]*)\b(.*)$", tail)
+    if not m:
+        return False
+    raw_v = m.group(1)
+    v = VERB_ALIASES.get(raw_v, raw_v)
+    if v not in VERBS:
+        return False
+    rest = m.group(2).strip()
+    if v == "clear":
+        return not rest or bool(re.match(r"^(?:;|&&)\s*[a-z]", rest))
+    if not rest:
+        return False
+    if v in STRING_VERBS:
+        # Require a quoted argument for glued string verbs so prose like `open settings` never false-splits.
+        r = rest[1:].strip() if rest.startswith(":") else rest
+        return bool(r) and r[0] in "\"'“”‘’"
+    if v == "answer":
+        r = rest[1:].strip() if rest.startswith(":") else rest
+        return bool(r) and (r[0] in "\"'“”‘’#" or bool(re.match(_NUM, r)))
+    if v in {"click", "double", "click_text"}:
+        r = rest[1:].strip() if rest.startswith(":") else rest
+        return bool(r) and (r[0] in "\"'“”‘’#" or bool(re.match(_NUM, r)))
+    if v in {"move", "drag", "scroll", "inspect", "copy", "wait"}:
+        return bool(re.match(_NUM, rest))
+    if v == "scan_scroll":
+        return bool(re.match(r"^(?:up|down)\b", rest, re.I))
+    if v in {"press", "hold", "release"}:
+        return rest.startswith("#") or bool(re.match(r"^[A-Za-z0-9_+-]+\b", rest))
+    if v == "focus":
+        return rest.startswith("#")
+    if v == "task":
+        return bool(re.match(r"^(?:add|activate|done)\b", rest, re.I))
+    if v in INK_VERBS or v == "ink":
+        return bool(re.match(r"^(?:@|#|-?\d|[a-z]+\s)", rest))
+    return False
+
+
+def _find_quoted_split_positions(s: str, quote_open: int) -> list[int]:
+    """Return candidate closing-quote positions matching `s[quote_open]` (respecting escapes).
+    Works before `_SMART` translation so inner Chinese curly quotes “” do not collide with ASCII \"."""
+    q = s[quote_open]
+    close_q = {"“": "”", "‘": "’"}.get(q, q)
+    out: list[int] = []
+    i = quote_open + 1
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == close_q:
+            out.append(i)
+        i += 1
+    return out
+
+
+def split_glued_commands(
+    line: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    elements=None,
+    _depth: int = 0,
+) -> list[str]:
+    """Split a single line containing multiple glued commands into individual command lines.
+
+    Handles both quote-glued forms (`browser "read"done "..."`, `type "hi"press return`,
+    `click "搜索"; type "abc"`) and fixed-arity glued forms (`click 100 200 type "hi"`,
+    `press ctrl+l; type "a"; press return`, `wait 500 click 200 300`).
+    Never splits inside quoted strings or on ordinary prose; every split requires both
+    halves to validate as real `Command` objects.
+    """
+    raw = line.strip()
+    if not raw or _depth >= 6:
+        return [line]
+    # Strip lightweight bullet/backtick prefix without translating inner Chinese curly quotes yet.
+    s = _PREFIX.sub("", raw, count=1).rstrip("`").strip()
+    m = re.match(r"^([A-Za-z_]+)\b(.*)$", s)
+    if not m:
+        return [line]
+    verb_word = m.group(1)
+    # Capitalized sentences are prose unless the model wrapped them in a clean single command.
+    if verb_word[0].isupper():
+        return [line]
+    verb_raw = verb_word.lower()
+    verb = VERB_ALIASES.get(verb_raw, verb_raw)
+    if verb not in VERBS or verb == "done":
+        return [line]
+
+    def _valid_head(candidate: str) -> bool:
+        p = parse_line(candidate, width=width, height=height, elements=elements)
+        return isinstance(p, Command)
+
+    def _valid_tail_parts(tail_str: str) -> list[str] | None:
+        if not _looks_like_strict_command_start(tail_str):
+            return None
+        parts = split_glued_commands(tail_str, width=width, height=height, elements=elements, _depth=_depth + 1)
+        if all(isinstance(parse_line(pt, width=width, height=height, elements=elements), Command) for pt in parts):
+            return parts
+        return None
+
+    # Pattern A: first command ends with a quoted string (e.g. `browser "read"done "..."`).
+    if verb in _QUOTED_FIRST_VERBS:
+        rest_start = m.end(1)
+        # Find the first quote opening for this command's string argument.
+        m_q = re.search(r"[\"'“‘]", s[rest_start:])
+        if m_q:
+            q_open = rest_start + m_q.start()
+            for q_close in _find_quoted_split_positions(s, q_open):
+                after = s[q_close + 1 :]
+                if not after.strip():
+                    break
+                m_sep = re.match(r"^(?:\s*(?:;|&&)\s*|\s*)", after)
+                tail = after[m_sep.end() :] if m_sep else after
+                if not tail:
+                    break
+                head = s[: q_close + 1]
+                if not _looks_like_strict_command_start(tail):
+                    continue
+                if _valid_head(head):
+                    tail_parts = _valid_tail_parts(tail)
+                    if tail_parts is not None:
+                        return [head, *tail_parts]
+
+    # Pattern B: fixed-arity non-quoted command followed by another command on the same line.
+    for pat in _FIXED_HEAD_PATTERNS:
+        mh = pat.match(s)
+        if not mh:
+            continue
+        after = s[mh.end() :]
+        if not after.strip():
+            break
+        m_sep = re.match(r"^(?:\s*(?:;|&&)\s*|\s+)", after)
+        if not m_sep:
+            continue
+        tail = after[m_sep.end() :]
+        if not tail or not _looks_like_strict_command_start(tail):
+            continue
+        head = s[: mh.end()].strip()
+        if _valid_head(head):
+            tail_parts = _valid_tail_parts(tail)
+            if tail_parts is not None:
+                return [head, *tail_parts]
+
+    return [line]
+
+
 @dataclass
 class LineParser:
     """Feed streamed text; get complete, validated commands back immediately.
@@ -760,7 +937,7 @@ class LineParser:
             raise ValueError(f"{NORM1000} needs the frame width and height, got {self.width}x{self.height}")
 
     def feed(self, chunk: str) -> list[Parsed]:
-        self.buffer += chunk
+        self.buffer += chunk.replace("\r\n", "\n").replace("\r", "\n")
         out: list[Parsed] = []
         while "\n" in self.buffer:
             line, self.buffer = self.buffer.split("\n", 1)
@@ -770,6 +947,14 @@ class LineParser:
     def flush(self) -> list[Parsed]:
         line, self.buffer = self.buffer, ""
         return self._line(line) if line.strip() else []
+
+    def _parse_single(self, line: str) -> Parsed | None:
+        if self.space == NORM1000:
+            p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
+            if isinstance(p, Command):
+                p = grid_to_frame(p, self.width, self.height)
+            return p
+        return parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
 
     def _line(self, line: str) -> list[Parsed]:
         stripped = line.strip()
@@ -789,13 +974,19 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
-        if self.space == NORM1000:
-            # Validate on the grid (0..1000 inclusive), then convert.
-            p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
-            if isinstance(p, Command):
-                p = grid_to_frame(p, self.width, self.height)
-        else:
-            p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
+        w_chk = GRID + 1 if self.space == NORM1000 else self.width
+        h_chk = GRID + 1 if self.space == NORM1000 else self.height
+        parts = split_glued_commands(line, width=w_chk, height=h_chk, elements=self.elements)
+        if len(parts) > 1:
+            out: list[Parsed] = []
+            for part in parts:
+                p = self._parse_single(part)
+                if p is not None:
+                    self.count += 1
+                    out.append(p)
+            if out:
+                return out
+        p = self._parse_single(line)
         if p is None:
             if stripped:
                 self.prose.append(stripped)

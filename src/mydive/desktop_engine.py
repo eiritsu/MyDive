@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from .act.mapping import Mapping
 from .clock import ActionTiming
-from .commands import GRID, NORM1000, Command, grid_to_frame, parse_line
+from .commands import GRID, NORM1000, Command, grid_to_frame, parse_line, split_glued_commands
 from .config import split_spec
 from .types import Frame
 
@@ -166,12 +166,22 @@ class CheckedActions:
             raise CommandFailure("当前模式只读。")
         if not isinstance(lines, list) or not lines:
             raise CommandFailure("每批至少需要 1 条指令。")
-        if len(lines) > 8:
-            lines = lines[:8]
+        expanded: list[str] = []
+        w_chk = GRID + 1 if space == NORM1000 else frame.width
+        h_chk = GRID + 1 if space == NORM1000 else frame.height
+        for raw_line in lines[:8]:
+            if not isinstance(raw_line, str) or len(raw_line) > 8192:
+                raise InvalidCommandError(str(raw_line)[:120], "single-line command required")
+            for sub in raw_line.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+                sub_s = sub.strip()
+                if not sub_s:
+                    continue
+                expanded.extend(split_glued_commands(sub_s, width=w_chk, height=h_chk, elements=b.table))
+        lines = expanded[:8]
+        if not lines:
+            raise CommandFailure("每批至少需要 1 条指令。")
         commands = []
         for i, line in enumerate(lines, 1):
-            if not isinstance(line, str) or len(line) > 8192 or len(line.splitlines()) != 1 or "\n" in line or "\r" in line:
-                raise InvalidCommandError(str(line)[:120], "single-line command required")
             if space == NORM1000:
                 cmd = parse_line(line, width=GRID + 1, height=GRID + 1, index=i, elements=b.table)
                 if isinstance(cmd, Command):
