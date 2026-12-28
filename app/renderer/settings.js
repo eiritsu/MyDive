@@ -51,11 +51,11 @@ let sttSearchingRemote = false;
 let ttsSearchingRemote = false;
 
 const PANE_META = {
-  models: { title: "模型与渠道", sub: "配置当前规划模型、思考强度，以及订阅账户与自定义渠道商" },
-  control: { title: "操控与决策", sub: "调整执行节奏、高危确认拦截、决策引擎（含 Laya 本地部署）与指针浮标" },
-  voice: { title: "语音交互", sub: "管理麦克风、本机离线语音转写模型与系统原生朗读" },
+  models: { title: "模型与规划", sub: "配置主规划模型、思考强度、实时执行策略、订阅账户与自定义渠道商" },
+  control: { title: "操控与安全", sub: "调整执行模式、决策引擎、高危确认、浏览器接管与桌面执行浮标" },
+  voice: { title: "语音", sub: "管理麦克风、本机离线语音转写模型与系统原生朗读" },
   mcp: { title: "MCP & CLI", sub: "将 MyDive 作为桌面操控工具接入外部 Agent 宿主，或在终端直接调用 CLI" },
-  system: { title: "快捷键与权限", sub: "自定义全局快捷键，检查系统隐私权限并管理本地任务记忆" },
+  system: { title: "权限与快捷键", sub: "自定义全局快捷键、检查系统隐私权限并管理本地任务记忆" },
   about: { title: "关于 MyDive", sub: "运行环境诊断、配置路径与首次使用引导" },
 };
 
@@ -120,6 +120,7 @@ function render() {
   keyCaptureStop = null;
   clearTimers();
   $("saveError").textContent = "";
+  applyTheme(state?.settings?.theme || "system");
 
   document.querySelectorAll(".nav-item").forEach((b) => {
     b.classList.toggle("active", b.dataset.pane === currentPane);
@@ -148,7 +149,7 @@ function render() {
 // MARK: - 1. Models & Channels Workspace
 
 const STRATEGY_OPTIONS = [
-  { id: "smart", label: "智能分流（推荐）", note: "双脑协同：实时引擎极速手脚执行（2–4s/步 + 防呆），主规划大脑负责报告提炼与异常自动兜底；未配 Realtime 时自动走主规划。" },
+  { id: "smart", label: "智能分流（推荐）", note: "三段协同：实时视觉模型低延迟执行，主规划大脑每隔几步读取稳定画面与 OCR 账本实时纠偏，任务结束再做完整提炼；未配 Realtime 时自动走主规划。" },
   { id: "planner", label: "纯主规划", note: "全程每步由主规划大脑看高清原图决策，视觉与推理精度最高（速度取决于所选主模型延迟）。" },
   { id: "realtime", label: "实时直操", note: "全流程纯实时语音/视觉引擎直连，不做主规划后置汇总，响应延迟最低。" },
 ];
@@ -174,7 +175,7 @@ function realtimePanel(s) {
         </div>
       </div>
       <div class="row stack" role="radiogroup" aria-label="实时语音引擎选择">
-        <span class="sec-title">实时语音引擎（智能分流语音 / 实时直操使用）</span>
+        <span class="sec-title">实时引擎</span>
         ${ids.map(id => `
           <div class="rt-line">
             <label class="rt-vendor"><input type="radio" name="rtEngine" value="${id}" ${selected === id ? "checked" : ""}>${esc(engines[id].title)}</label>
@@ -354,27 +355,11 @@ function renderModels() {
   const managed = new Set(Object.values(state.realtime_engines || {}).map(item => item.key));
   const keyEnvs = (state.builtin_providers || []).filter(p => p.key_env && !managed.has(p.key_env));
 
-  const strategy = s.execution_strategy || "smart";
-  const plannerRoleNote =
-    strategy === "smart"
-      ? "双脑协同（引导问答 / 报告提炼 / Realtime 异常自动兜底）"
-      : strategy === "planner"
-        ? "全局大脑（全程每步由主规划决策）"
-        : "备用（当前为实时直操模式）";
-  const pv = state.planner_vision || { supported: true, known: false };
-  const visionBadge = pv.known
-    ? (pv.supported
-        ? `<span class="pill" style="background:rgba(34,197,94,.14);color:#4ade80">支持高清视觉</span>`
-        : `<span class="pill" style="background:rgba(245,158,11,.16);color:#fbbf24">仅文本 · 建议换视觉模型</span>`)
-    : "";
-
   $("paneBody").innerHTML = `
     <div class="hero-card">
       <div class="hero-top">
         <div class="hero-meta">
-          <span class="pill accent">主规划大脑</span>
-          ${visionBadge}
-          <span class="subtle">${plannerRoleNote}</span>
+          <span class="pill accent">主规划</span>
         </div>
         <div class="row-actions">
           <select id="selProvider" style="width:165px">
@@ -558,11 +543,14 @@ function renderControl() {
     const inst = ls?.install || {};
     const installing = inst.status === "installing";
     const inprocess = Boolean(ls?.inprocess);
+    const externalRunning = Boolean(ls?.running && !ls?.installed);
     const starting = Boolean(!inprocess && ls?.managed && !ls?.running);
     const statusText = !ls
       ? "检测中…"
       : inprocess && ls.installed
         ? "进程内直连就绪（免启动服务）"
+        : externalRunning
+          ? "检测到外部 laya-serve 运行中"
         : ls.running
           ? "本地 laya-serve 运行中"
           : starting
@@ -587,7 +575,9 @@ function renderControl() {
                 : (ls?.start_error || inst.error || "非自回归 System-1 决策模型，单次评估约 30ms；服务地址填 local 可走进程内直连。")
         )}</div>
         <div class="row-actions">
-          ${!ls?.installed ? `<button class="btn btn-sm btn-primary" id="btnLayaInstall" ${installing ? "disabled" : ""}>${installing ? "安装中…" : "一键安装 Laya"}</button>` : ""}
+          ${!ls?.installed && !externalRunning ? `<button class="btn btn-sm btn-primary" id="btnLayaInstall" ${installing ? "disabled" : ""}>${installing ? "安装中…" : "一键安装 Laya"}</button>` : ""}
+          ${ls?.installed ? `<button class="btn btn-sm btn-danger" id="btnLayaUninstall">卸载 Laya</button>` : ""}
+          ${externalRunning ? `<button class="btn btn-sm" disabled>外部服务已运行</button>` : ""}
           ${ls?.installed && !inprocess && !ls?.running && !starting ? `<button class="btn btn-sm btn-primary" id="btnLayaStart">启动本地服务</button>` : ""}
           ${ls?.managed && !inprocess ? `<button class="btn btn-sm btn-danger" id="btnLayaStop">停止服务</button>` : ""}
           <button class="btn btn-sm" id="btnLayaRefresh">刷新状态</button>
@@ -595,11 +585,11 @@ function renderControl() {
       </div>
       <div class="row">
         <div class="row-info"><span class="row-title">Laya 服务地址</span><span class="row-sub">默认本机 laya-serve 地址，填写 local 可免服务进程内推理</span></div>
-        <input type="text" id="inpLayaUrl" class="mono" style="width:285px" value="${esc(s.laya_url || "http://127.0.0.1:8000/v1")}" />
+        <input type="text" id="inpLayaUrl" class="mono built-in-field" style="width:285px" value="${esc(s.laya_url || "http://127.0.0.1:8000/v1")}" readonly aria-readonly="true" />
       </div>
       <div class="row">
         <div class="row-info"><span class="row-title">Laya 模型名</span><span class="row-sub">中文推荐 multilingual，纯英文可用 english，留空自动路由</span></div>
-        <input type="text" id="inpLayaModel" class="mono" style="width:285px" value="${esc(s.laya_model || "")}" />
+        <input type="text" id="inpLayaModel" class="mono built-in-field" style="width:285px" value="${esc(s.laya_model || "convaiinnovations/laya-multilingual")}" readonly aria-readonly="true" />
       </div>`;
   }
 
@@ -757,8 +747,8 @@ function renderControl() {
       <div class="card">
         <div class="row">
           <div class="row-info">
-            <span class="row-title">虚拟光标视觉随动（SkyDive 风格）</span>
-            <span class="row-sub">执行点击与滚动时平滑移动指针并叠加 MyDive 专属光标视觉；晃动物理鼠标即刻中止让位，不再来回闪回拉扯。</span>
+            <span class="row-title">显示虚拟光标（后台输入始终启用）</span>
+            <span class="row-sub">任务始终使用后台事件控制目标软件，不占用物理鼠标；此开关只控制 MyDive 虚拟光标浮标是否可见。晃动物理鼠标仍会即刻中止并让位。</span>
           </div>
           <label class="switch"><input type="checkbox" id="chkVirtualCursor" ${s.virtual_cursor !== false ? "checked" : ""}/><span></span></label>
         </div>
@@ -768,13 +758,6 @@ function renderControl() {
             <span class="row-sub">在鼠标右下方显示轻量化状态浮标，完全点击穿透，不遮挡操作。</span>
           </div>
           <label class="switch"><input type="checkbox" id="chkOverlay" ${s.show_overlay !== false ? "checked" : ""}/><span></span></label>
-        </div>
-        <div class="row">
-          <div class="row-info">
-            <span class="row-title">空闲时保持浮标跟随</span>
-            <span class="row-sub">关闭后仅在语音聆听、任务执行或待确认时浮现。</span>
-          </div>
-          <label class="switch"><input type="checkbox" id="chkFollowCursor" ${s.follow_cursor !== false ? "checked" : ""}/><span></span></label>
         </div>
         <div class="row">
           <div class="row-info">
@@ -807,7 +790,6 @@ function renderControl() {
   };
   if ($("chkVirtualCursor")) $("chkVirtualCursor").onchange = (e) => saveSettings({ virtual_cursor: e.target.checked });
   $("chkOverlay").onchange = (e) => saveSettings({ show_overlay: e.target.checked });
-  $("chkFollowCursor").onchange = (e) => saveSettings({ follow_cursor: e.target.checked });
   $("chkDraw").onchange = (e) => saveSettings({ drawing_on: e.target.checked });
 
   $("selDeciderMode").onchange = (e) => saveSettings({ decider_mode: e.target.value });
@@ -888,8 +870,6 @@ function renderControl() {
       // Single-shot setTimeout avoids exponential timer amplification across re-renders.
       layaPollTimer = setTimeout(refreshLaya, 2500);
     }
-    if ($("inpLayaUrl")) $("inpLayaUrl").onchange = (e) => { layaState = null; saveSettings({ laya_url: e.target.value.trim() }); };
-    if ($("inpLayaModel")) $("inpLayaModel").onchange = (e) => saveSettings({ laya_model: e.target.value.trim() });
     if ($("btnLayaRefresh")) $("btnLayaRefresh").onclick = refreshLaya;
     if ($("btnLayaInstall")) {
       $("btnLayaInstall").onclick = async () => {
@@ -910,6 +890,12 @@ function renderControl() {
     if ($("btnLayaStop")) {
       $("btnLayaStop").onclick = async () => {
         layaState = await post("/api/decider/laya/stop", {});
+        renderControl();
+      };
+    }
+    if ($("btnLayaUninstall")) {
+      $("btnLayaUninstall").onclick = async () => {
+        layaState = await post("/api/decider/laya/uninstall", {});
         renderControl();
       };
     }
@@ -1739,6 +1725,18 @@ function renderSystem() {
 
   $("paneBody").innerHTML = `
     <div>
+      <div class="sec-head"><span class="sec-title">外观</span></div>
+      <div class="card">
+        <div class="row">
+          <span class="row-title">主题</span>
+          <div class="segmented" id="themeSeg" role="radiogroup" aria-label="主题">
+            ${[["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]].map(([v, label]) => `<button data-theme="${v}" class="${(s.theme || "system") === v ? "active" : ""}">${label}</button>`).join("")}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div>
       <div class="sec-head">
         <span class="sec-title">全局快捷键</span>
         <button class="btn btn-sm" id="btnResetShortcuts">恢复默认</button>
@@ -1810,6 +1808,10 @@ function renderSystem() {
     </div>
   `;
 
+  $("themeSeg").onclick = (e) => {
+    const value = e.target.closest("button[data-theme]")?.dataset.theme;
+    if (value) saveSettings({ theme: value });
+  };
   releasePermissions = mountPermissions($("permissions"), meta);
 
   const labelByField = {
@@ -1942,7 +1944,7 @@ function renderAbout() {
     <div class="hero-card">
       <div class="hero-top">
         <div style="display:flex;align-items:center;gap:12px">
-          <img src="../assets/ray.svg" width="38" height="38" alt="" />
+          <img src="../assets/logo.svg" width="38" height="38" alt="" />
           <div>
             <div style="font-size:16px;font-weight:700">MyDive Desktop</div>
             <div class="row-sub">跨平台 AI 桌面操控助手 · Electron + Python Brain</div>
@@ -2097,6 +2099,7 @@ function openAccountModal(acc, isNew) {
   let fetched = (acc.fetched_models || []).filter((m) => m && m.toLowerCase() !== "default");
   let selected = new Set((acc.selected_models || []).filter((m) => m && m.toLowerCase() !== "default"));
   let filter = "";
+  let cliProbeInFlight = false;
 
   const applyPreset = (kind) => {
     const preset = state.subscription_presets[kind];
@@ -2257,6 +2260,39 @@ function openAccountModal(acc, isNew) {
     $("btnClearAcc").onclick = () => { selected = new Set(); renderList(); };
     renderList();
 
+    const autoFetchModels = async () => {
+      if (fetched.length) return;
+      if (isCli && cliReady) {
+        $("accToast").textContent = "正在读取 Codex CLI 模型目录…";
+        try {
+          const res = await api("/api/accounts/cli-models");
+          fetched = (res.models || []).filter((m) => m && m.toLowerCase() !== "default");
+          if (!selected.size) selected = new Set(fetched);
+          renderList();
+          $("accToast").textContent = fetched.length ? `已读取 ${fetched.length} 个 CLI 模型` : "CLI 未返回可用模型";
+        } catch (err) {
+          $("accToast").textContent = `CLI 模型读取失败：${err.message}`;
+        }
+      } else if (!isCli && tokenReady) {
+        $("accToast").textContent = "正在自动拉取订阅模型…";
+        try {
+          const res = await post("/api/accounts/fetch", {
+            protocol: acc.protocol,
+            base_url: acc.base_url,
+            access_token: acc.access_token,
+            auth_mode: acc.auth_mode,
+          });
+          fetched = (res.models || []).filter((m) => m && m.toLowerCase() !== "default");
+          if (!selected.size) selected = new Set(fetched);
+          renderList();
+          $("accToast").textContent = fetched.length ? `已自动拉取 ${fetched.length} 个上游模型` : "订阅未返回可用模型";
+        } catch (err) {
+          $("accToast").textContent = `模型自动拉取失败：${err.message}`;
+        }
+      }
+    };
+    autoFetchModels();
+
     if ($("btnProbeCli")) {
       $("btnProbeCli").onclick = async () => {
         $("accToast").textContent = "正在检测 Codex CLI…";
@@ -2326,6 +2362,13 @@ function openAccountModal(acc, isNew) {
 
   $("modalBackdrop").classList.add("open");
   draw();
+  if (acc.auth_mode === "cli" && !cliStatus.codex && !cliProbeInFlight) {
+    cliProbeInFlight = true;
+    api("/api/accounts/cli-status").then((result) => {
+      cliStatus = result || {};
+      draw();
+    }).catch(() => {}).finally(() => { cliProbeInFlight = false; });
+  }
 }
 
 function closeModal() {

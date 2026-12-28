@@ -78,8 +78,8 @@ def default_settings() -> dict[str, Any]:
         "speed": 0.5,
         "max_batches": 0,
         "show_overlay": True,
-        "follow_cursor": True,
         "virtual_cursor": True,
+        "background_input": False,
         "drawing_on": True,
         "drawings_visible": True,
         "pointer_speed": "normal",
@@ -105,7 +105,7 @@ def default_settings() -> dict[str, Any]:
         "tts_custom_voice": "alloy",
         "decider_mode": "local",  # local | laya | systemone | same | provider | custom
         "laya_url": "http://127.0.0.1:8000/v1",
-        "laya_model": "",
+        "laya_model": "convaiinnovations/laya-multilingual",
         "systemone_url": "http://127.0.0.1:8000",
         "systemone_model": "omlab/VLX-Decide-1.0-2B",
         "systemone_api_key": "",
@@ -127,6 +127,7 @@ def default_settings() -> dict[str, Any]:
         "capture_mode": "screen",
         "let_model_see": False,
         "memory_enabled": True,
+        "theme": "system",
         "mcp_http_port": 8767,
         "mcp_http_autostart": False,
         "mcp_token": "",
@@ -155,6 +156,7 @@ def _normalize_mode(settings: dict[str, Any]) -> None:
         settings["mode"] = "guide"
     if not settings["drive_consent"] and settings.get("mode") in LIVE_MODES:
         settings["mode"] = "guide"
+    settings["laya_model"] = str(settings.get("laya_model") or "convaiinnovations/laya-multilingual").strip()
     strategy = str(settings.get("execution_strategy") or "smart").strip().lower()
     if strategy not in ("smart", "planner", "realtime"):
         strategy = "smart"
@@ -468,6 +470,34 @@ class DesktopRuntime:
                 tmp.unlink(missing_ok=True)
             except Exception:
                 pass
+
+    def optimize_text(self, text: str, source: str = "desktop") -> str:
+        raw = str(text or "").strip()
+        if not raw or len(raw) < 2:
+            return raw
+        settings = load_settings()
+        try:
+            spec = resolve_spec(settings["provider"], settings["model"])
+            cfg = load_config(
+                overrides={
+                    "provider": spec,
+                    "reasoning_effort": str(settings.get("reasoning_effort", "none")),
+                }
+            )
+            from .providers import get_provider
+            from .intent import optimize_user_text
+
+            provider = get_provider(spec, cfg)
+            return asyncio.run(
+                optimize_user_text(
+                    raw,
+                    provider,
+                    language=str(settings.get("voice_language") or "zh"),
+                    source=source,
+                )
+            ) or raw
+        except Exception:
+            return raw
 
     @staticmethod
     def _win_no_window() -> dict[str, Any]:
@@ -1880,7 +1910,7 @@ class DesktopRuntime:
             obs_edge, _ = adaptive_max_edge(display, spd)
             w, h = fit_size(int(display.width_pt * display.scale), int(display.height_pt * display.scale), obs_edge)
             frame = Frame(seq=1, t=0.0, width=w, height=h, jpeg=b"", display=display)
-            use_virtual_cursor = bool(settings.get("virtual_cursor", True))
+            use_virtual_cursor = True
 
             def _capture_live_frame() -> Frame:
                 import io
@@ -2034,6 +2064,34 @@ class DesktopRuntime:
             except Exception:
                 pass
         return self.laya_status()
+
+    def uninstall_laya(self) -> dict[str, Any]:
+        import shutil
+
+        self.stop_laya_server()
+        venv_dir, _, _ = _laya_venv_paths()
+        try:
+            shutil.rmtree(venv_dir, ignore_errors=True)
+        except Exception as exc:
+            raise RuntimeError(f"卸载 Laya 失败：{exc}") from exc
+        with self.lock:
+            self.laya_install = {"status": "idle", "note": "", "error": ""}
+        return self.laya_status()
+
+    def _hide_agent_cursor(self, *, broadcast: bool = True) -> None:
+        with self.lock:
+            seq = int(self.agent_cursor.get("seq", 0)) + 1
+            self.agent_cursor = {
+                "visible": False,
+                "x": float(self.agent_cursor.get("x") or 0.0),
+                "y": float(self.agent_cursor.get("y") or 0.0),
+                "action": "hide",
+                "label": "",
+                "seq": seq,
+                "ts": time.time(),
+            }
+        if broadcast:
+            self.broadcast()
 
     def _sync_primary_locked(self) -> None:
         if self.active_tasks:
@@ -2229,6 +2287,16 @@ class DesktopRuntime:
         )
         return self.start_task(prompt, mode=mode)
 
+    def dismiss_interrupted(self) -> bool:
+        with self.lock:
+            had = self.last_interrupted is not None
+            self.last_interrupted = None
+            if self.status_note == "已停止（可点击继续执行）":
+                self.status_note = ""
+        if had:
+            self.broadcast()
+        return True
+
     def _finish(self, task: dict[str, Any], summary: str, failed: bool) -> None:
         with self.lock:
             tid = task["id"]
@@ -2284,6 +2352,16 @@ class DesktopRuntime:
                 self.current = None
                 self.status = "idle" if stopped else "error" if failed else task["state"]
                 self.status_note = "已停止（可点击继续执行）" if stopped else summary[:120]
+                seq = int(self.agent_cursor.get("seq", 0)) + 1
+                self.agent_cursor = {
+                    "visible": False,
+                    "x": float(self.agent_cursor.get("x") or 0.0),
+                    "y": float(self.agent_cursor.get("y") or 0.0),
+                    "action": "hide",
+                    "label": "",
+                    "seq": seq,
+                    "ts": time.time(),
+                }
             self.broadcast()
 
     def _run_worker(self, task, spec, settings, reply=None):
@@ -2437,7 +2515,7 @@ class DesktopRuntime:
             )
             if fp is not None:
                 task["route"] = "instant"
-                exec_backend = make_input_backend(True, background=is_bg)
+                exec_backend = make_input_backend(True, background=is_bg, virtual_cursor=bool(settings.get("virtual_cursor", True)))
                 executor = Executor(exec_backend, clock, killswitch, live=True, background=is_bg)
                 geo_frame = Frame(b"", int(display.width_pt), int(display.height_pt), 0.0, display=display)
                 try:
@@ -2514,7 +2592,10 @@ class DesktopRuntime:
         if killswitch.stopped:
             return "", False
 
-        use_virtual_cursor = bool(settings.get("virtual_cursor", True))
+        # The agent pointer is part of drive execution, not an optional
+        # decoration: always publish it so the user can see the virtual mouse
+        # even when an older settings record disabled the former toggle.
+        use_virtual_cursor = True
 
         def on_pointer(px: float, py: float, action: str, label: str = "") -> None:
             with self.lock:
@@ -2532,16 +2613,36 @@ class DesktopRuntime:
 
         ring = FrameRing(cfg.ring_size)
         backend = make_backend("auto", cfg.exclude_bundle_ids)
-        exec_backend = make_input_backend(live, background=is_bg, virtual_cursor=use_virtual_cursor)
+        background_input = bool(settings.get("background_input", False))
+        input_background = is_bg or (live and background_input)
+        input_mode = "background-process" if input_background else "foreground-cua"
+        task["input_mode"] = input_mode
+        self._append_step(task, f"输入路径：{input_mode}")
+        exec_backend = make_input_backend(live, background=input_background, virtual_cursor=use_virtual_cursor)
+        yield_gate = None
+        if live and not is_bg:
+            from .act.yield_gate import UserYieldGate
+
+            yield_gate = UserYieldGate(
+                mouse_move_s=1.5,
+                mouse_click_s=2.5,
+                key_s=2.8,
+                on_yield=lambda reason: (
+                    self._hide_agent_cursor(),
+                    self._append_step(task, f"自动让位：{reason}（停手后自动恢复，连按 Esc 可彻底停止）"),
+                ),
+                on_resume=lambda: self._append_step(task, "已自动恢复执行"),
+            )
         executor = Executor(
             exec_backend,
             clock,
             killswitch,
             live=live,
-            background=is_bg,
+            background=input_background,
             virtual_cursor=use_virtual_cursor,
             pointer_speed=str(settings.get("pointer_speed") or "normal"),
             pointer_callback=on_pointer if use_virtual_cursor else None,
+            yield_gate=yield_gate,
         )
         # Option C (SkyDive-style): record the user's starting physical cursor ONCE at task start,
         # glide smoothly target-to-target without per-step snap-back, listen for real user physical
@@ -2559,16 +2660,31 @@ class DesktopRuntime:
                 import math as _math
                 from .act.interrupt import UserInputMonitor
 
-                tol_map = {"sensitive": 24.0, "standard": 65.0, "loose": 140.0}
-                move_threshold = tol_map.get(str(settings.get("pointer_tolerance") or "standard").lower(), 65.0)
+                tol_map = {"sensitive": 24.0, "standard": 55.0, "loose": 120.0}
+                move_threshold = tol_map.get(str(settings.get("pointer_tolerance") or "standard").lower(), 55.0)
                 started_mono = time.monotonic()
                 move_anchor: list[tuple[float, float, float] | None] = [None]
+                modifier_keycodes = (
+                    {0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}
+                    if sys.platform == "win32"
+                    else {54, 55, 56, 57, 58, 59, 60, 61, 62, 63}
+                )
 
-                def _on_real_user_input(kind: str, _keycode: int | None, at: float) -> None:
+                def _hard_stop(reason: str) -> None:
+                    self._hide_agent_cursor()
+                    killswitch.trigger(reason)
+
+                def _yield(kind: str, reason: str, at: float) -> None:
+                    if yield_gate is not None:
+                        yield_gate.note_user_input(kind, reason, now=at)
+                    else:
+                        _hard_stop(reason)
+
+                def _on_real_user_input(kind: str, keycode: int | None, at: float) -> None:
                     if killswitch.stopped or (at - started_mono) < 0.45:
                         return
                     if kind == "mouse_move":
-                        pos = exec_backend.cursor_position() if hasattr(exec_backend, "cursor_position") else None
+                        pos = getattr(input_monitor, "last_pointer", None) if input_monitor is not None else None
                         if pos is None:
                             return
                         anc = move_anchor[0]
@@ -2576,22 +2692,28 @@ class DesktopRuntime:
                             move_anchor[0] = (pos[0], pos[1], at)
                             return
                         if _math.hypot(pos[0] - anc[0], pos[1] - anc[1]) >= move_threshold:
-                            killswitch.trigger("检测到物理鼠标移动，已立即让位交还控制权。")
+                            move_anchor[0] = (pos[0], pos[1], at)
+                            _yield(kind, "检测到物理鼠标移动，已暂时让位。", at)
                         return
-                    if kind in ("mouse_down", "mouse_drag"):
-                        killswitch.trigger("检测到物理鼠标点击，已立即让位交还控制权。")
+                    if kind in ("mouse_down", "mouse_drag", "scroll"):
+                        _yield(kind, "检测到物理鼠标输入，已暂时让位。", at)
+                        return
+                    if kind == "key_down" and (keycode is None or int(keycode) not in modifier_keycodes):
+                        _yield(kind, "检测到物理键盘输入，已暂时让位。", at)
 
                 input_monitor = UserInputMonitor(
                     killswitch,
                     on_user_input=_on_real_user_input,
-                    on_kill=lambda: killswitch.trigger("检测到连按 Esc，已紧急停止任务。"),
+                    on_kill=lambda: _hard_stop("检测到连按 Esc，已紧急停止任务。"),
                 ).start()
+                if input_monitor.error:
+                    self._append_step(task, f"提示：物理输入监测不可用（{input_monitor.error}）")
                 executor.user_event_count = lambda: input_monitor.user_events if input_monitor else 0
             except Exception:
                 input_monitor = None
         tele = Telemetry(cfg.runs_dir, clock)
         tele.event("desktop_route", route=route.kind, mode=task["mode"],
-                   source=task["source"], plan_first=route.plan_first)
+                   source=task["source"], plan_first=route.plan_first, input_mode=input_mode)
         capturer = Capturer(
             backend,
             display,
@@ -2702,9 +2824,10 @@ class DesktopRuntime:
                 ax_chain = element_chain
             ax_elements = LiveAXElementStore(display)
 
-        # Goal-driven execution: unlimited batches by default (guarded by loop detection,
+        # Goal-driven execution: unlimited batches when max_batches is 0 (guarded by loop detection,
         # auto context compaction, and emergency stop shortcut).
-        effective_turns = 999
+        raw_batches = int(settings.get("max_batches") or 0)
+        effective_turns = raw_batches if raw_batches > 0 else 0
         task_timeout_s = float(task.get("timeout_s") or 0.0)
         # Goal-driven completion by default (0 = no artificial time cutoff; guarded by loop detection & user stop).
         effective_seconds = task_timeout_s if task_timeout_s > 0 else 0.0
@@ -2750,6 +2873,16 @@ class DesktopRuntime:
         )
         brain.capturer = capturer
         brain.task_notes = task["notes"]
+        brain.yield_gate = yield_gate
+        ax_observer = None
+        if live and not is_bg and sys.platform == "darwin":
+            try:
+                from .harness.ax_observer import AXInvalidationMonitor
+
+                ax_observer = AXInvalidationMonitor(on_change=capturer.trigger_now).start()
+                brain.ax_observer = ax_observer
+            except Exception:
+                ax_observer = None
         try:
             task_text = task["title"]
             from .act.executor import match_installed_apps_for_text
@@ -2761,6 +2894,7 @@ class DesktopRuntime:
             )
 
             matched_apps = match_installed_apps_for_text(task_text)
+            brain.matched_apps = matched_apps
             history: list[str] = []
             with self.lock:
                 if settings.get("memory_enabled", True) and self.session_context:
@@ -2957,18 +3091,24 @@ class DesktopRuntime:
                         task["outcome"] = result.status
             return summary, failed
         finally:
+            if ax_observer is not None:
+                try:
+                    ax_observer.stop()
+                except Exception:
+                    pass
             if input_monitor is not None:
                 try:
                     input_monitor.stop()
                 except Exception:
                     pass
             # SkyDive-style task-end cursor return: restore once to where the user started,
-            # ONLY when the task finished normally (never pull back if user took over via mouse!).
+            # ONLY when the task finished normally without any user intervention.
             if (
                 initial_cursor is not None
                 and live
                 and not is_bg
                 and not killswitch.stopped
+                and (yield_gate is None or yield_gate.interventions == 0)
                 and executor.held.button is None
                 and hasattr(exec_backend, "glide_to")
             ):
@@ -2981,8 +3121,7 @@ class DesktopRuntime:
                     )
                 except Exception:
                     pass
-            if use_virtual_cursor:
-                on_pointer(0.0, 0.0, "hide", "")
+            self._hide_agent_cursor(broadcast=False)
             with self.lock:
                 if tid in self._controls:
                     self._controls[tid]["brain_task"] = None
@@ -3083,6 +3222,11 @@ def make_handler(runtime: DesktopRuntime):
 
                 self._send_json(200, detect())
                 return
+            if path == "/api/accounts/cli-models":
+                from .accounts import codex_models
+
+                self._send_json(200, {"models": codex_models()})
+                return
             if path == "/api/voice/status":
                 from .audio import local_speech, local_tts
 
@@ -3156,6 +3300,10 @@ def make_handler(runtime: DesktopRuntime):
                 if path == "/api/realtime/test":
                     self._send_json(200, asyncio.run(rt.probe(load_settings(), body.get("engine"))))
                     return
+                if path == "/api/text/optimize":
+                    source = str(body.get("source") or "desktop")
+                    self._send_json(200, {"text": runtime.optimize_text(str(body.get("text") or ""), source)})
+                    return
                 if path == "/api/task/run":
                     task = runtime.start_task(
                         str(body.get("text") or ""),
@@ -3167,6 +3315,10 @@ def make_handler(runtime: DesktopRuntime):
                 if path == "/api/task/resume":
                     task = runtime.resume_task(body.get("mode"))
                     self._send_json(200, {"task": task})
+                    return
+                if path == "/api/task/dismiss":
+                    ok = runtime.dismiss_interrupted()
+                    self._send_json(200, {"ok": ok})
                     return
                 if path == "/api/task/stop":
                     tid = str(body.get("id") or "").strip() or None
@@ -3194,6 +3346,9 @@ def make_handler(runtime: DesktopRuntime):
                     return
                 if path == "/api/decider/laya/stop":
                     self._send_json(200, runtime.stop_laya_server())
+                    return
+                if path == "/api/decider/laya/uninstall":
+                    self._send_json(200, runtime.uninstall_laya())
                     return
                 if path == "/api/decider/test":
                     from .decide.systemone import probe_endpoint
@@ -3377,7 +3532,7 @@ def make_handler(runtime: DesktopRuntime):
                         access_token=str(body.get("access_token") or ""),
                         refresh_token=str(body.get("refresh_token") or ""),
                         expires_at=float(body.get("expires_at") or 0.0),
-                        client_id=str(body.get("client_id") or ""),
+                        client_id=str(body.get("client_id") or preset.get("client_id") or ""),
                         client_secret=str(body.get("client_secret") or ""),
                         authorize_url=str(body.get("authorize_url") or preset["authorize_url"]),
                         token_url=str(body.get("token_url") or preset["token_url"]),

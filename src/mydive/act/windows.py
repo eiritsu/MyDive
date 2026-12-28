@@ -12,6 +12,7 @@ from ctypes import wintypes
 
 from .._win32 import OUR_TAG, ensure_dpi_aware
 from .events import OSEvent
+from .quartz import mark_agent_key, mark_agent_point
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
@@ -225,6 +226,7 @@ class WindowsBackend:
         if dist <= 6.0:
             if stop_check and stop_check():
                 return False
+            mark_agent_point(float(tx), float(ty))
             self._dispatch(self._move_inputs(float(tx), float(ty)))
             self._last_bg_point = (float(tx), float(ty))
             if on_step:
@@ -245,6 +247,7 @@ class WindowsBackend:
             eased = 1.0 - (1.0 - t) ** 3
             ix = sx + dx * eased
             iy = sy + dy * eased
+            mark_agent_point(ix, iy)
             self._dispatch(self._move_inputs(ix, iy))
             self._last_bg_point = (ix, iy)
             if on_step:
@@ -368,11 +371,20 @@ class WindowsBackend:
             inputs: list[INPUT] = []
             # Mouse down/up and scroll act at the cursor: position it first when
             # the event carries coordinates, matching QuartzBackend's placement.
+            mark_pt: tuple[float, float] | None = None
             if e.x is not None and e.y is not None:
                 self._last_bg_point = (e.x, e.y)
+                mark_pt = (float(e.x), float(e.y))
                 inputs += self._move_inputs(e.x, e.y)
             elif self.virtual_cursor and self._last_bg_point is not None and e.kind in {"mouse_down", "mouse_up", "scroll"}:
+                mark_pt = (float(self._last_bg_point[0]), float(self._last_bg_point[1]))
                 inputs += self._move_inputs(self._last_bg_point[0], self._last_bg_point[1])
+            elif self._last_bg_point is not None:
+                mark_pt = (float(self._last_bg_point[0]), float(self._last_bg_point[1]))
+            else:
+                cur_pt = self.cursor_position()
+                if cur_pt is not None:
+                    mark_pt = cur_pt
             if e.kind == "mouse_down":
                 if e.button not in BUTTON_DOWN:
                     raise ValueError(f"unknown mouse button {e.button!r}")
@@ -389,6 +401,8 @@ class WindowsBackend:
                 import math
 
                 if inputs:
+                    if mark_pt is not None:
+                        mark_agent_point(mark_pt[0], mark_pt[1])
                     self._dispatch(inputs)
                     inputs = []
                     time.sleep(0.010)
@@ -416,16 +430,21 @@ class WindowsBackend:
                     if wx[idx]:
                         tick.append(_mouse_input(MOUSEEVENTF_HWHEEL, data=wx[idx]))
                     if tick:
+                        if mark_pt is not None:
+                            mark_agent_point(mark_pt[0], mark_pt[1])
                         self._dispatch(tick)
                         if idx < steps - 1:
                             time.sleep(0.011)
                 return
+            if mark_pt is not None:
+                mark_agent_point(mark_pt[0], mark_pt[1])
             self._dispatch(inputs)
             return
         if e.kind in {"key_down", "key_up"}:
             vk = VK_NAMES.get(e.key or "")  # already canonicalized by the parser
             if vk is None:
                 raise ValueError(f"unavailable key on Windows: {e.key!r}")
+            mark_agent_key(vk)
             self._dispatch(self._vk_inputs(vk, up=e.kind == "key_up"))
             return
         if e.kind == "unicode":
@@ -436,6 +455,7 @@ class WindowsBackend:
             for ch in text:
                 vk = VK_NAMES["return"] if ch in ("\n", "\r") else VK_NAMES["tab"] if ch == "\t" else None
                 if vk is not None:
+                    mark_agent_key(vk)
                     inputs.extend(self._vk_inputs(vk, up=False))
                     inputs.extend(self._vk_inputs(vk, up=True))
                     continue
@@ -444,6 +464,8 @@ class WindowsBackend:
                     code_unit = units[i] | (units[i + 1] << 8)
                     inputs.append(_key_input(scan=code_unit, flags=KEYEVENTF_UNICODE))
                     inputs.append(_key_input(scan=code_unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+            if inputs:
+                mark_agent_key(0)
             self._dispatch(inputs)
             if inputs:
                 time.sleep(0.004)

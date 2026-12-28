@@ -13,11 +13,12 @@ import asyncio
 import re
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from typing import Callable, TextIO, Protocol
 
 from ..act.events import HeldState, OSEvent
+from ..act.yield_gate import USER_YIELDED_REOBSERVE
 from ..act.executor import ExecResult
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
@@ -167,7 +168,7 @@ class BrainConfig:
     max_tokens: int | None = None
     # Per-chunk network stall timeout (reset by reasoning keepalive heartbeats) and
     # maximum total thinking wait before the first visible command token arrives.
-    planner_stream_timeout_s: float = 35.0
+    planner_stream_timeout_s: float = 60.0
     planner_thinking_timeout_s: float = 90.0
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
@@ -504,7 +505,15 @@ class Brain:
         self._last_resolved_target: str | None = None
         self._last_scroll_dy: int = 0
         self.viewport_ledger = None
+        self._pane_ledger = None
+        self._pane_owner: str = ""
+        self._pane_boundaries: list[str] = []
+        self._sparse_ax_apps: set[str] = set()
         self.scan_scroll_used: bool = False
+        self.yield_gate = None
+        self.ax_observer = None
+        self.matched_apps: list[str] | None = None
+        self._yielded_this_turn = False
         self._prev_ax_lines: list[str] | None = None
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
@@ -532,6 +541,11 @@ class Brain:
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
 
     # ------------------------------------------------------------------ utils
+    def _reset_pane_memory(self) -> None:
+        self._pane_ledger = None
+        self._pane_owner = ""
+        self._pane_boundaries.clear()
+
     def _log(self, type_: str, **fields) -> None:
         if self.telemetry:
             self.telemetry.event(type_, **fields)
@@ -1340,6 +1354,17 @@ class Brain:
             actual_owner = (winfo or {}).get("owner") or self.frontmost_app()
             ek = _norm_owner_key(self._locked_app)
             ak = _norm_owner_key(actual_owner)
+            if cmd.verb in ("type", "press") and ak in ("mydive", "electron") and ek and ek not in ("mydive", "electron"):
+                # Never dump keystrokes into MyDive's own floating window; re-activate target app first.
+                try:
+                    await self.executor.execute(
+                        Command(index=cmd.index, verb="open", args={"text": self._locked_app}, raw=f'open "{self._locked_app}"'),
+                        frame,
+                    )
+                    actual_owner = self.frontmost_app()
+                    ak = _norm_owner_key(actual_owner)
+                except Exception:
+                    pass
             if ek and ak and ek != ak and ek not in ak and ak not in ek:
                 if assessment is not None:
                     assessment.cancel()
@@ -1556,6 +1581,20 @@ class Brain:
         if res.error == STOPPED_BEFORE_SEND:
             self._skip_stopped(cmd, timing, held)  # the sink saw the stop before it posted
             return
+        if res.error == USER_YIELDED_REOBSERVE:
+            self._yielded_this_turn = True
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "allow"
+            timing.extra["user_yielded"] = True
+            self.confirmed.append(f"{cmd.as_written} (paused for user input; re-observing)")
+            self.feedback.append(
+                "User intervened briefly; check this fresh screenshot before continuing. Do not repeat actions blindly."
+            )
+            capturer = getattr(self, "capturer", None)
+            if capturer is not None and hasattr(capturer, "trigger_now"):
+                capturer.trigger_now()
+            self._finish_timing(timing)
+            return
         if verdict.fast and res.error and res.error.startswith(AX_FOCUS_FAILED):
             # The fast path assumed AX focus. The field refused it, and the
             # client did not fall back to a click or keys at the element's
@@ -1591,6 +1630,17 @@ class Brain:
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
+            if cmd.verb == "open":
+                self._reset_pane_memory()
+            elif cmd.verb in ("click", "click_text", "double") and "x" in cmd.args and "y" in cmd.args:
+                from ..local_vision import frontmost_window_info
+
+                wi = frontmost_window_info(frame)
+                if wi is not None and wi.get("bounds_px"):
+                    wx1, _, wx2, _ = wi["bounds_px"]
+                    rel_x = (int(cmd.args["x"]) - wx1) / max(1, wx2 - wx1)
+                    if rel_x < 0.36:
+                        self._reset_pane_memory()
             if cmd.verb not in ("inspect", "wait", "note", "say"):
                 self._turn_progress = True
             if cmd.verb in ("click", "double", "move", "scroll") and "x" in cmd.args and "y" in cmd.args:
@@ -1865,6 +1915,20 @@ class Brain:
 
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
+        self._yielded_this_turn = False
+        if self.yield_gate is not None:
+            if self.yield_gate.is_yielding():
+                await self.yield_gate.wait_clear(self.killswitch)
+                if self._stopping():
+                    return 0, True
+            if self.yield_gate.consume_fresh_frame() is not None:
+                capturer = getattr(self, "capturer", None)
+                if capturer is not None and hasattr(capturer, "trigger_now"):
+                    capturer.trigger_now()
+                    await self.ring.wait_for(lambda _f: True, timeout=0.20)
+                self.feedback.append(
+                    "User intervened briefly; use this fresh screenshot to decide what to do next. Do not repeat actions blindly."
+                )
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
         self.draw_budget.new_turn()
@@ -1890,7 +1954,7 @@ class Brain:
                         frame,
                         None,
                         frontmost_only=True,
-                        limit=110,
+                        limit=80,
                         space=self.space,
                     )
                 self._ocr_cache = (frame.seq, lines, scope)
@@ -1901,11 +1965,23 @@ class Brain:
         async def _wait_elements():
             return await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
 
-        # App-agnostic perception: run AX element scan; automatically attach frontmost-window OCR
-        # whenever AX elements are sparse (< 24 elements) so every app (WeChat, Feishu, DingTalk,
-        # Slack, Electron, Qt, webviews, games) gets crisp text & @x,y coordinates.
-        self.table = await _wait_elements()
-        if not self.table or len(self.table) < 24:
+        front_key = (front_app or "").strip().lower()
+        if self._pane_owner and front_key and front_key != self._pane_owner.strip().lower():
+            self._reset_pane_memory()
+        # App-agnostic perception: cache apps whose AX tree is empty (e.g. Qt/WeChat) so
+        # subsequent turns skip the fruitless ~200ms AX scan and go straight to OCR.
+        if front_key and front_key in self._sparse_ax_apps:
+            self.table = None
+        else:
+            self.table = await _wait_elements()
+            if front_key and not self.table:
+                self._sparse_ax_apps.add(front_key)
+        skip_init_ocr = False
+        if turn == 1 and getattr(self, "matched_apps", None):
+            from ..harness.fence import should_skip_initial_ocr
+
+            skip_init_ocr = should_skip_initial_ocr(self.task, front_app, self.matched_apps)
+        if not skip_init_ocr and (not self.table or len(self.table) < 18):
             ocr_lines, ocr_scope = await _run_ocr()
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
@@ -2008,6 +2084,15 @@ class Brain:
 
             ax_for_turn, _ = compute_ax_diff(self._prev_ax_lines, raw_ax)
             self._prev_ax_lines = list(raw_ax)
+        pane_evidence = ""
+        if self._pane_ledger is not None and self._pane_ledger.screen_count > 0:
+            bounds_desc = ", ".join(self._pane_boundaries) if self._pane_boundaries else "in progress"
+            pane_body = self._pane_ledger.render_ledger(max_chars=8000)
+            pane_evidence = (
+                f"Collected {self._pane_ledger.screen_count} screen(s) in current view; "
+                f"reached boundaries: {bounds_desc}. Do NOT re-scroll ranges already covered below.\n"
+                f"{pane_body}"
+            )
         parts = dict(
             task=self.task,
             frame=frame,
@@ -2032,6 +2117,7 @@ class Brain:
             last_pointer_note=last_pointer_note,
             ocr_lines=ocr_lines or None,
             ocr_scope=ocr_scope,
+            pane_evidence=pane_evidence,
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
@@ -2090,8 +2176,8 @@ class Brain:
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
                 await self._dispatch(cmd, timing, frame, assessment, plan)
-                if self.killswitch.stopped or timing.extra.get("skipped"):
-                    continue  # the lines left in the queue are skipped as interrupted
+                if self.killswitch.stopped or timing.extra.get("skipped") or self._yielded_this_turn:
+                    continue  # the lines left in the queue are skipped as interrupted or paused for user
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
@@ -2113,10 +2199,13 @@ class Brain:
         done_queued = False
         planning = False
         turn_has_reader = False
-        _read_before_done = frozenset({"browser", "fetch", "cmd", "scan_scroll", "inspect"})
+        turn_has_typed = False
+        turn_has_nav_click = False
+        last_inspect_raw: str | None = None
+        _read_before_done = frozenset({"browser", "fetch", "cmd", "scan_scroll", "inspect", "scroll"})
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued, turn_has_reader
+            nonlocal n_cmds, done_queued, turn_has_reader, turn_has_typed, turn_has_nav_click, last_inspect_raw
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -2130,20 +2219,52 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     continue
+                if p.verb == "inspect" and p.raw == last_inspect_raw:
+                    self.print(f"skipped duplicate inspect: {p.raw}")
+                    self._log("duplicate_inspect_skipped", turn=turn, raw=p.raw)
+                    continue
                 if turn_has_reader and p.verb in ("done", "answer", "el_answer"):
                     # Do not let a model hallucinate final findings in the same turn as
-                    # browser/fetch/cmd/scan_scroll/inspect before seeing its actual output.
+                    # browser/fetch/cmd/scan_scroll/inspect/scroll before seeing its actual output.
                     self.print(f"deferred premature {p.verb} in same turn as data-reading command")
                     self._log("premature_done_deferred", turn=turn, verb=p.verb)
                     self.feedback.append(
                         f"Deferred premature {p.verb} emitted in the same turn as a data-reading command "
                         "before seeing its output. Read the actual tool result below, then write your grounded structured Markdown done/answer."
                     )
+                    done_queued = True
+                    continue
+                if turn_has_typed and p.verb in ("click_text", "scan_scroll"):
+                    # Universal UI fence: never blindly OCR-click or scroll in the same turn as typing
+                    # before inspecting the updated dropdown/results on the next screenshot.
+                    self.print(f"deferred blind {p.verb} after typing in same turn")
+                    self._log("blind_followup_deferred", turn=turn, after="type", verb=p.verb)
+                    self.feedback.append(
+                        f"Deferred {p.verb} in the same turn after typing; inspect the updated UI/dropdown on the next screenshot first."
+                    )
+                    done_queued = True
+                    continue
+                if turn_has_nav_click and p.verb == "scan_scroll":
+                    # Universal UI fence: verify what actually opened after click/open before scrolling.
+                    self.print("deferred blind scan_scroll after view-changing click/open in same turn")
+                    self._log("blind_followup_deferred", turn=turn, after="click_or_open", verb=p.verb)
+                    self.feedback.append(
+                        "Deferred scan_scroll in the same turn after a view-changing click/open; inspect the opened view first, then scroll."
+                    )
+                    done_queued = True
                     continue
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
+                if p.verb == "inspect":
+                    last_inspect_raw = p.raw
+                elif p.verb in MUTATING:
+                    last_inspect_raw = None
                 if p.verb in _read_before_done:
                     turn_has_reader = True
+                if p.verb in ("type", "el_type"):
+                    turn_has_typed = True
+                if p.verb in ("open", "click", "click_text", "double", "el_press"):
+                    turn_has_nav_click = True
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
@@ -2225,6 +2346,11 @@ class Brain:
                 if "\n" in chunk or "\r" in chunk:
                     parsed = parser.feed(chunk)
                     handle(parsed, now, line_start)
+                    if done_queued and (turn_has_reader or turn_has_typed or turn_has_nav_click):
+                        # Stop waiting for discarded trailing tokens after a deferred action/done.
+                        with suppress(Exception):
+                            await stream.aclose()
+                        break
                     line_start = now if parser.buffer.strip() else None
                 else:
                     parser.feed(chunk)
@@ -2514,6 +2640,12 @@ class Brain:
 
         if self.viewport_ledger is None:
             self.viewport_ledger = ViewportLedger()
+        if self._pane_ledger is None:
+            self._pane_ledger = ViewportLedger()
+            from ..local_vision import frontmost_window_info
+
+            wi = frontmost_window_info(frame)
+            self._pane_owner = str((wi or {}).get("owner") or self.frontmost_app() or self._locked_app or "")
         acts = CheckedActions(self)
         acts.locked_app = self._locked_app
         raw_x = cmd.args.get("x")
@@ -2521,31 +2653,55 @@ class Brain:
         # Convert pixel coords from Planner to 0-1000 norm coords when provided
         nx = max(0, min(1000, round(raw_x * 1000.0 / frame.width))) if (raw_x is not None and frame.width > 0) else None
         ny = max(0, min(1000, round(raw_y * 1000.0 / frame.height))) if (raw_y is not None and frame.height > 0) else None
+        direction = str(cmd.args.get("direction") or "up")
         res = await run_scan_scroll(
             acts,
             frame,
-            direction=str(cmd.args.get("direction") or "up"),
+            direction=direction,
             x=nx,
             y=ny,
-            max_steps=int(cmd.args.get("max_steps") or 8),
+            max_steps=int(cmd.args.get("max_steps") or 0),
             stop_when=list(cmd.args.get("stop_when") or []),
             ledger=self.viewport_ledger,
-            initial_ocr_lines=self._prev_ocr_lines,
+            pane_ledger=self._pane_ledger,
+            initial_ocr_lines=(self._prev_ocr_lines if self.space == "norm1000" else None),
+            initial_ocr_space=self.space,
         )
         self.scan_scroll_used = True
-        if res.final_ocr_lines:
+        if res.final_ocr_lines and self.space == "norm1000":
             self._prev_ocr_lines = list(res.final_ocr_lines)
         timing.dispatched_t = self.clock.now()
         timing.extra["verdict"] = "allow"
         marker_note = f", matched {res.matched_marker!r}" if res.matched_marker else ""
+        if res.stopped_reason in ("matched_stop_when", "boundary_reached"):
+            btag = f"{direction}: {res.stopped_reason}" + (f" ({res.matched_marker})" if res.matched_marker else "")
+            if btag not in self._pane_boundaries:
+                self._pane_boundaries.append(btag)
         self.confirmed.append(
-            f"{cmd.as_written} (ok: {res.steps_executed} scrolls, {res.stopped_reason}{marker_note}, {res.captured_screens} screens)"
+            f"{cmd.as_written} (ok: {res.steps_executed} scrolls, {res.stopped_reason}{marker_note}, {res.captured_screens} total screens)"
         )
         if res.stitched_text:
-            self.feedback.append(
-                f"scan_scroll collected {res.captured_screens} screen(s) ({res.stopped_reason}{marker_note}). "
-                f"Stitched verbatim OCR (static sidebars filtered, earliest->latest):\n{res.stitched_text[:5200]}"
-            )
+            if res.stopped_reason == "max_steps_reached":
+                self.feedback.append(
+                    f"Reached step limit before stop marker or edge ({res.steps_executed} scrolls, {res.captured_screens} total screens); "
+                    "check Active Pane Evidence below — summarize with done if the target boundary is already covered, "
+                    f"otherwise continue with scan_scroll {direction} (omitting max_steps) instead of manual scrolls."
+                )
+            elif res.stopped_reason == "boundary_reached":
+                edge_note = (
+                    "Reached bottom scroll boundary (cannot scroll further down)."
+                    if direction == "down"
+                    else "Reached top scroll boundary (cannot scroll further up)."
+                )
+                self.feedback.append(
+                    f"{edge_note} ({res.steps_executed} scrolls, {res.captured_screens} total screens in Active Pane Evidence below). "
+                    "Do NOT re-scroll already-covered range; summarize directly with done if goal is met."
+                )
+            else:
+                self.feedback.append(
+                    f"scan_scroll finished ({res.steps_executed} scrolls, {res.stopped_reason}{marker_note}, {res.captured_screens} total screens in Active Pane Evidence below). "
+                    "Do NOT re-scroll already-covered range; summarize directly with done if goal is met."
+                )
         elif res.error:
             self.feedback.append(f"scan_scroll error: {res.error}")
         self._finish_timing(timing)
@@ -3052,7 +3208,7 @@ class Brain:
                     )
                     if self._after_repeat(changes0, result):
                         break
-                    if turn < self.cfg.max_turns:
+                    if self.cfg.max_turns <= 0 or turn < self.cfg.max_turns:
                         self._done_summary = None
                         continue
                     result.status, result.summary = "unverified", summary
@@ -3075,7 +3231,7 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
                         break
-                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                    if not self.cfg.dry_run and (self.cfg.max_turns <= 0 or turn < self.cfg.max_turns):
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."

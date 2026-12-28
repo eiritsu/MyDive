@@ -1,7 +1,7 @@
 {
   "name": "mydive-desktop",
   "productName": "MyDive",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "MyDive cross-platform voice-and-screen computer-use agent (macOS & Windows)",
   "main": "main.js",
   "scripts": {
@@ -30,6 +30,7 @@
       "icon": "assets/icon.icns",
       "identity": null,
       "extendInfo": {
+        "LSUIElement": true,
         "NSScreenCaptureUsageDescription": "运行任务时，MyDive 会将屏幕截图和指令发送给你选择的模型。",
         "NSDesktopCaptureUsageDescription": "运行任务时，MyDive 需要捕获桌面画面以识别界面元素。",
         "NSAudioCaptureUsageDescription": "MyDive 需要系统音频与语音采集权限以配合屏幕交互。",

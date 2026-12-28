@@ -7,10 +7,41 @@ listen-only tap in `interrupt.py` can tell agent input from user input.
 from __future__ import annotations
 
 import time
+import threading
+from collections import deque
 
 from .events import OSEvent
 
 OUR_TAG = 0x05C7D1FE  # "mydive" marker in kCGEventSourceUserData
+_AGENT_POINTS: deque[tuple[float, float, float]] = deque(maxlen=64)
+_AGENT_KEYS: deque[tuple[float, int]] = deque(maxlen=64)
+_AGENT_POINTS_LOCK = threading.Lock()
+
+
+def mark_agent_point(x: float, y: float) -> None:
+    with _AGENT_POINTS_LOCK:
+        _AGENT_POINTS.append((time.monotonic(), float(x), float(y)))
+
+
+def is_recent_agent_point(x: float, y: float, *, window_s: float = 0.45, radius: float = 20.0) -> bool:
+    now = time.monotonic()
+    with _AGENT_POINTS_LOCK:
+        while _AGENT_POINTS and now - _AGENT_POINTS[0][0] > window_s:
+            _AGENT_POINTS.popleft()
+        return any((x - px) ** 2 + (y - py) ** 2 <= radius * radius for _, px, py in _AGENT_POINTS)
+
+
+def mark_agent_key(code: int) -> None:
+    with _AGENT_POINTS_LOCK:
+        _AGENT_KEYS.append((time.monotonic(), int(code)))
+
+
+def is_recent_agent_key(code: int, *, window_s: float = 0.45) -> bool:
+    now = time.monotonic()
+    with _AGENT_POINTS_LOCK:
+        while _AGENT_KEYS and now - _AGENT_KEYS[0][0] > window_s:
+            _AGENT_KEYS.popleft()
+        return any(key == int(code) for _, key in _AGENT_KEYS)
 
 
 class QuartzBackend:
@@ -144,6 +175,7 @@ class QuartzBackend:
             if stop_check and stop_check():
                 return False
             ev = Q.CGEventCreateMouseEvent(self.source, Q.kCGEventMouseMoved, (float(tx), float(ty)), Q.kCGMouseButtonLeft)
+            mark_agent_point(float(tx), float(ty))
             self._post(ev, 0)
             self.last_bg_point = (float(tx), float(ty))
             if on_step:
@@ -167,6 +199,7 @@ class QuartzBackend:
             ix = sx + dx * eased
             iy = sy + dy * eased
             ev = Q.CGEventCreateMouseEvent(self.source, Q.kCGEventMouseMoved, (ix, iy), Q.kCGMouseButtonLeft)
+            mark_agent_point(ix, iy)
             self._post(ev, 0)
             self.last_bg_point = (ix, iy)
             if on_step:
@@ -247,6 +280,7 @@ class QuartzBackend:
             return
         if e.kind in {"mouse_move", "mouse_down", "mouse_up", "mouse_drag"}:
             x, y = (e.x, e.y) if e.x is not None else self._cursor()
+            mark_agent_point(x, y)
             down_t, up_t, drag_t, btn = self._mouse_types(e.button)
             if e.kind == "mouse_move":
                 etype = drag_t if self.buttons_down else Q.kCGEventMouseMoved
@@ -283,6 +317,7 @@ class QuartzBackend:
             if code is None:
                 code, extra = self.character_stroke(e.key) if len(e.key) == 1 else (e.keycode, 0)
             ev = Q.CGEventCreateKeyboardEvent(self.source, code, down)
+            mark_agent_key(code)
             self._post(ev, e.flags | extra)
             if down:
                 self.down_codes[e.key] = code
@@ -293,6 +328,7 @@ class QuartzBackend:
             return
         if e.kind == "unicode":
             for down in (True, False):
+                mark_agent_key(0)
                 ev = Q.CGEventCreateKeyboardEvent(self.source, 0, down)
                 Q.CGEventKeyboardSetUnicodeString(ev, len(e.text.encode("utf-16-le")) // 2, e.text)
                 self._post(ev, e.flags)
@@ -335,6 +371,7 @@ class QuartzBackend:
                 # Option C (SkyDive-style): pointer has already glided here via tagged mouse_move;
                 # send one final tagged mouse_move so Qt/AppKit/Electron updates hovered scroll view
                 # WITHOUT decoupling or freezing the user's physical mouse.
+                mark_agent_point(e.x, e.y)
                 mv = Q.CGEventCreateMouseEvent(self.source, Q.kCGEventMouseMoved, (float(e.x), float(e.y)), Q.kCGMouseButtonLeft)
                 self._post(mv, e.flags)
                 time.sleep(0.010)
@@ -343,6 +380,8 @@ class QuartzBackend:
                 sy, sx = ys[idx], xs[idx]
                 if sy == 0 and sx == 0:
                     continue
+                if e.x is not None and e.y is not None:
+                    mark_agent_point(e.x, e.y)
                 ev = Q.CGEventCreateScrollWheelEvent(self.source, Q.kCGScrollEventUnitPixel, 2, sy, sx)
                 if e.x is not None and e.y is not None:
                     Q.CGEventSetLocation(ev, (float(e.x), float(e.y)))

@@ -9,10 +9,13 @@
     html, body, .shell { height: 100%; overflow: hidden; background: var(--bg); }
     .shell { display: flex; }
 
+    /* Settings stays a calm workspace; accent color is reserved for selection and status. */
+    html, body, .shell { background: var(--bg); }
+
     /* Original MyDive Console Rail */
     .rail {
-      flex: 0 0 202px;
-      padding: 40px 12px 14px;
+      flex: 0 0 184px;
+      padding: 28px 10px 12px;
       background: var(--sidebar);
       border-right: 0.5px solid var(--hairline-strong);
       display: flex; flex-direction: column; gap: 14px;
@@ -20,56 +23,76 @@
     }
     .brand-head {
       display: flex; align-items: center; gap: 9px;
-      padding: 4px 8px 6px;
+      padding: 6px 8px 10px;
+    }
+    .brand-head img {
+      width: 28px; height: 28px; border-radius: 8px; flex-shrink: 0;
     }
     .brand-title { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; }
     .brand-tag {
       font-size: 10px; font-weight: 600; color: var(--accent);
-      background: var(--accent-soft); padding: 1px 6px; border-radius: 999px;
+      background: rgba(103, 217, 255, 0.10); padding: 1px 6px; border-radius: 999px;
     }
-    .nav-list { display: flex; flex-direction: column; gap: 3px; flex: 1; }
+    .nav-list { display: flex; flex-direction: column; gap: 2px; flex: 1; }
     .nav-item {
       display: flex; align-items: center; gap: 9px;
-      height: 34px; padding: 0 10px; border-radius: 9px;
-      border: 0.5px solid transparent; background: transparent; color: var(--ink2);
+      height: 32px; padding: 0 9px; border-radius: 8px;
+      border: 0.5px solid transparent; background: transparent; color: var(--ink3);
       font-size: 13px; font-weight: 500; text-align: left;
       transition: background 0.14s ease, color 0.14s ease;
     }
     .nav-item:hover { background: var(--hairline); color: var(--ink); }
     .nav-item.active {
       background: var(--accent-soft);
-      border-color: rgba(11, 139, 154, 0.28);
+      border-color: rgba(103, 217, 255, 0.24);
       color: var(--accent);
       font-weight: 600;
     }
     .nav-ico { width: 17px; height: 17px; display: grid; place-items: center; flex-shrink: 0; }
     .rail-foot {
-      padding: 9px 10px; border-radius: 9px;
-      background: var(--surface-sunken); border: 0.5px solid var(--hairline);
-      display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink2);
+      padding: 8px 9px; border-radius: 9px;
+      background: rgba(255, 255, 255, 0.025); border: 0.5px solid var(--hairline);
+      display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--ink3);
     }
 
     /* Main Workspace */
     .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
     .topbar {
-      padding: 14px 26px 11px;
+      padding: 20px 24px 13px;
       display: flex; align-items: center; justify-content: space-between;
       border-bottom: 0.5px solid var(--hairline);
       -webkit-app-region: drag; flex-shrink: 0;
     }
     .topbar-left { display: flex; flex-direction: column; gap: 1px; }
-    .pane-title { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
-    .pane-sub { font-size: 11.5px; color: var(--ink2); }
+    .pane-title { font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
+    .pane-sub { font-size: 12px; color: var(--ink3); }
+    .pane-sub, .row-sub, .hero-meta .subtle, .sec-head > .subtle { display: none; }
+    .bento-grid .subtle, .model-box .subtle, .tile-card .subtle { display: none; }
+    .built-in-field { color: var(--ink2); cursor: default; }
     #saveError:not(:empty) { padding: 4px 26px 4px; font-size: 12px; }
-    .content { flex: 1; overflow-y: auto; padding: 12px 26px 28px; display: flex; flex-direction: column; gap: 16px; }
+    .content { flex: 1; overflow-y: auto; padding: 16px 24px 26px; display: flex; flex-direction: column; gap: 14px; }
 
     /* Hero & Bento Primitives */
     .hero-card {
-      background: linear-gradient(135deg, var(--accent-soft) 0%, transparent 62%), var(--surface);
+      position: relative;
+      overflow: hidden;
+      background: var(--surface);
       border: 0.5px solid var(--hairline-strong);
       border-radius: 13px;
-      padding: 14px 16px;
+      padding: 13px 16px;
       display: flex; flex-direction: column; gap: 12px;
+    }
+    .hero-card::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 1.5px;
+      pointer-events: none;
+      background: linear-gradient(90deg, rgba(56, 189, 248, 0.50), rgba(129, 140, 248, 0.45), rgba(244, 114, 182, 0.35), rgba(52, 211, 153, 0.35));
+      -webkit-mask-image: linear-gradient(90deg, transparent 4%, #000 22%, #000 78%, transparent 96%);
+      mask-image: linear-gradient(90deg, transparent 4%, #000 22%, #000 78%, transparent 96%);
     }
     .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
     .hero-meta { display: flex; align-items: center; gap: 8px; }
@@ -90,7 +113,7 @@
 
     .card {
       background: var(--surface);
-      border: 0.5px solid var(--hairline-strong);
+      border: 0.5px solid var(--hairline);
       border-radius: 12px;
       overflow: hidden;
     }
@@ -103,7 +126,7 @@
     .voice-scroll-card::-webkit-scrollbar { display: none; }
     .row {
       display: flex; align-items: center; justify-content: space-between; gap: 14px;
-      padding: 11px 15px;
+      padding: 10px 14px;
       border-bottom: 0.5px solid var(--hairline);
     }
     .row.stack {
@@ -115,7 +138,7 @@
     .row:last-child { border-bottom: none; }
     .row-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
     .row-title { font-size: 13px; font-weight: 550; }
-    .row-sub { font-size: 11.5px; line-height: 1.5; color: var(--ink2); overflow-wrap: anywhere; }
+    .row-sub { font-size: 11.5px; line-height: 1.5; color: var(--ink3); overflow-wrap: anywhere; }
     .row-actions { display: flex; align-items: center; gap: 7px; flex-shrink: 0; flex-wrap: wrap; }
     .row-note { padding: 9px 15px; font-size: 11.5px; line-height: 1.55; color: var(--ink2); border-top: 0.5px solid var(--hairline); background: var(--surface-sunken); }
 
@@ -145,8 +168,8 @@
       transition: border-color 0.14s ease, box-shadow 0.14s ease;
     }
     .tile-card.active {
-      border-color: var(--accent);
-      box-shadow: 0 0 0 1.5px var(--accent-soft);
+      border-color: rgba(103, 217, 255, 0.52);
+      box-shadow: 0 0 0 1px var(--accent-soft), 0 6px 16px rgba(0, 0, 0, 0.18);
     }
     .tile-card.clickable { cursor: pointer; text-align: left; }
     .tile-card.clickable:hover { border-color: var(--accent); }
@@ -231,16 +254,16 @@
   <div class="shell">
     <aside class="rail">
       <div class="brand-head">
-        <img src="../assets/ray.svg" width="22" height="22" alt="" />
+        <img src="../assets/logo.svg" data-theme-logo width="28" height="28" alt="" />
         <span class="brand-title">MyDive</span>
         <span class="brand-tag">控制台</span>
       </div>
       <nav class="nav-list">
-        <button class="nav-item active" data-pane="models"><span class="nav-ico" data-ico="models"></span>模型与渠道</button>
-        <button class="nav-item" data-pane="control"><span class="nav-ico" data-ico="sliders"></span>操控与决策</button>
-        <button class="nav-item" data-pane="voice"><span class="nav-ico" data-ico="microphone"></span>语音交互</button>
+        <button class="nav-item active" data-pane="models"><span class="nav-ico" data-ico="models"></span>模型与规划</button>
+        <button class="nav-item" data-pane="control"><span class="nav-ico" data-ico="sliders"></span>操控与安全</button>
+        <button class="nav-item" data-pane="voice"><span class="nav-ico" data-ico="microphone"></span>语音</button>
         <button class="nav-item" data-pane="mcp"><span class="nav-ico" data-ico="terminal"></span>MCP &amp; CLI</button>
-        <button class="nav-item" data-pane="system"><span class="nav-ico" data-ico="privacy"></span>快捷键与权限</button>
+        <button class="nav-item" data-pane="system"><span class="nav-ico" data-ico="privacy"></span>权限与快捷键</button>
         <button class="nav-item" data-pane="about"><span class="nav-ico" data-ico="info"></span>关于</button>
       </nav>
       <div class="rail-foot">
@@ -254,7 +277,7 @@
       <div class="topbar">
         <div class="topbar-left">
           <div class="pane-title" id="paneTitle">模型与渠道</div>
-          <div class="pane-sub" id="paneSub">选择主规划模型、思考强度，并管理订阅账户与第三方渠道商</div>
+          <div class="pane-sub" id="paneSub"></div>
         </div>
       </div>
       <div id="saveError" class="error" role="alert"></div>

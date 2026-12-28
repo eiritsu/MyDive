@@ -1,9 +1,46 @@
 const input = $("askInput");
-let state, pending = false, connected = false, lastSpoken = "", lastConfirmId = "", confirmTick = null, wasRunning = false, confirmResolving = false;
+let state, pending = false, connected = false, lastSpoken = "", lastConfirmId = "", confirmTick = null, finishedHideTimer = null, wasRunning = false, confirmResolving = false;
+let staleAnswerDismissed = false;
+let hoverRoot = false;
+let stoppingTaskId = "";
+let lastStopAt = 0;
 let recording = false, transcribing = false;
 let mediaStream = null, audioCtx = null, audioProc = null, pcmChunks = [], recTimer = null, recStart = 0;
 let specId = 0, specPromise = null, specResult = "", specValid = false, specChunkCount = 0;
 let speechSeen = false, speechMs = 0, silenceMs = 0;
+
+function resizeInput() {
+  input.style.height = "auto";
+  const max = 132;
+  input.style.height = `${Math.min(input.scrollHeight, max)}px`;
+  input.style.overflowY = input.scrollHeight > max ? "auto" : "hidden";
+}
+
+function syncPinnedState() {
+  const hasTasks = Boolean(
+    (state?.active_tasks || []).length ||
+    (state?.queued_tasks || []).length ||
+    state?.current
+  );
+  const pinned = Boolean(recording || transcribing || state?.pending_confirm || hasTasks);
+  window.mydive.setPopoverPinned?.(pinned);
+  document.body.classList.toggle("voice-active", Boolean(recording || transcribing));
+}
+
+function scheduleFinishedCollapse(delayMs = 3000) {
+  clearTimeout(finishedHideTimer);
+  finishedHideTimer = setTimeout(() => {
+    const hasTasks = Boolean(
+      (state?.active_tasks || []).length ||
+      (state?.queued_tasks || []).length ||
+      state?.current
+    );
+    if (!pending && !recording && !transcribing && !hoverRoot && document.activeElement !== input && !hasTasks && !state?.pending_confirm) {
+      staleAnswerDismissed = true;
+      window.mydive.hidePopover();
+    }
+  }, delayMs);
+}
 
 function isLocalOfflineStt(spec) {
   const s = String(spec || "");
@@ -17,11 +54,6 @@ function resetSpeculative() {
   specValid = false;
   specChunkCount = 0;
 }
-
-const modeNotes = {
-  guide: "分析屏幕并给出操作指引，由你亲自操作。",
-  drive: "使用平滑虚拟光标执行操作，晃动物理鼠标或按急停快捷键随时让位中止。",
-};
 
 function resolveDisplayProvider(st, full = false) {
   const p = st.settings?.provider || "DeepSeek";
@@ -67,16 +99,19 @@ function speakIfEnabled(text, taskId = "") {
 function notice(text = "", tab) {
   $("notice").hidden = !text;
   $("noticeText").textContent = text;
-  $("resolve").hidden = !tab;
-  $("resolve").textContent = "前往设置";
-  $("resolve").onclick = () => window.mydive.openSettings(tab);
+  $("resolve").hidden = true;
+  $("resolve").textContent = "";
+  $("resolve").onclick = null;
 }
 
 function syncRun() {
-  $("btnRun").disabled = pending || transcribing || !connected || !input.value.trim();
+  const hasText = Boolean(input.value.trim());
+  $("btnRun").hidden = !hasText;
+  $("btnVoice").hidden = hasText;
+  $("btnRun").disabled = pending || transcribing || !connected || !hasText;
   $("btnVoice").disabled = pending || transcribing || !connected;
   $("btnVoice").classList.toggle("recording", recording);
-  $("btnVoice").innerHTML = icon("microphone", 14);
+  $("btnVoice").innerHTML = icon("microphone", 13);
   $("btnVoice").title = recording ? "点击停止并转写" : "点击语音输入";
 }
 
@@ -102,10 +137,22 @@ function downsampleTo16kPCM(chunks, inRate) {
   return btoa(bin);
 }
 
+async function optimizeInputText(text, source = "desktop") {
+  const raw = String(text || "").trim();
+  if (!raw || raw.length < 2) return raw;
+  try {
+    const res = await post("/api/text/optimize", { text: raw, source });
+    return String(res?.text || raw).trim() || raw;
+  } catch {
+    return raw;
+  }
+}
+
 async function toggleVoice() {
   if (transcribing || pending) return;
   if (recording) {
     recording = false;
+    syncPinnedState();
     clearInterval(recTimer);
     recTimer = null;
     window.mydive.setRecording(false);
@@ -125,8 +172,7 @@ async function toggleVoice() {
     }
 
     transcribing = true;
-    $("statusLabel").textContent = "转写中…";
-    $("statusDot").className = "dot hold";
+    syncPinnedState();
     window.mydive.sendBuddyVoice({ active: true, label: "转写中", note: "正在识别语音…" });
     notice();
     syncRun();
@@ -149,8 +195,11 @@ async function toggleVoice() {
         text = res.text || "";
       }
       if (text) {
+        text = await optimizeInputText(text, "voice");
         input.value = text;
         input.dataset.fromVoice = "1";
+        input.dataset.optimizedText = text;
+        resizeInput();
         input.focus();
       } else {
         notice("未识别到清晰语音，请靠近麦克风重试。", "voice");
@@ -160,6 +209,7 @@ async function toggleVoice() {
     } finally {
       resetSpeculative();
       transcribing = false;
+      syncPinnedState();
       window.mydive.sendBuddyVoice({ active: false });
       if (state) render(state);
       syncRun();
@@ -191,6 +241,7 @@ async function toggleVoice() {
     speechMs = 0;
     silenceMs = 0;
     recording = true;
+    syncPinnedState();
     recStart = Date.now();
     const specEnabled = state?.settings?.speculative_stt !== false && isLocalOfflineStt(state?.settings?.stt);
     audioProc.onaudioprocess = (e) => {
@@ -230,16 +281,14 @@ async function toggleVoice() {
     };
     src.connect(audioProc);
     audioProc.connect(audioCtx.destination);
-    $("statusLabel").textContent = "聆听中 0.0s";
-    $("statusDot").className = "dot error";
     window.mydive.sendBuddyVoice({ active: true, label: "聆听中", note: "再次按快捷键结束" });
     recTimer = setInterval(() => {
       const sec = ((Date.now() - recStart) / 1000).toFixed(1);
-      $("statusLabel").textContent = `聆听中 ${sec}s`;
     }, 150);
     syncRun();
   } catch (err) {
     recording = false;
+    syncPinnedState();
     clearInterval(recTimer);
     recTimer = null;
     window.mydive.setRecording(false);
@@ -258,43 +307,37 @@ function render(st) {
   connected = true;
   state = st;
   if (firstConnect && st.answer) lastSpoken = `${st.recent?.[0]?.id || ""}:${st.answer}`;
-  const { mode, drive_consent } = st.settings;
+  const { mode } = st.settings;
   const labels = { idle: "就绪", thinking: "思考中", working: "执行中", confirm: "待确认", done: "已完成", error: "异常",
     asked: "待补充", max_turns: "未完成", unverified: "待核实" };
   const incomplete = ["asked", "max_turns", "unverified"].includes(st.status);
   const activeCount = (st.active_tasks || []).length || (st.current ? 1 : 0);
   const queuedCount = (st.queued_tasks || []).length;
-  if (!recording && !transcribing) {
-    $("statusLabel").textContent = activeCount > 1
-      ? `并发中 (${activeCount})`
-      : queuedCount > 0 && activeCount > 0
-        ? `执行中 · 排队 ${queuedCount}`
-        : (labels[st.status] || "就绪");
-    $("statusDot").className = `dot ${st.pending_confirm || incomplete ? "hold" : activeCount ? "working" : st.answer_is_error ? "error" : "ready"}`;
-  }
+  document.body.classList.toggle("task-active", activeCount > 0 || Boolean(st.pending_confirm));
   if (st.pending_confirm && st.pending_confirm.id !== lastConfirmId) {
     lastConfirmId = st.pending_confirm.id;
     window.mydive.showPopover();
   } else if (!st.pending_confirm) {
     lastConfirmId = "";
   }
-  $("routeText").textContent = resolveDisplayProvider(st);
-  $("routeLine").title = `${resolveDisplayProvider(st, true)} · 点击切换模型或渠道`;
-  $("btnRun").innerHTML = icon("send", 14);
+  $("btnRun").innerHTML = icon("send", 13);
   syncRun();
-  const displayMode = uiMode(mode);
-  $("modeNote").textContent = modeNotes[displayMode] || "";
-  $("modeSegments").innerHTML = Object.entries(modes)
-    .map(([key, label]) => {
-      const locked = controlsInput(key) && !drive_consent;
-      return `<button data-mode="${key}" class="${key === displayMode ? "active" : ""}">${locked ? icon("lock", 11) : ""}${label}</button>`;
-    })
-    .join("");
-  const nowRunning = activeCount > 0;
-  if (wasRunning && !nowRunning && (st.status === "done" || st.status === "error" || incomplete)) {
+  // Execution mode is configured in Settings. The command bar only starts and
+  // stops tasks so the usage surface stays focused on the current request.
+  const nowRunning = activeCount > 0 || queuedCount > 0;
+  if (!wasRunning && nowRunning) {
+    clearTimeout(finishedHideTimer);
+    staleAnswerDismissed = false;
+    stoppingTaskId = "";
     window.mydive.showPopover();
+  } else if (wasRunning && !nowRunning) {
+    stoppingTaskId = "";
+    staleAnswerDismissed = false;
+    window.mydive.showPopover();
+    scheduleFinishedCollapse(3000);
   }
   wasRunning = nowRunning;
+  syncPinnedState();
   if ((st.status === "done" || incomplete) && st.answer && !st.answer_is_error) {
     speakIfEnabled(st.answer, st.recent?.[0]?.id || "");
   }
@@ -325,18 +368,21 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
   }
   if (actives.length || queued.length) {
     const total = actives.length + queued.length;
+    const stopAllCls = stoppingTaskId === "*" ? " stopping" : "";
     const header = total > 1
-      ? `<div class="toolbar"><span class="dot working"></span><span>并发任务（${actives.length} 运行${queued.length ? ` · ${queued.length} 排队` : ""}）</span><span class="spacer"></span><button id="stop" class="btn btn-sm btn-danger">全部停止</button></div>`
+      ? `<div class="toolbar"><span class="dot working"></span><span>并发任务（${actives.length} 运行${queued.length ? ` · ${queued.length} 排队` : ""}）</span><span class="spacer"></span><button id="stop" class="icon-pill icon-pill-danger${stopAllCls}" type="button" data-stop-all="1" title="全部停止" aria-label="全部停止"><svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3"/></svg></button></div>`
       : "";
     const activeCards = actives.map((t) => {
       const steps = (t.steps || []).slice(-(actives.length > 1 ? 2 : 4))
         .map((s) => `<div class="step">${s.status === "done" ? icon("check", 13) : `<span class="dot working"></span>`}${esc(s.text)}</div>`)
         .join("");
-      return `<div class="task-lane"><div class="toolbar"><span class="mode-pill">${esc(modeLabels[t.mode] || t.mode)}</span><span class="truncate spacer">${esc(t.title)}</span><button class="btn btn-sm btn-danger" data-stop-id="${esc(t.id)}">停止</button></div>${steps}</div>`;
+      const stopCls = stoppingTaskId && (stoppingTaskId === "*" || stoppingTaskId === t.id) ? " stopping" : "";
+      return `<div class="task-lane"><div class="toolbar"><span class="mode-pill">${esc(modeLabels[t.mode] || t.mode)}</span><span class="truncate spacer">${esc(t.title)}</span><button class="icon-pill icon-pill-danger${stopCls}" type="button" data-stop-id="${esc(t.id)}" title="停止" aria-label="停止"><svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3"/></svg></button></div>${steps}</div>`;
     });
-    const queuedCards = queued.map((t) =>
-      `<div class="task-lane queued"><div class="toolbar"><span class="mode-pill">排队</span><span class="truncate spacer">${esc(t.title)}</span><button class="btn btn-sm" data-stop-id="${esc(t.id)}">取消</button></div></div>`
-    );
+    const queuedCards = queued.map((t) => {
+      const cancelCls = stoppingTaskId && (stoppingTaskId === "*" || stoppingTaskId === t.id) ? " stopping" : "";
+      return `<div class="task-lane queued"><div class="toolbar"><span class="mode-pill">排队</span><span class="truncate spacer">${esc(t.title)}</span><button class="icon-pill icon-pill-muted${cancelCls}" type="button" data-stop-id="${esc(t.id)}" title="取消排队" aria-label="取消排队"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div></div>`;
+    });
     blocks.push(`<div class="block">${header}${activeCards.join("")}${queuedCards.join("")}</div>`);
   }
   const hasRunning = actives.length > 0;
@@ -347,48 +393,35 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
         <div class="toolbar">
           <span class="dot hold"></span>
           <span class="truncate spacer">任务中断：${esc(last_interrupted.task)}</span>
-          <button id="btnResumeTask" class="btn btn-sm btn-primary">继续执行</button>
+          <div class="icon-pill-group">
+            <button id="btnResumeTask" class="icon-pill icon-pill-primary" type="button" title="继续" aria-label="继续">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5z"/></svg>
+            </button>
+            <button id="btnDismissTask" class="icon-pill icon-pill-muted" type="button" title="取消" aria-label="取消">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
         </div>
         <div class="subtle">${esc(last_interrupted.reason || "已暂停")}${doneCnt ? ` · 已保留 ${doneCnt} 步进度` : ""}</div>
       </div>`);
   }
-  if (!hasRunning && session_turns > 0 && (session_context || []).length) {
-    const turns = session_context
-      .slice(-3)
-      .map(
-        (t) => `<div class="turn-card"><div class="turn-q">你：${esc(t.task)}</div><div class="turn-a">${esc(t.summary)}</div></div>`
-      )
-      .join("");
-    blocks.push(`<div class="block"><div class="toolbar"><span class="dot ready"></span><span>会话上下文（${session_turns} 轮）</span><span class="spacer"></span><button id="btnNewSession" class="btn btn-sm">新会话</button></div>${turns}</div>`);
-  } else if (answer && !hasRunning) {
+  if (answer && !hasRunning && !staleAnswerDismissed) {
     blocks.push(`<div class="block"><div class="toolbar">${answer_is_error ? "执行异常" : "执行回复"}</div><div class="answer ${answer_is_error ? "error" : ""}">${esc(answer)}</div></div>`);
   }
-  if (recent.length && !hasRunning && !session_turns) {
-    const items = recent.slice(0, 4).map((r) => `<button class="recent" data-replay="${esc(r.title)}">
-      <span class="dot ${r.state === "done" ? "ready" : "hold"}"></span><span class="truncate spacer">${esc(r.title)}</span>
-      <span class="subtle">${modeLabels[r.mode] || ""}</span></button>`);
-    blocks.push(`<div class="block"><div class="toolbar">最近任务</div>${items.join("")}</div>`);
-  }
+  // Recent tasks belong to the Settings/activity history, not the command bar.
   area.innerHTML = blocks.join("");
+  document.body.classList.toggle("has-activity", Boolean(blocks.length));
   if (pending_confirm) {
     const resolveConfirmClick = async (payload) => {
       if (confirmResolving) return;
       confirmResolving = true;
       ["btnConfirmAllow", "btnConfirmSkip", "btnConfirmDeny"].forEach((id) => { if ($(id)) $(id).disabled = true; });
       const activeMode = state?.current?.mode || state?.settings?.mode || "drive";
-      const hideFirst = Boolean(payload.allow && activeMode === "drive");
       try {
-        if (hideFirst) {
-          // Release OS foreground focus BEFORE waking the backend confirm handler so
-          // _restore_caller_focus() never races against a still-focused MyDive popover.
-          window.mydive.hidePopover();
-          await new Promise((r) => setTimeout(r, 80));
-        }
         const result = await post("/api/task/confirm", payload);
         if (!result || result.ok !== true) throw new Error("确认请求未被接受");
       } catch (err) {
         confirmResolving = false;
-        if (hideFirst) window.mydive.showPopover();
         ["btnConfirmAllow", "btnConfirmSkip", "btnConfirmDeny"].forEach((id) => { if ($(id)) $(id).disabled = false; });
         const allow = $("btnConfirmAllow");
         if (allow) { allow.textContent = "重试确认"; allow.title = String(err?.message || err); }
@@ -408,31 +441,25 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
     $("btnResumeTask").onclick = async () => {
       const mode = state?.settings?.mode || "drive";
       try {
-        if (mode === "drive") {
-          window.mydive.hidePopover();
-          await new Promise((r) => setTimeout(r, 80));
-        }
         await post("/api/task/resume", { mode });
       } catch (err) {
-        if (mode === "drive") window.mydive.showPopover();
         notice(err.message);
       }
     };
   }
-  if ($("btnNewSession")) {
-    $("btnNewSession").onclick = () => post("/api/session/reset", {}).catch(() => {});
+  if ($("btnDismissTask")) {
+    $("btnDismissTask").onclick = async () => {
+      try {
+        await post("/api/task/dismiss", {});
+      } catch (err) {
+        notice(err.message);
+      }
+    };
   }
-  if ($("stop")) $("stop").onclick = () => stop();
-  area.querySelectorAll("[data-stop-id]").forEach((btn) => {
-    btn.onclick = () => stop(btn.dataset.stopId);
-  });
-  area.querySelectorAll("[data-replay]").forEach((btn) => {
-    btn.onclick = () => { input.value = btn.dataset.replay; input.focus(); syncRun(); };
-  });
 }
 
 async function runTask() {
-  const text = input.value.trim();
+  let text = input.value.trim();
   if (!text || pending || transcribing || !connected) return;
   const { provider, mode } = state.settings;
   const model = state.builtin_providers.find((p) => p.id === provider);
@@ -443,13 +470,17 @@ async function runTask() {
   notice();
   syncRun();
   try {
-    const hasActiveDrive = (state?.active_tasks || []).some((t) => t.mode === "drive");
-    if (mode === "drive" && !hasActiveDrive) {
-      window.mydive.hidePopover();
-      await new Promise((r) => setTimeout(r, 80));
-    }
     const src = input.dataset.fromVoice === "1" ? "voice" : "desktop";
+    // Only run LLM transcript cleanup on voice ASR text; typed input executes immediately.
+    if (src === "voice" && input.dataset.optimizedText !== text) {
+      text = await optimizeInputText(text, src);
+      input.value = text;
+      input.dataset.optimizedText = text;
+      resizeInput();
+      syncRun();
+    }
     delete input.dataset.fromVoice;
+    if (mode === "drive") input.blur();
     await post("/api/task/run", { text, mode, source: src });
     if (input.value.trim() === text) input.value = "";
   } catch (error) {
@@ -462,41 +493,57 @@ async function runTask() {
 }
 
 async function stop(taskId = "") {
+  const key = taskId || "*";
+  const now = Date.now();
+  if (stoppingTaskId === key && now - lastStopAt < 350) return;
+  stoppingTaskId = key;
+  lastStopAt = now;
   post("/api/voice/stop-speak", {}).catch(() => {});
+  if (window.mydive.stopTask) {
+    window.mydive.stopTask(taskId || "");
+    return;
+  }
   try { await post("/api/task/stop", taskId ? { id: taskId } : {}); }
-  catch { notice("停止请求失败，请重试。"); }
+  catch {
+    stoppingTaskId = "";
+    notice("停止请求失败，请重试。");
+  }
 }
 
-$("modeSegments").onclick = async (event) => {
-  const mode = event.target.closest("button")?.dataset.mode;
-  if (!mode || pending) return;
-  notice();
-  if (controlsInput(mode) && !state.settings.drive_consent) return notice("请先在「安全」中开启允许 Drive/接管模式。", "safety");
-  pending = true;
-  syncRun();
-  try { render(await post("/api/settings", { mode })); }
-  catch (error) { notice(error.message); }
-  finally { pending = false; syncRun(); }
-};
-
-metaReady.then(({ bridgeURL, shortcut, voiceShortcut, stopShortcut }) => {
-  const applyShortcutHints = ({ shortcut: sOpen, voiceShortcut: sVoice, stopShortcut: sStop }) => {
-    $("shortcutKey").textContent = sOpen || "未设置";
-    $("voiceKey").textContent = sVoice || "未设置";
-    $("stopHint").textContent = sStop ? `${sStop} 急停` : "急停未设";
-  };
-  applyShortcutHints({ shortcut, voiceShortcut, stopShortcut });
-  window.mydive.onShortcutsUpdated?.(applyShortcutHints);
-  $("btnSettings").innerHTML = icon("sliders", 15);
-  $("btnSettings").onclick = () => window.mydive.openSettings("general");
-  $("routeLine").onclick = () => window.mydive.openSettings("models");
-  $("btnModelsLink").onclick = () => window.mydive.openSettings("models");
-  $("permissions").onclick = () => window.mydive.openSettings("privacy");
-  $("btnQuit").onclick = () => window.mydive.quit();
+metaReady.then(({ bridgeURL }) => {
   $("btnRun").onclick = runTask;
   $("btnVoice").onclick = toggleVoice;
-  input.addEventListener("input", () => { delete input.dataset.fromVoice; syncRun(); });
-  input.addEventListener("compositionend", syncRun);
+  if ($("btnOrb")) $("btnOrb").onclick = () => window.mydive.openSettings("models");
+  $("root").addEventListener("mouseenter", () => {
+    hoverRoot = true;
+    clearTimeout(finishedHideTimer);
+  });
+  $("root").addEventListener("mouseleave", () => {
+    hoverRoot = false;
+    const hasTasks = Boolean(
+      (state?.active_tasks || []).length ||
+      (state?.queued_tasks || []).length ||
+      state?.current
+    );
+    if (!pending && !recording && !transcribing && !hasTasks && !state?.pending_confirm && $("activityArea").childElementCount > 0) {
+      scheduleFinishedCollapse(3000);
+    }
+  });
+  $("activityArea").addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    const stopBtn = e.target.closest("[data-stop-id], [data-stop-all]");
+    if (!stopBtn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopBtn.classList.add("stopping");
+    stop(stopBtn.dataset.stopId || "");
+  });
+  input.addEventListener("input", () => { delete input.dataset.fromVoice; delete input.dataset.optimizedText; resizeInput(); syncRun(); });
+  input.addEventListener("focus", () => {
+    clearTimeout(finishedHideTimer);
+    if (state.status !== "working") window.mydive.activatePopover?.();
+  });
+  input.addEventListener("compositionend", () => { resizeInput(); syncRun(); });
   input.addEventListener("keydown", (e) => {
     if ((e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter")
         && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
@@ -511,9 +558,33 @@ metaReady.then(({ bridgeURL, shortcut, voiceShortcut, stopShortcut }) => {
       state?.current ? stop() : window.mydive.hidePopover();
     }
   });
-  window.mydive.onPopoverShown(() => input.focus());
+  window.mydive.onPopoverShown(() => {
+    clearTimeout(finishedHideTimer);
+    const hasRunning = Boolean((state?.active_tasks || []).length || state?.current || state?.pending_confirm || state?.last_interrupted);
+    if (staleAnswerDismissed && !hasRunning) {
+      $("activityArea").innerHTML = "";
+      document.body.classList.remove("has-activity");
+    }
+    document.body.classList.remove("popover-entering");
+    void document.body.offsetWidth;
+    document.body.classList.add("popover-entering");
+    input.focus();
+  });
+  const applyPopoverFocus = (focused) => {
+    document.body.classList.toggle("popover-focused", Boolean(focused));
+    if (!focused) {
+      const busy = Boolean(recording || transcribing || (state?.active_tasks || []).length || state?.current || state?.pending_confirm);
+      if (!busy) staleAnswerDismissed = true;
+    }
+  };
+  window.mydive.onPopoverFocus(applyPopoverFocus);
+  window.addEventListener("focus", () => applyPopoverFocus(true));
+  window.addEventListener("blur", () => applyPopoverFocus(false));
+  document.addEventListener("visibilitychange", () => applyPopoverFocus(!document.hidden && document.hasFocus()));
+  applyPopoverFocus(document.hasFocus());
   window.mydive.onToggleVoice(() => toggleVoice());
-  new ResizeObserver(() => window.mydive.resizePopover(Math.ceil($("root").getBoundingClientRect().height) + 10)).observe($("root"));
+  new ResizeObserver(() => window.mydive.resizePopover(Math.ceil($("root").getBoundingClientRect().height) + 16)).observe($("root"));
+  resizeInput();
   let lastSseAt = 0;
   const es = new EventSource(`${bridgeURL}/api/events`);
   es.onmessage = (e) => {
@@ -527,8 +598,6 @@ metaReady.then(({ bridgeURL, shortcut, voiceShortcut, stopShortcut }) => {
     if (Date.now() - lastSseAt < 8000) return;
     connected = false;
     syncRun();
-    $("statusLabel").textContent = "重连中";
-    $("statusDot").className = "dot hold";
   };
   const pollStateOnce = async () => {
     try {

@@ -33,6 +33,10 @@ class CommandFailure(RuntimeError):
     """A rejected or failed batch is terminal: never replay a partial action."""
 
 
+class UserYieldedError(RuntimeError):
+    """Recoverable pause triggered by UserYieldGate when the user intervenes."""
+
+
 class InvalidCommandError(CommandFailure):
     """Recoverable syntax/range error in a model-generated command line."""
 
@@ -297,6 +301,9 @@ class CheckedActions:
             timing = ActionTiming(self.batch, cmd.index, cmd.raw, latest.t, now, now, now, now)
             b.print(f"执行：{cmd.raw}")
             await b._dispatch(cmd, timing, latest, before_send=before_send, local_target=target)
+            if timing.extra.get("user_yielded") and not b._stopping():
+                b.executor.release_all()
+                raise UserYieldedError("用户正在操作，已暂时让位。")
             if b._stopping() or timing.extra.get("verdict") not in ("allow", "confirm") or timing.extra.get("error"):
                 b.executor.release_all()
                 err = timing.extra.get("error")

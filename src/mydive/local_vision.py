@@ -135,7 +135,7 @@ def frontmost_window_info(frame: Frame | None) -> dict | None:
                     owner = str(win32gui.GetWindowText(win.handle) or "")
                 except Exception:
                     owner = ""
-            if owner.lower() in ("mydive", "mydive.exe"):
+            if owner.lower() in ("mydive", "mydive.exe", "electron", "electron.exe"):
                 return None
     except Exception:
         return None
@@ -308,21 +308,35 @@ def ocr_region_norm1000(
         py2 = max(py1 + 16, min(fh, round(max(ry1, ry2) * fh / 1000)))
         scope = f"region [{rx1},{ry1},{rx2},{ry2}]"
     elif frontmost_only and frame.display is not None:
+        cropped_by_wininfo = False
         try:
-            win = foreground()
-            disp = frame.display
-            if disp.width_pt > 0 and disp.height_pt > 0:
-                wx1 = round((win.bounds[0] - disp.x) * fw / disp.width_pt)
-                wy1 = round((win.bounds[1] - disp.y) * fh / disp.height_pt)
-                wx2 = round((win.bounds[2] - disp.x) * fw / disp.width_pt)
-                wy2 = round((win.bounds[3] - disp.y) * fh / disp.height_pt)
+            winfo = frontmost_window_info(frame)
+            if winfo is not None and winfo.get("bounds_px"):
+                wx1, wy1, wx2, wy2 = [int(v) for v in winfo["bounds_px"]]
                 cx1, cy1 = max(0, wx1), max(0, wy1)
                 cx2, cy2 = min(fw, wx2), min(fh, wy2)
-                if cx2 - cx1 >= 220 and cy2 - cy1 >= 150 and (cx2 - cx1) * (cy2 - cy1) < fw * fh * 0.90:
+                if cx2 - cx1 >= 220 and cy2 - cy1 >= 150 and (cx2 - cx1) * (cy2 - cy1) < fw * fh * 0.98:
                     px1, py1, px2, py2 = cx1, cy1, cx2, cy2
                     scope = "frontmost window"
+                cropped_by_wininfo = True
         except Exception:
             pass
+        if not cropped_by_wininfo:
+            try:
+                win = foreground()
+                disp = frame.display
+                if disp.width_pt > 0 and disp.height_pt > 0:
+                    wx1 = round((win.bounds[0] - disp.x) * fw / disp.width_pt)
+                    wy1 = round((win.bounds[1] - disp.y) * fh / disp.height_pt)
+                    wx2 = round((win.bounds[2] - disp.x) * fw / disp.width_pt)
+                    wy2 = round((win.bounds[3] - disp.y) * fh / disp.height_pt)
+                    cx1, cy1 = max(0, wx1), max(0, wy1)
+                    cx2, cy2 = min(fw, wx2), min(fh, wy2)
+                    if cx2 - cx1 >= 220 and cy2 - cy1 >= 150 and (cx2 - cx1) * (cy2 - cy1) < fw * fh * 0.98:
+                        px1, py1, px2, py2 = cx1, cy1, cx2, cy2
+                        scope = "frontmost window"
+            except Exception:
+                pass
 
     cropped_frame: Frame | None = None
     target = frame

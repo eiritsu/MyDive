@@ -12,9 +12,10 @@ SYSTEM = {
     "explorer": "explorer.exe", "文件资源管理器": "explorer.exe",
 }
 APPS = {
-    "wechat": ("Weixin.exe", "WeChat.exe"), "微信": ("Weixin.exe", "WeChat.exe"),
+    "wechat": ("Weixin.exe", "WeChat.exe"), "weixin": ("Weixin.exe", "WeChat.exe"), "微信": ("Weixin.exe", "WeChat.exe"),
     "dingtalk": ("DingTalk.exe",), "钉钉": ("DingTalk.exe",),
-    "lark": ("Feishu.exe", "Lark.exe"), "飞书": ("Feishu.exe", "Lark.exe"),
+    "lark": ("Feishu.exe", "Lark.exe"), "feishu": ("Feishu.exe", "Lark.exe"), "飞书": ("Feishu.exe", "Lark.exe"),
+    "浏览器": ("msedge.exe", "chrome.exe"),
     "google chrome": ("chrome.exe",), "chrome": ("chrome.exe",),
     "microsoft edge": ("msedge.exe",), "edge": ("msedge.exe",),
     "qq": ("QQ.exe",), "firefox": ("firefox.exe",),

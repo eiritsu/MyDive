@@ -53,7 +53,7 @@ click "visible text"      (exact semantic click by visible label/OCR inside the 
 double X Y | double "visible text"
 drag X1 Y1 X2 Y2
 scroll X Y DX DY          (DY in small line units -15..15; DY > 0 scrolls down, DY < 0 scrolls up; place X Y inside the scrollable area of Frontmost window bounds)
-scan_scroll up|down [N] ["marker1|marker2"]  (FAST local continuous half-screen scroll + OCR collector ~0.4s/screen! Auto-filters static sidebars, stops on any marker or edge, returns complete stitched text in ONE turn — strongly preferred over multiple `scroll` turns when reading chats, emails, feeds, or documents!)
+scan_scroll up|down ["marker1|marker2"]  (FAST continuous scroll+OCR until marker or edge — MUST be the LAST line of its turn; NEVER write done/answer after scan_scroll in the same turn!)
 type "text"               (types into the focused field; \\n for newline)
 press KEY[+KEY]           (e.g. press {modifier}+l, press return, press {modifier}+shift+t)
 hold KEY | release KEY    (modifiers only, release what you hold)
@@ -74,7 +74,9 @@ How to work:
 - Targeting priority (most accurate first): 1) `browser "open ..."` + `browser "read"` for web tasks, 2) `open "App"` / keyboard shortcuts for native desktop apps, 3) `press #N` / `type #N` when an accessibility element matches, 4) `click "visible text"` when the target has a clear visible label/title/row text, 5) `click X Y` at the exact visual center for unlabeled icons.
 - Stay inside the `Frontmost window bounds` shown in context. If `Feedback` reports the foreground app drifted or a command was blocked, re-focus the intended app with `open "App"` before sending further input.
 - Before typing into a search box or field that may already have text, clear it first (press {modifier}+a then press backspace). After searching/filtering a list, explicitly select the matching item and verify the active content header matches before reading or acting.
-- When reading scrollable lists, chats, emails, feeds, or long documents across multiple screens, STRONGLY PREFER `scan_scroll up|down [max_steps] ["boundary1|boundary2"]` (e.g. `scan_scroll up 8 "昨天|星期日"`) over repeating single `scroll` commands: one call smoothly collects and stitches all screens locally in ~3s. If a "Jump to latest / 跳转到最新消息" pill is visible when reading from newest upward, click it first. If an unexpected modal/preview popup opens, press `escape` to close it.
+- When reading scrollable lists, chats, emails, feeds, or long documents across multiple screens, STRONGLY PREFER `scan_scroll up|down ["boundary1|boundary2"]` (omit `max_steps` so MyDive auto-scrolls smoothly until the real boundary or edge; e.g. for today's messages use `scan_scroll up "昨天|星期|前天|\\d+月\\d+日"`, never hardcode a small step cap like 8/10 or a wrong year) over repeating single `scroll` commands: one call collects and stitches all screens locally. If a "Jump to latest / 跳转到最新消息" pill is visible when reading from newest upward, click it first; otherwise, `scan_scroll down` (without `stop_when`) probes/scrolls smoothly to the true bottom and stops immediately at `boundary_reached` if it cannot scroll further down, letting you verify you are at the bottom before scrolling up or finishing. If an unexpected modal/preview popup opens, press `escape` to close it.
+- Do NOT append manual `wait 1000` after click/type/scroll — MyDive automatically settles UI changes via FrameFence and AXObserver.
+- After typing into a search/filter box or clicking to open a new view, end the turn to inspect the updated UI before clicking a dropdown item or calling scan_scroll.
 - Use Previous turn notes to continue multi-turn tasks seamlessly without asking the user to repeat context.
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
@@ -343,6 +345,7 @@ def build_context(
     last_pointer_note: str | None = None,
     ocr_lines: list[str] | None = None,
     ocr_scope: str = "frontmost window",
+    pane_evidence: str = "",
 ) -> str:
     import datetime as _dt
 
@@ -400,10 +403,12 @@ def build_context(
         where = "0-1000 grid" if grid else "px"
         lines.append(f"OCR text ({ocr_scope}, exact text & @x,y in {where}):")
         lines.extend(ocr_lines)
+    if pane_evidence:
+        lines.append(f"Active pane evidence (persists across turns until view changes):\n{pane_evidence}")
     lines.append(f"Held modifiers: {held}")
-    lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
+    lines.append("Confirmed commands: " + ("; ".join(confirmed[-8:]) if confirmed else "none"))
     if feedback:
-        lines.append("Feedback: " + " | ".join(feedback[-6:]))
+        lines.append("Feedback: " + " | ".join(feedback[-4:]))
     for h in hints or []:
         lines.append(h)
     if guide:

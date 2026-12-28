@@ -12,6 +12,7 @@ import threading
 from ctypes import wintypes
 
 from .._win32 import OUR_TAG
+from .quartz import is_recent_agent_key, is_recent_agent_point
 
 WH_KEYBOARD_LL = 13
 WH_MOUSE_LL = 14
@@ -124,6 +125,11 @@ def run_hook(monitor) -> None:
                 parsed = key_event(int(wparam), KBDLLHOOKSTRUCT.from_address(int(lparam)))
                 if parsed:
                     kind, keycode, tagged = parsed
+                    if not tagged and (
+                        is_recent_agent_key(keycode)
+                        or (keycode == 0xE7 and is_recent_agent_key(0))
+                    ):
+                        tagged = True
                     monitor.handle(kind, keycode, tagged)
             except Exception:
                 pass
@@ -132,9 +138,14 @@ def run_hook(monitor) -> None:
     def mouse_proc(n_code, wparam, lparam):
         if n_code >= 0:
             try:
-                parsed = mouse_event(int(wparam), MSLLHOOKSTRUCT.from_address(int(lparam)))
+                info = MSLLHOOKSTRUCT.from_address(int(lparam))
+                px, py = float(info.pt.x), float(info.pt.y)
+                monitor.last_pointer = (px, py)
+                parsed = mouse_event(int(wparam), info)
                 if parsed:
                     kind, tagged = parsed
+                    if not tagged and is_recent_agent_point(px, py):
+                        tagged = True
                     monitor.handle(kind, None, tagged)
             except Exception:
                 pass

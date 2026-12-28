@@ -14,7 +14,7 @@ import time
 from typing import Callable
 
 from ..safety.killswitch import KillSwitch
-from .quartz import OUR_TAG
+from .quartz import OUR_TAG, is_recent_agent_key, is_recent_agent_point
 
 ESC_KEYCODE = 0x1B if sys.platform == "win32" else 53
 
@@ -33,6 +33,7 @@ class UserInputMonitor:
         self.last_user_input: float | None = None  # time.monotonic
         self.user_events = 0
         self.error: str | None = None
+        self.last_pointer: tuple[float, float] | None = None
         self._loop = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -101,9 +102,16 @@ class UserInputMonitor:
             kind = kinds.get(etype)
             if kind:
                 tagged = Q.CGEventGetIntegerValueField(event, Q.kCGEventSourceUserData) == OUR_TAG
+                if kind in {"mouse_move", "mouse_down", "mouse_drag", "scroll"}:
+                    p = Q.CGEventGetLocation(event)
+                    self.last_pointer = (float(p.x), float(p.y))
+                    if not tagged and is_recent_agent_point(float(p.x), float(p.y)):
+                        tagged = True
                 keycode = (
                     Q.CGEventGetIntegerValueField(event, Q.kCGKeyboardEventKeycode) if kind == "key_down" else None
                 )
+                if not tagged and keycode is not None and is_recent_agent_key(int(keycode)):
+                    tagged = True
                 try:
                     self.handle(kind, keycode, tagged)
                 except Exception:

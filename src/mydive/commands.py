@@ -145,7 +145,8 @@ def _dsml_command(line: str) -> str | None:
         return None
     m = re.search(r"(?:invoke|call)\s+name\s*=\s*([\"']?)(.*)", line, re.I)
     if not m:
-        return None
+        cleaned = re.sub(r"</?[^>\n]*DSML[^>\n]*>", "", line, flags=re.I).strip()
+        return cleaned or None
     quote_ch = m.group(1)
     rest = m.group(2).strip()
     # Trim any trailing DSML closing/parameter tag first
@@ -571,7 +572,7 @@ def parse_line(
             except ValueError:
                 pass
         sx = sy = None
-        max_steps = 8
+        max_steps = 0
         if len(nums) >= 3:
             sx, sy, max_steps = nums[0], nums[1], nums[2]
         elif len(nums) == 2:
@@ -581,7 +582,7 @@ def parse_line(
                 max_steps = nums[0]
         elif len(nums) == 1:
             max_steps = nums[0]
-        max_steps = max(1, min(14, max_steps))
+        max_steps = max(0, min(200, max_steps))
         stop_when = [s.strip() for s in re.split(r"[|｜,，;；]", markers_raw) if s.strip()]
         return Command(
             "scan_scroll",

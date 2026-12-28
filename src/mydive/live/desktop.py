@@ -7,7 +7,7 @@ from contextlib import suppress
 from datetime import datetime
 
 from ..brain import RunResult
-from ..desktop_engine import CheckedActions, CommandFailure, FocusDriftError, InvalidCommandError, TargetNotFoundError
+from ..desktop_engine import CheckedActions, CommandFailure, FocusDriftError, InvalidCommandError, TargetNotFoundError, UserYieldedError
 from ..harness import FrameFence, TaskState, run_scan_scroll, should_skip_initial_ocr
 from ..platforms import local_platform
 from ..types import Frame, ToolSpec
@@ -30,7 +30,7 @@ SCAN_SCROLL = ToolSpec(
         "direction": {"type": "string", "enum": ["up", "down"], "description": "Scroll direction: 'up' for earlier chat/history above, 'down' for content below."},
         "x": {"type": "integer", "description": "Optional 0-1000 X coordinate inside the scrollable pane. Omit to auto-pick a safe empty margin inside Frontmost window bounds."},
         "y": {"type": "integer", "description": "Optional 0-1000 Y coordinate inside the scrollable pane. Omit to auto-pick a safe empty margin inside Frontmost window bounds."},
-        "max_steps": {"type": "integer", "description": "Max half-screen scroll steps (1-14, default 8)."},
+        "max_steps": {"type": "integer", "description": "Optional max half-screen scroll steps (0 or omitted = scroll smoothly until stop_when or edge, safety cap 200)."},
         "stop_when": {
             "type": "array",
             "items": {"type": "string"},
@@ -130,8 +130,9 @@ Core operating principles (universal across all apps):
    - Always check the updated screenshot and `Frontmost app` before your next step. If the crosshair missed your target, correct immediately (prefer `click "visible text"` or adjusted coordinates)—never repeat a blind miss!
    - If `focus_drift` is reported (the foreground app changed away from your target app), NEVER send further input blindly; call `open "TargetApp"` first if you need to return.
 4. **Fast continuous scrolling (`scan_scroll`) & modal hygiene**:
-   - **STRONGLY PREFER `scan_scroll(direction="up"|"down", stop_when=[...], max_steps=8)`** whenever you need to read across multiple screens of a chat, email thread, feed, list, or document! One `scan_scroll` call smoothly collects 6–10 screens locally in ~3s (filtering static sidebars automatically) and returns the complete stitched verbatim text so you can answer immediately without 10 slow single-scroll turns.
-   - When asked to read from the latest/newest end upward, FIRST check whether the pane is parked mid-history (ONLY if a "Jump to latest" / "跳转到最新消息" / "回到底部" / "新消息" button is visibly shown): if so, click it first; do NOT blindly `scan_scroll("down")` when the latest message is already visible at the bottom!
+   - **STRONGLY PREFER `scan_scroll(direction="up"|"down", stop_when=[...])`** (omit `max_steps` so MyDive scrolls smoothly until the real boundary or edge) whenever you need to read across multiple screens of a chat, email thread, feed, list, or document! One `scan_scroll` call smoothly collects screens locally (filtering static sidebars automatically) and returns the complete stitched verbatim text so you can answer immediately without slow single-scroll turns.
+   - When reading from the latest/newest end (e.g. today's messages): if a "Jump to latest" / "跳转到最新消息" / "回到底部" button is visible, click it first; otherwise, if you are not 100% sure the pane is already at the bottom (or you see older dates), call `scan_scroll(direction="down")` WITHOUT `stop_when` first — if it cannot scroll further down it immediately returns `boundary_reached` and stops; if newer items exist below it reaches the true bottom first. Then call `scan_scroll(direction="up", stop_when=[...])` only if you still need earlier items.
+   - If `scan_scroll(direction="down")` returns `boundary_reached` and the newest visible items at the bottom are already older than requested, stop scrolling and finish immediately.
    - If the target content and its boundary (e.g., an earlier date or latest message already older than requested) are ALREADY visible on one screen, do NOT waste turns scrolling—finish immediately!
    - Use single `act(lines=["scroll X Y 0 -7"])` only when you need one tiny adjustment; if any unexpected preview, modal, or popup opens, press `escape` immediately to close it.
 5. **Search/filter verification & thorough deliverables**:
@@ -199,7 +200,11 @@ class DesktopSession:
         self._pending_ledger_new_section: bool = False
         self._pending_ledger_label: str = ""
         self.state = TaskState.for_task(getattr(self.brain, "task", ""))
-        self.fence = FrameFence(self.ring, response_timeout_s=self.brain.cfg.app_response_timeout_s)
+        self.fence = FrameFence(
+            self.ring,
+            response_timeout_s=self.brain.cfg.app_response_timeout_s,
+            ax_observer=getattr(self.brain, "ax_observer", None),
+        )
         from ..local_vision import ViewportLedger
 
         if getattr(self.brain, "viewport_ledger", None) is None:
@@ -490,6 +495,23 @@ class DesktopSession:
         batch_start_t = self.brain.clock.now()
         try:
             await self.actions.post(lines, frame, ocr_lines=prev_ocr_snapshot)
+        except UserYieldedError:
+            yield_gate = getattr(self.brain, "yield_gate", None)
+            if yield_gate is not None:
+                yield_gate.consume_fresh_frame()
+            target_frame = self.ring.newest()
+            if target_frame is not None and (self.sent is None or self.sent.seq < target_frame.seq):
+                await self.send(target_frame)
+            payload = {
+                "posted": self.actions.count - start,
+                "user_intervened": True,
+                "screen": self.sent.seq if self.sent else 0,
+                "note": "User intervened briefly; check this fresh screenshot before continuing. Do not repeat actions blindly.",
+                **self._scratchpad_fields(),
+                **self._time_budget_fields(),
+            }
+            await self._finish_tool_result(ev.call_id, ev.name, payload)
+            return
         except FocusDriftError as fde:
             # Recoverable SkyDive-style delivery guard: never fire into a drifted foreground app!
             self.actions.locked_app = None
@@ -576,7 +598,7 @@ class DesktopSession:
                     del self._visited_clicks[:-20]
         done_if_ok = bool(ev.args.get("done_if_ok"))
         done_summary = str(ev.args.get("summary") or "").strip()
-        if done_if_ok and posted > 0 and not self.brain._stopping():
+        if done_if_ok and posted > 0 and not truncated_multi_click and not self.brain._stopping():
             self.brain._log("act_done_if_ok", posted=posted, batch=self.actions.batch)
             return RunResult("done", (done_summary or "已完成操作。")[:4096])
         # Capture post-dispatch timestamp so FrameFence waits for a frame AFTER click/scroll
@@ -627,7 +649,7 @@ class DesktopSession:
             await self.response_done.wait()
         self.check()
         self.last_observation = self.sent
-        max_batches = int(self.brain.cfg.max_turns or 50)
+        max_batches = int(self.brain.cfg.max_turns or 0)
         front_after = (self._front_win_info or {}).get("owner") or None
         if not front_after:
             with suppress(Exception):
@@ -674,6 +696,10 @@ class DesktopSession:
         cur_ocr = list(self._ocr_cache[1]) if self._ocr_cache else []
         if prev_ocr_snapshot is not None and cur_ocr:
             odiff = diff_ocr_content(prev_ocr_snapshot, cur_ocr)
+            if changed is not None and odiff["changed"]:
+                # Meaningful visual/content transition: reset repeat-click loop buffer
+                # so legitimate clicks at similar coordinates on different screens are allowed.
+                self._recent_patterns.clear()
             payload["ocr_diff"] = {
                 "changed": odiff["changed"],
                 "new_text_count": len(odiff["added"]),
@@ -859,7 +885,7 @@ class DesktopSession:
         direction = str(ev.args.get("direction") or "up")
         x = ev.args.get("x")
         y = ev.args.get("y")
-        max_steps = int(ev.args.get("max_steps") or 8)
+        max_steps = int(ev.args.get("max_steps") or 0)
         raw_stop = ev.args.get("stop_when")
         stop_when = [str(s) for s in raw_stop] if isinstance(raw_stop, list) else None
         init_ocr = list(self._ocr_cache[1]) if self._ocr_cache else None
@@ -966,7 +992,7 @@ class DesktopSession:
                         return RunResult(status, summary.strip()[:4096])
                     if not ev.call_id or ev.call_id in self.ids:
                         raise CommandFailure("已阻止无效或重复的实时调用。")
-                    max_batches = int(self.brain.cfg.max_turns or 50)
+                    max_batches = int(self.brain.cfg.max_turns or 0)
                     if 0 < max_batches < 999 and len(self.ids) >= max_batches:
                         raise CommandFailure(f"已达到单任务步数上限（{max_batches} 批），可点击「继续执行」接着完成。")
                     self.ids.add(ev.call_id)

@@ -15,6 +15,10 @@ let popoverWin = null;
 let settingsWin = null;
 let overlayWin = null;
 let agentCursorWin = null;
+let agentCursorReady = false;
+let pendingAgentCursor = null;
+let agentCursorPollTimer = null;
+let lastAgentCursorSeq = -1;
 let agentCursorPos = { x: 0, y: 0 };
 let agentCursorTarget = { x: 0, y: 0 };
 let agentCursorTimer = null;
@@ -27,9 +31,9 @@ let shortcutStop = "CommandOrControl+Shift+Escape";
 let shortcutStatus = { openOk: null, voiceOk: null, stopOk: null };
 let recordingVoice = false;
 let popoverMovedByUser = false;
-let buddyFollowCursor = true;
-let buddyTimer = null;
-let buddyPos = { x: 0, y: 0 };
+let popoverPinned = false;
+let lastPopoverBlurHideAt = 0;
+let lastTrayBounds = null;
 const setupFile = path.join(app.getPath("userData"), "setup-v1.json");
 let bridgeProc = null;
 let isQuitting = false;
@@ -37,7 +41,7 @@ let captureServer = null;
 let captureURL = "";
 const captureToken = crypto.randomBytes(16).toString("hex");
 function setOwnWindowsProtection(protect) {
-  if (!IS_MAC) return;
+  if (!IS_MAC && !IS_WIN) return;
   // Never unprotect overlayWin or agentCursorWin: the floating status pill and virtual cursor
   // must stay excluded from screen captures / OCR even when `let_model_see` is enabled.
   for (const win of [popoverWin, settingsWin]) {
@@ -290,22 +294,34 @@ function makeTrayIcon() {
   return IS_MAC ? image : image.resize({ width: 18, height: 18 });
 }
 
-function positionPopover() {
-  if (!popoverWin || popoverWin.isDestroyed() || !tray) return;
+function positionPopover(anchorBounds = null) {
+  if (!popoverWin || popoverWin.isDestroyed()) return;
   try {
-    const trayBounds = tray.getBounds();
     const winBounds = popoverWin.getBounds();
-    const display = screen.getDisplayNearestPoint({ x: trayBounds.x || 0, y: trayBounds.y || 0 });
+    const tb = (anchorBounds && anchorBounds.width > 0)
+      ? anchorBounds
+      : (lastTrayBounds && lastTrayBounds.width > 0)
+        ? lastTrayBounds
+        : (tray && tray.getBounds ? tray.getBounds() : null);
+    const display = (tb && tb.width > 0)
+      ? screen.getDisplayNearestPoint({ x: Math.round(tb.x + tb.width / 2), y: Math.round(tb.y + tb.height / 2) })
+      : screen.getPrimaryDisplay();
     const area = display.workArea;
-
-    let x = Math.round(trayBounds.x + trayBounds.width / 2 - winBounds.width / 2);
-    let y = IS_MAC ? Math.round(trayBounds.y + trayBounds.height + 6) : Math.round(trayBounds.y - winBounds.height - 8);
-    if (!trayBounds.width) {
-      x = area.x + area.width - winBounds.width - 16;
-      y = IS_MAC ? area.y + 12 : area.y + area.height - winBounds.height - 16;
+    let x;
+    let y;
+    if (tb && tb.width > 0) {
+      x = Math.round(tb.x + tb.width / 2 - winBounds.width / 2);
+      if (tb.y < area.y + area.height / 2) {
+        y = Math.max(area.y + 6, Math.round(tb.y + tb.height + 6));
+      } else {
+        y = Math.min(area.y + area.height - winBounds.height - 6, Math.round(tb.y - winBounds.height - 6));
+      }
+    } else {
+      x = Math.round(area.x + area.width - winBounds.width - 14);
+      y = area.y + 8;
     }
-    x = Math.round(Math.max(area.x + 8, Math.min(x, area.x + area.width - winBounds.width - 8)));
-    y = Math.round(Math.max(area.y + 8, Math.min(y, area.y + area.height - winBounds.height - 8)));
+    x = Math.round(Math.max(area.x + 10, Math.min(x, area.x + area.width - winBounds.width - 10)));
+    y = Math.round(Math.max(area.y + 6, Math.min(y, area.y + area.height - winBounds.height - 6)));
     if (Number.isFinite(x) && Number.isFinite(y)) {
       popoverWin.setPosition(x, y, false);
     }
@@ -314,8 +330,8 @@ function positionPopover() {
 
 function createPopover() {
   popoverWin = new BrowserWindow({
-    width: 392,
-    height: 440,
+    width: 332,
+    height: 56,
     show: false,
     frame: false,
     transparent: true,
@@ -323,14 +339,37 @@ function createPopover() {
     movable: true,
     skipTaskbar: true,
     alwaysOnTop: true,
-    hasShadow: true,
+    acceptFirstMouse: true,
+    hasShadow: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
     },
   });
+  popoverWin.setAlwaysOnTop(true, IS_MAC ? "screen-saver" : "pop-up-menu");
+  // Exclude MyDive's own floating popover and step logs from screen captures and OCR.
+  try {
+    popoverWin.setContentProtection(true);
+    popoverWin._mydiveProtected = true;
+  } catch {}
+  if (IS_MAC) {
+    popoverWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  }
   popoverWin.loadFile(path.join(__dirname, "renderer", "popover.html"));
+  popoverWin.on("focus", () => {
+    try { popoverWin.webContents.send("popover-focus", true); } catch {}
+  });
+  popoverWin.on("blur", () => {
+    try { popoverWin.webContents.send("popover-focus", false); } catch {}
+    if (!isQuitting && !popoverPinned && popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) {
+      popoverWin.hide();
+      lastPopoverBlurHideAt = Date.now();
+    }
+  });
+  popoverWin.on("hide", () => {
+    popoverMovedByUser = false;
+  });
   popoverWin.on("moved", () => {
     popoverMovedByUser = true;
   });
@@ -339,27 +378,97 @@ function createPopover() {
     event.preventDefault();
     popoverWin.hide();
   });
-  popoverWin.on("blur", () => {
-    if (popoverWin && popoverWin.isVisible() && !recordingVoice) popoverWin.hide();
-  });
 }
 
-function togglePopover() {
-  if (setupWin) return openSetup();
+function showPopover(anchorBounds = null) {
+  if (setupWin && !setupWin.isDestroyed()) return openSetup();
+  if (anchorBounds && anchorBounds.width > 0) lastTrayBounds = anchorBounds;
+  if (!popoverWin) createPopover();
+  if (!popoverMovedByUser) positionPopover(anchorBounds);
+  if (IS_MAC) {
+    try { app.focus({ steal: true }); } catch {}
+  }
+  if (!popoverWin.isVisible()) popoverWin.show();
+  popoverWin.focus();
+  try { popoverWin.webContents.send("popover-focus", true); } catch {}
+  popoverWin.webContents.send("popover-shown");
+}
+
+function activatePopover() {
+  if (IS_MAC) {
+    try { app.focus({ steal: true }); } catch {}
+  }
+  if (popoverWin && !popoverWin.isDestroyed()) popoverWin.focus();
+}
+
+function togglePopover(anchorBounds = null) {
+  if (setupWin && !setupWin.isDestroyed()) return openSetup();
+  if (anchorBounds && anchorBounds.width > 0) lastTrayBounds = anchorBounds;
   if (!popoverWin) createPopover();
   if (popoverWin.isVisible()) {
     popoverWin.hide();
-  } else {
-    if (!popoverMovedByUser) positionPopover();
-    popoverWin.show();
-    popoverWin.focus();
-    popoverWin.webContents.send("popover-shown");
+    return;
   }
+  // Avoid macOS blur-before-tray-click immediately reopening the popover on dismissal.
+  if (anchorBounds && Date.now() - lastPopoverBlurHideAt < 280) {
+    return;
+  }
+  showPopover(anchorBounds);
+}
+
+let macDockIcon = null;
+let macDockVisible = false;
+
+function ensureMacDockIcon() {
+  if (!IS_MAC || !app.dock) return;
+  if (!macDockIcon) {
+    macDockIcon = nativeImage.createFromPath(path.join(__dirname, "assets", "icon.png"));
+  }
+  if (!macDockIcon.isEmpty()) app.dock.setIcon(macDockIcon);
+}
+
+function syncMacDockVisibility(focusWin = null) {
+  if (!IS_MAC || !app.dock) return;
+  const shouldShow = Boolean(
+    (settingsWin && !settingsWin.isDestroyed()) ||
+    (setupWin && !setupWin.isDestroyed())
+  );
+  if (shouldShow) {
+    ensureMacDockIcon();
+    macDockVisible = true;
+    Promise.resolve(app.dock.show())
+      .then(() => {
+        if (isQuitting || !focusWin || focusWin.isDestroyed()) return;
+        try { app.focus({ steal: true }); } catch {}
+        if (focusWin.isMinimized()) focusWin.restore();
+        focusWin.show();
+        focusWin.focus();
+      })
+      .catch(() => {});
+    return;
+  }
+  const popoverWasVisible = Boolean(popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible());
+  const overlayWasVisible = Boolean(overlayWin && !overlayWin.isDestroyed() && overlayWin.isVisible());
+  macDockVisible = false;
+  try { app.dock.hide(); } catch {}
+  const restoreFloating = () => {
+    if (isQuitting || macDockVisible) return;
+    if (popoverWasVisible && popoverWin && !popoverWin.isDestroyed() && !popoverWin.isVisible()) {
+      popoverWin.showInactive();
+    }
+    if (overlayWasVisible && overlayWin && !overlayWin.isDestroyed() && !overlayWin.isVisible()) {
+      overlayWin.showInactive();
+    }
+  };
+  restoreFloating();
+  setTimeout(restoreFloating, 60);
 }
 
 function openSettings(tab = "models") {
-  if (setupWin) return openSetup();
+  if (setupWin && !setupWin.isDestroyed()) return openSetup();
   if (settingsWin && !settingsWin.isDestroyed()) {
+    syncMacDockVisibility(settingsWin);
+    if (settingsWin.isMinimized()) settingsWin.restore();
     settingsWin.show();
     settingsWin.focus();
     settingsWin.webContents.send("settings-tab", tab);
@@ -371,6 +480,7 @@ function openSettings(tab = "models") {
     minWidth: 700,
     minHeight: 480,
     title: "MyDive Settings",
+    autoHideMenuBar: IS_WIN,
     titleBarStyle: IS_MAC ? "hiddenInset" : "default",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -379,28 +489,39 @@ function openSettings(tab = "models") {
     },
   });
   settingsWin.loadFile(path.join(__dirname, "renderer", "settings.html"), { query: { tab } });
+  syncMacDockVisibility(settingsWin);
   settingsWin.on("closed", () => {
     settingsWin = null;
+    syncMacDockVisibility();
   });
 }
 
 function openSetup() {
-  if (setupWin) {
+  if (setupWin && !setupWin.isDestroyed()) {
+    syncMacDockVisibility(setupWin);
+    if (setupWin.isMinimized()) setupWin.restore();
     setupWin.show();
     setupWin.focus();
     return;
   }
   popoverWin?.hide();
-  settingsWin?.close();
+  const prevSettings = settingsWin;
   setupWin = new BrowserWindow({
     width: 800, height: 548, useContentSize: true, resizable: false,
     show: false, title: "欢迎使用 MyDive",
+    autoHideMenuBar: IS_WIN,
     titleBarStyle: IS_MAC ? "hiddenInset" : "default",
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false },
   });
-  setupWin.once("ready-to-show", () => setupWin?.show());
+  syncMacDockVisibility(setupWin);
+  prevSettings?.close();
+  setupWin.once("ready-to-show", () => {
+    syncMacDockVisibility(setupWin);
+    setupWin?.show();
+  });
   setupWin.on("closed", () => {
     setupWin = null;
+    syncMacDockVisibility();
     if (!isQuitting) togglePopover();
   });
   setupWin.loadFile(path.join(__dirname, "renderer", "setup.html"));
@@ -429,13 +550,14 @@ function createOverlay() {
   });
   overlayWin.setIgnoreMouseEvents(true);
   overlayWin.setAlwaysOnTop(true, "screen-saver");
-  // Exclude the cursor-following status pill from screen captures so it never blocks or pollutes OCR
+  // Exclude the status pill from screen captures so it never blocks or pollutes OCR
   try { overlayWin.setContentProtection(true); } catch {}
   overlayWin.loadFile(path.join(__dirname, "renderer", "overlay.html"));
 }
 
 function createAgentCursor() {
   if (agentCursorWin && !agentCursorWin.isDestroyed()) return;
+  agentCursorReady = false;
   agentCursorWin = new BrowserWindow({
     width: 160,
     height: 72,
@@ -457,9 +579,90 @@ function createAgentCursor() {
   });
   agentCursorWin.setIgnoreMouseEvents(true);
   agentCursorWin.setAlwaysOnTop(true, "screen-saver");
+  try { agentCursorWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch {}
   // Exclude virtual agent cursor from screen captures so AI vision never sees its own pointer
   try { agentCursorWin.setContentProtection(true); } catch {}
+  agentCursorWin.webContents.once("did-finish-load", () => {
+    agentCursorReady = true;
+    if (pendingAgentCursor) {
+      const payload = pendingAgentCursor;
+      pendingAgentCursor = null;
+      handleAgentCursor(payload);
+    }
+  });
   agentCursorWin.loadFile(path.join(__dirname, "renderer", "agent_cursor.html"));
+}
+
+function handleAgentCursor(payload) {
+  if (!payload) return;
+  if (Number.isFinite(Number(payload.seq))) {
+    lastAgentCursorSeq = Number(payload.seq);
+  }
+  if (!payload.visible || payload.action === "hide") {
+    pendingAgentCursor = null;
+    clearTimeout(agentCursorHideTimer);
+    stopAgentCursorGlide();
+    if (agentCursorWin && !agentCursorWin.isDestroyed() && agentCursorWin.isVisible()) agentCursorWin.hide();
+    return;
+  }
+  if (!agentCursorWin || agentCursorWin.isDestroyed()) {
+    createAgentCursor();
+  }
+  if (!agentCursorWin || agentCursorWin.isDestroyed()) {
+    pendingAgentCursor = payload;
+    return;
+  }
+  if (!agentCursorReady) pendingAgentCursor = payload;
+  clearTimeout(agentCursorHideTimer);
+  let tx = Number(payload.x), ty = Number(payload.y);
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) return;
+  if (process.platform === "win32" && typeof screen.screenToDipPoint === "function") {
+    try {
+      const dip = screen.screenToDipPoint({ x: Math.round(tx), y: Math.round(ty) });
+      if (Number.isFinite(dip?.x) && Number.isFinite(dip?.y)) { tx = dip.x; ty = dip.y; }
+    } catch {}
+  }
+  const wasVisible = agentCursorWin.isVisible();
+  agentCursorTarget = { x: tx, y: ty };
+  if (!wasVisible) {
+    agentCursorPos = { x: tx, y: ty };
+    try { agentCursorWin.setPosition(Math.round(tx - AGENT_CURSOR_HOTSPOT), Math.round(ty - AGENT_CURSOR_HOTSPOT), false); } catch {}
+    agentCursorWin.showInactive();
+  } else startAgentCursorGlide();
+  try { agentCursorWin.webContents.send("agent-cursor", payload); } catch {}
+  agentCursorHideTimer = setTimeout(() => {
+    stopAgentCursorGlide();
+    if (agentCursorWin && !agentCursorWin.isDestroyed() && agentCursorWin.isVisible()) agentCursorWin.hide();
+  }, 4500);
+}
+
+function startAgentCursorStatePoll() {
+  if (agentCursorPollTimer) return;
+  agentCursorPollTimer = setInterval(() => {
+    http.get(`${BRIDGE_URL}/api/state`, { timeout: 800 }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => { body += chunk; if (body.length > 200000) res.destroy(); });
+      res.on("end", () => {
+        try {
+          const state = JSON.parse(body);
+          const ac = state?.agent_cursor;
+          const activeList = Array.isArray(state?.active_tasks) ? state.active_tasks : [];
+          const hasActive = activeList.length > 0 || state?.status === "active" || state?.status === "running" || state?.task?.status === "running";
+          if (!hasActive) {
+            if (agentCursorWin && !agentCursorWin.isDestroyed() && agentCursorWin.isVisible()) {
+              handleAgentCursor({ visible: false, action: "hide", seq: ac?.seq });
+            } else if (ac && Number.isFinite(Number(ac.seq))) {
+              lastAgentCursorSeq = Number(ac.seq);
+            }
+            return;
+          }
+          if (ac && Number.isFinite(Number(ac.seq)) && Number(ac.seq) !== lastAgentCursorSeq) {
+            handleAgentCursor(ac);
+          }
+        } catch {}
+      });
+    }).on("error", () => {});
+  }, 300);
 }
 
 function stopAgentCursorGlide() {
@@ -503,58 +706,16 @@ function startAgentCursorGlide() {
   }, 16);
 }
 
-function startBuddyFollow() {
-  if (buddyTimer) return;
-  try {
-    const pt = screen.getCursorScreenPoint();
-    if (Number.isFinite(pt?.x) && Number.isFinite(pt?.y)) {
-      buddyPos = { x: pt.x + 22, y: pt.y + 22 };
-    }
-  } catch {}
-  buddyTimer = setInterval(() => {
-    if (!overlayWin || overlayWin.isDestroyed() || !overlayWin.isVisible() || !buddyFollowCursor) return;
-    try {
-      const cur = screen.getCursorScreenPoint();
-      if (!Number.isFinite(cur?.x) || !Number.isFinite(cur?.y)) return;
-      const display = screen.getDisplayNearestPoint(cur);
-      const area = display?.bounds;
-      if (!area || !Number.isFinite(area.x) || !Number.isFinite(area.y) || !Number.isFinite(area.width) || !Number.isFinite(area.height)) return;
-      const [w, h] = overlayWin.getSize();
-      if (!Number.isFinite(w) || !Number.isFinite(h)) return;
-      const tx = Math.min(area.x + area.width - w - 6, Math.max(area.x + 6, cur.x + 22));
-      const ty = Math.min(area.y + area.height - h - 6, Math.max(area.y + 6, cur.y + 22));
-      if (!Number.isFinite(tx) || !Number.isFinite(ty)) return;
-      if (!Number.isFinite(buddyPos.x) || !Number.isFinite(buddyPos.y)) {
-        buddyPos = { x: tx, y: ty };
-      } else {
-        buddyPos.x += (tx - buddyPos.x) * 0.36;
-        buddyPos.y += (ty - buddyPos.y) * 0.36;
-      }
-      const nx = Math.round(buddyPos.x);
-      const ny = Math.round(buddyPos.y);
-      if (Number.isFinite(nx) && Number.isFinite(ny)) {
-        overlayWin.setPosition(nx, ny, false);
-      }
-    } catch {}
-  }, 30);
-}
-
-function stopBuddyFollow() {
-  if (buddyTimer) {
-    clearInterval(buddyTimer);
-    buddyTimer = null;
-  }
-}
-
 function createTray() {
   tray = new Tray(makeTrayIcon());
   tray.setToolTip("MyDive");
-  tray.on("click", () => togglePopover());
+  // 单击托盘图标在菜单栏下方切换 Siri 风格悬浮会话框；失焦自动收起，设置集中在右键菜单。
+  tray.on("click", (_event, bounds) => togglePopover(bounds));
   tray.on("right-click", () => {
     const menu = Menu.buildFromTemplate([
-      { label: "打开 MyDive", click: () => togglePopover() },
-      { label: "模型与渠道设置…", click: () => openSettings("models") },
-      { label: "系统权限…", click: () => openSettings("permissions") },
+      { label: "打开 MyDive", click: () => showPopover() },
+      { label: "模型与规划设置…", click: () => openSettings("models") },
+      { label: "权限与快捷键…", click: () => openSettings("permissions") },
       { label: "重新查看引导…", click: openSetup },
       { type: "separator" },
       { label: "退出 MyDive", click: () => app.quit() },
@@ -563,10 +724,47 @@ function createTray() {
   });
 }
 
-function stopRunningTask() {
-  const req = http.request(`${BRIDGE_URL}/api/task/stop`, { method: "POST", headers: { "Content-Type": "application/json" } });
+function createApplicationMenu() {
+  if (IS_WIN) {
+    Menu.setApplicationMenu(null);
+    return;
+  }
+  const template = [
+    {
+      label: "MyDive",
+      submenu: [
+        { label: "设置…", accelerator: "CommandOrControl+,", click: () => openSettings("models") },
+        { type: "separator" },
+        { role: "about" },
+        { role: "services", submenu: [] },
+        { type: "separator" },
+        { role: "hide" },
+        { role: "hideOthers" },
+        { role: "unhide" },
+        { type: "separator" },
+        { role: "quit" },
+      ],
+    },
+    { role: "fileMenu" },
+    { role: "editMenu" },
+    { role: "viewMenu" },
+    { role: "windowMenu" },
+    { role: "help" },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function stopRunningTask(taskId = "") {
+  const payload = taskId ? JSON.stringify({ id: String(taskId) }) : "{}";
+  const req = http.request(`${BRIDGE_URL}/api/task/stop`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(payload),
+    },
+  });
   req.on("error", () => {});
-  req.end("{}");
+  req.end(payload);
 }
 
 function triggerVoiceFromShortcut() {
@@ -749,34 +947,35 @@ ipcMain.handle("relaunch-app", async (event) => {
   return true;
 });
 ipcMain.on("open-settings", (_e, tab) => openSettings(tab || "models"));
+ipcMain.on("activate-popover", activatePopover);
+ipcMain.on("popover-pinned", (_e, pinned) => {
+  popoverPinned = Boolean(pinned);
+});
+ipcMain.on("stop-task", (_e, taskId) => {
+  stopRunningTask(taskId || "");
+});
 ipcMain.on("show-popover", () => {
   if (!popoverWin) createPopover();
   if (!popoverMovedByUser) positionPopover();
   if (!popoverWin.isVisible()) popoverWin.showInactive();
+  try { popoverWin.webContents.send("popover-shown"); } catch {}
 });
 ipcMain.on("hide-popover", () => {
-  if (popoverWin) popoverWin.hide();
-  if (IS_MAC && !settingsWin?.isFocused() && !setupWin?.isFocused()) {
-    app.hide();
-  }
+  if (popoverWin && !popoverWin.isDestroyed()) popoverWin.hide();
 });
 ipcMain.on("quit-app", () => app.quit());
 ipcMain.on("resize-popover", (_e, height) => {
   if (!popoverWin) return;
-  const h = Math.max(150, Math.min(640, Math.round(Number(height) || 440)));
+  const h = Math.max(52, Math.min(560, Math.round(Number(height) || 56)));
   const [w] = popoverWin.getSize();
   popoverWin.setSize(w, h, false);
   if (popoverWin.isVisible() && !popoverMovedByUser) positionPopover();
 });
-ipcMain.on("overlay-visible", (_e, visible, follow) => {
+ipcMain.on("overlay-visible", (_e, visible) => {
   if (!overlayWin || overlayWin.isDestroyed()) return;
-  if (typeof follow === "boolean") buddyFollowCursor = follow;
   if (visible) {
     if (!overlayWin.isVisible()) overlayWin.showInactive();
-    if (buddyFollowCursor) startBuddyFollow();
-    else stopBuddyFollow();
   } else {
-    stopBuddyFollow();
     if (overlayWin.isVisible()) overlayWin.hide();
   }
 });
@@ -786,63 +985,12 @@ ipcMain.on("buddy-voice", (_e, payload) => {
   }
 });
 ipcMain.on("agent-cursor", (_e, payload) => {
-  if (!payload) return;
-  if (!payload.visible || payload.action === "hide") {
-    clearTimeout(agentCursorHideTimer);
-    agentCursorHideTimer = setTimeout(() => {
-      stopAgentCursorGlide();
-      if (agentCursorWin && !agentCursorWin.isDestroyed() && agentCursorWin.isVisible()) {
-        agentCursorWin.hide();
-      }
-    }, 650);
-    return;
-  }
-  clearTimeout(agentCursorHideTimer);
-  if (!agentCursorWin || agentCursorWin.isDestroyed()) createAgentCursor();
-  let tx = Number(payload.x);
-  let ty = Number(payload.y);
-  if (!Number.isFinite(tx) || !Number.isFinite(ty)) return;
-  // Windows Executor coordinates are physical pixels; Electron setPosition expects DIPs.
-  if (process.platform === "win32" && typeof screen.screenToDipPoint === "function") {
-    try {
-      const dip = screen.screenToDipPoint({ x: Math.round(tx), y: Math.round(ty) });
-      if (Number.isFinite(dip?.x) && Number.isFinite(dip?.y)) {
-        tx = dip.x;
-        ty = dip.y;
-      }
-    } catch {}
-  }
-  const wasVisible = agentCursorWin.isVisible();
-  agentCursorTarget = { x: tx, y: ty };
-  if (!wasVisible) {
-    agentCursorPos = { x: tx, y: ty };
-    try {
-      agentCursorWin.setPosition(
-        Math.round(tx - AGENT_CURSOR_HOTSPOT),
-        Math.round(ty - AGENT_CURSOR_HOTSPOT),
-        false
-      );
-    } catch {}
-    agentCursorWin.showInactive();
-  } else {
-    startAgentCursorGlide();
-  }
-  try {
-    agentCursorWin.webContents.send("agent-cursor", payload);
-  } catch {}
-  agentCursorHideTimer = setTimeout(() => {
-    stopAgentCursorGlide();
-    if (agentCursorWin && !agentCursorWin.isDestroyed() && agentCursorWin.isVisible()) {
-      agentCursorWin.hide();
-    }
-  }, 4500);
+  handleAgentCursor(payload);
 });
 
 app.whenReady().then(async () => {
-  if (IS_MAC && app.dock) {
-    const dockIcon = nativeImage.createFromPath(path.join(__dirname, "assets", "icon.png"));
-    if (!dockIcon.isEmpty()) app.dock.setIcon(dockIcon);
-  }
+  ensureMacDockIcon();
+  syncMacDockVisibility();
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => {
     cb(permission === "media" || permission === "audioCapture");
   });
@@ -851,18 +999,32 @@ app.whenReady().then(async () => {
   if (firstRun) openSetup();
   const status = await starting;
   if (isQuitting) return;
+  createApplicationMenu();
   createTray();
   registerShortcuts(loadSavedShortcuts());
   if (!popoverWin) createPopover();
   createOverlay();
   createAgentCursor();
+  startAgentCursorStatePoll();
   if (!firstRun && !status.ok) openSetup();
-  else if (!setupWin && !settingsWin && !popoverWin?.isVisible()) togglePopover();
 });
 
 app.on("activate", () => {
-  if (setupWin) return openSetup();
-  togglePopover();
+  if (setupWin && !setupWin.isDestroyed()) {
+    syncMacDockVisibility(setupWin);
+    if (setupWin.isMinimized()) setupWin.restore();
+    setupWin.show();
+    setupWin.focus();
+    return;
+  }
+  if (settingsWin && !settingsWin.isDestroyed()) {
+    syncMacDockVisibility(settingsWin);
+    if (settingsWin.isMinimized()) settingsWin.restore();
+    settingsWin.show();
+    settingsWin.focus();
+    return;
+  }
+  showPopover();
 });
 
 app.on("window-all-closed", (e) => {
@@ -871,7 +1033,10 @@ app.on("window-all-closed", (e) => {
 
 app.on("before-quit", () => {
   isQuitting = true;
-  stopBuddyFollow();
+  if (agentCursorPollTimer) {
+    clearInterval(agentCursorPollTimer);
+    agentCursorPollTimer = null;
+  }
   stopAgentCursorGlide();
   clearTimeout(agentCursorHideTimer);
   globalShortcut.unregisterAll();

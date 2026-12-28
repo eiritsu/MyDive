@@ -30,7 +30,8 @@ SUBSCRIPTION_PRESETS: dict[str, dict[str, Any]] = {
         "base_url": "https://api.openai.com/v1",
         "authorize_url": "https://auth.openai.com/oauth/authorize",
         "token_url": "https://auth.openai.com/oauth/token",
-        "scope": "openid profile email offline_access",
+        "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+        "scope": "openid profile email offline_access api.connectors.read api.connectors.invoke",
         "default_models": [],
     },
     "google-ai-ultra": {
@@ -40,6 +41,7 @@ SUBSCRIPTION_PRESETS: dict[str, dict[str, Any]] = {
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
         "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
         "token_url": "https://oauth2.googleapis.com/token",
+        "client_id": "",
         "scope": "https://www.googleapis.com/auth/generative-language openid email",
         "default_models": [],
     },
@@ -50,6 +52,7 @@ SUBSCRIPTION_PRESETS: dict[str, dict[str, Any]] = {
         "base_url": "https://api.x.ai/v1",
         "authorize_url": "https://accounts.x.ai/oauth2/authorize",
         "token_url": "https://accounts.x.ai/oauth2/token",
+        "client_id": "",
         "scope": "openid profile email",
         "default_models": [],
     },
@@ -60,6 +63,7 @@ SUBSCRIPTION_PRESETS: dict[str, dict[str, Any]] = {
         "base_url": "https://api.anthropic.com/v1",
         "authorize_url": "https://claude.ai/oauth/authorize",
         "token_url": "https://console.anthropic.com/v1/oauth/token",
+        "client_id": "",
         "scope": "org:create_api_key user:profile user:inference",
         "default_models": [],
     },
@@ -146,7 +150,7 @@ def load_accounts(path: Path | None = None) -> list[SubscriptionAccount]:
                 access_token=str(row.get("access_token") or ""),
                 refresh_token=str(row.get("refresh_token") or ""),
                 expires_at=float(row.get("expires_at") or 0.0),
-                client_id=str(row.get("client_id") or ""),
+                client_id=str(row.get("client_id") or preset.get("client_id") or ""),
                 client_secret=str(row.get("client_secret") or ""),
                 authorize_url=str(row.get("authorize_url") or preset["authorize_url"]),
                 token_url=str(row.get("token_url") or preset["token_url"]),
@@ -241,6 +245,8 @@ def oauth_login(
     account = get_account(account_id, path)
     if account is None:
         raise ValueError(f"unknown subscription account {account_id!r}")
+    if account.kind == "codex" and not account.client_id:
+        account.client_id = str(SUBSCRIPTION_PRESETS["codex"].get("client_id") or "")
     if not account.authorize_url or not account.token_url:
         raise ValueError(f"account {account.id!r} missing authorize_url or token_url")
 
@@ -269,8 +275,17 @@ def oauth_login(
         def log_message(self, format, *args):
             return
 
-    server = http.server.HTTPServer(("127.0.0.1", port), Handler)
-    redirect_uri = f"http://127.0.0.1:{server.server_port}/callback"
+    preferred_port = int(port or (1455 if account.kind == "codex" else 0))
+    try:
+        server = http.server.HTTPServer(("127.0.0.1", preferred_port), Handler)
+    except OSError:
+        fallback_port = 1457 if account.kind == "codex" else 0
+        server = http.server.HTTPServer(("127.0.0.1", fallback_port), Handler)
+    redirect_uri = (
+        f"http://localhost:{server.server_port}/auth/callback"
+        if account.kind == "codex"
+        else f"http://127.0.0.1:{server.server_port}/callback"
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -281,6 +296,12 @@ def oauth_login(
             "code_challenge_method": "S256",
             "state": state,
         }
+        if account.kind == "codex":
+            params.update({
+                "id_token_add_organizations": "true",
+                "codex_cli_simplified_flow": "true",
+                "originator": "codex_cli_rs",
+            })
         if account.client_id:
             params["client_id"] = account.client_id
         if account.scope:

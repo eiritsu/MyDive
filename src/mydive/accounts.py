@@ -33,7 +33,7 @@ from typing import Callable
 from .providers import chatgpt
 
 TIMEOUT = 5.0  # seconds per status command
-LIMIT = 64 * 1024  # bytes of output read, at most
+LIMIT = 2 * 1024 * 1024  # bytes of output read, at most
 
 SIGNED_IN, API_KEY_ONLY, SIGNED_OUT, UNKNOWN, TIMED_OUT, MISSING = (
     "signed-in",
@@ -191,6 +191,43 @@ def detect(
     for t in threads:
         t.join(timeout + 3)
     return {c.id: out.get(c.id, TIMED_OUT) for c in clis}
+
+
+def codex_models(env: dict[str, str] | None = None, home: Path | None = None) -> list[str]:
+    """Read the current model catalog from the installed Codex CLI."""
+    env = dict(os.environ if env is None else env)
+    home = home or Path.home()
+    cli = next((c for c in CLIS if c.id == "codex"), None)
+    if cli is None:
+        return []
+    exe = find(cli, env, home)
+    if not exe:
+        return []
+    child = chatgpt.child_env(exe, env, home)
+    child.update({k: env[k] for k in _CONFIG_VARS if k in env})
+    for args in ((exe, "debug", "models"), (exe, "debug", "models", "--bundled")):
+        result = run_status(list(args), child, str(home), timeout=12.0)
+        if result is None or result[0] != 0:
+            continue
+        text = result[1]
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            continue
+        try:
+            data = json.loads(text[start : end + 1])
+        except ValueError:
+            continue
+        rows = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            continue
+        models = [
+            str(row.get("slug") or "").strip()
+            for row in rows
+            if isinstance(row, dict) and row.get("visibility", "list") == "list" and row.get("slug")
+        ]
+        if models:
+            return list(dict.fromkeys(models))
+    return []
 
 
 def summary(found: dict[str, str]) -> list[str]:

@@ -17,6 +17,7 @@ from ..safety.killswitch import KillSwitch
 from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
+from .yield_gate import USER_YIELDED_REOBSERVE, UserYieldGate
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
 
@@ -379,6 +380,7 @@ class Executor:
         virtual_cursor: bool = False,
         pointer_speed: str = "normal",
         pointer_callback: Callable[[float, float, str, str], None] | None = None,
+        yield_gate: UserYieldGate | None = None,
     ):
         self.backend = backend
         self.clock = clock
@@ -388,6 +390,7 @@ class Executor:
         self.virtual_cursor = virtual_cursor
         self.pointer_speed = pointer_speed
         self.pointer_callback = pointer_callback
+        self.yield_gate = yield_gate
         self.user_event_count: Callable[[], int] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
@@ -572,6 +575,17 @@ class Executor:
         return res
 
     async def _post_events(self, res: ExecResult) -> None:
+        if self.live and self.yield_gate is not None and self.yield_gate.is_yielding():
+            self._emit_pointer(0.0, 0.0, "hide", "")
+            resumed = await self.yield_gate.wait_clear(self.killswitch)
+            if self.killswitch.stopped:
+                res.error = self.killswitch.reason or "stopped by kill switch"
+                del res.events[:]
+                return
+            if resumed and self.yield_gate.needs_fresh_frame:
+                res.error = USER_YIELDED_REOBSERVE
+                del res.events[:]
+                return
         prev: OSEvent | None = None
         count = self.user_event_count if self.live and res.command.verb == "type" else None
         before = count() if count is not None else 0
@@ -608,11 +622,18 @@ class Executor:
                     first_pt[0],
                     first_pt[1],
                     speed=self.pointer_speed,
-                    stop_check=lambda: self.killswitch.stopped,
+                    stop_check=lambda: self.killswitch.stopped or (self.yield_gate is not None and self.yield_gate.is_yielding()),
                     on_step=(lambda ix, iy: self._emit_pointer(ix, iy, "move", "")) if self.virtual_cursor else None,
                 )
-                if not glided or self.killswitch.stopped:
-                    res.error = self.killswitch.reason or "stopped by kill switch"
+                if not glided or self.killswitch.stopped or (self.yield_gate is not None and self.yield_gate.is_yielding()):
+                    if self.killswitch.stopped:
+                        res.error = self.killswitch.reason or "stopped by kill switch"
+                    elif self.yield_gate is not None and self.yield_gate.is_yielding():
+                        self._emit_pointer(0.0, 0.0, "hide", "")
+                        await self.yield_gate.wait_clear(self.killswitch)
+                        res.error = (self.killswitch.reason or "stopped by kill switch") if self.killswitch.stopped else USER_YIELDED_REOBSERVE
+                    else:
+                        res.error = self.killswitch.reason or "stopped by kill switch"
                     del res.events[:]
                     return
             self._emit_pointer(first_pt[0], first_pt[1], action_kind, action_label)
@@ -620,6 +641,12 @@ class Executor:
         for index, ev in enumerate(res.events, 1):
             if self.killswitch.stopped:
                 res.error = self.killswitch.reason or "stopped by kill switch"
+                break
+            if self.live and self.yield_gate is not None and self.yield_gate.is_yielding():
+                self.release_all()
+                self._emit_pointer(0.0, 0.0, "hide", "")
+                await self.yield_gate.wait_clear(self.killswitch)
+                res.error = (self.killswitch.reason or "stopped by kill switch") if self.killswitch.stopped else USER_YIELDED_REOBSERVE
                 break
             if ev.kind == "sleep":
                 await asyncio.sleep(ev.ms / 1000.0)

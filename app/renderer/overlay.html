@@ -40,7 +40,7 @@
 </head>
 <body>
   <div class="buoy compact" id="buoy">
-    <img class="ray" src="../assets/ray.svg" alt="" />
+    <img class="ray" src="../assets/logo.svg" data-theme-logo alt="" />
     <span class="meta">
       <span class="dot ready" id="dot"></span>
       <span class="label" id="label">MyDive</span>
@@ -72,24 +72,18 @@
         }
       }
 
-      function collapseIdle(follow) {
-        if (follow) {
-          buoy.className = "buoy compact";
-          window.mydive.setOverlayVisible(true, true);
-        } else {
-          window.mydive.setOverlayVisible(false, false);
-        }
+      function collapseIdle() {
+        window.mydive.setOverlayVisible(false);
       }
 
       function refresh() {
+        applyTheme(lastState?.settings?.theme || "system");
         syncAgentCursor();
         const showPref = lastState?.settings?.show_overlay !== false;
-        const follow = lastState?.settings?.follow_cursor !== false;
-
         if (!showPref) {
           clearTimeout(hideTimer);
           hideTimer = null;
-          window.mydive.setOverlayVisible(false, follow);
+          window.mydive.setOverlayVisible(false);
           return;
         }
         if (voiceState?.active) {
@@ -100,10 +94,14 @@
           dot.className = "dot error";
           label.textContent = voiceState.label || "聆听中";
           note.textContent = voiceState.note || "";
-          window.mydive.setOverlayVisible(true, follow);
+          window.mydive.setOverlayVisible(true);
           return;
         }
         const st = lastState?.status || "idle";
+        const activeTask = lastState?.current || lastState?.active_tasks?.[0] || null;
+        const taskTitle = activeTask?.title ? String(activeTask.title) : "";
+        const taskStep = activeTask?.steps?.length ? activeTask.steps[activeTask.steps.length - 1]?.text : "";
+        const taskNote = taskStep || lastState?.status_note || taskTitle;
         if (st === "confirm" || lastState?.pending_confirm) {
           clearTimeout(hideTimer);
           hideTimer = null;
@@ -111,8 +109,8 @@
           buoy.className = "buoy confirm";
           dot.className = "dot hold";
           label.textContent = "待确认";
-          note.textContent = lastState?.pending_confirm?.command || "高危操作";
-          window.mydive.setOverlayVisible(true, follow);
+          note.textContent = lastState?.pending_confirm?.command || taskTitle || "高危操作";
+          window.mydive.setOverlayVisible(true);
           return;
         }
         const active = st === "thinking" || st === "working";
@@ -125,14 +123,14 @@
           buoy.className = "buoy working";
           dot.className = "dot working";
           label.textContent = st === "thinking" ? "思考中" : "执行中";
-          note.textContent = lastState?.status_note || "";
-          window.mydive.setOverlayVisible(true, follow);
+          note.textContent = taskTitle ? `${taskTitle}${taskNote && taskNote !== taskTitle ? ` · ${taskNote}` : ""}` : taskNote;
+          window.mydive.setOverlayVisible(true);
         } else if (ended) {
           const latestId = lastState?.recent?.[0]?.id || "";
           const endedKey = `${st}|${latestId}|${lastState?.status_note || ""}`;
           if (endedKey === lastEndedKey) {
             // Same completion event arriving again via fallback poll: do NOT reset hideTimer or re-expand.
-            if (endedCollapsed) collapseIdle(follow);
+            if (endedCollapsed) collapseIdle();
             return;
           }
           clearTimeout(hideTimer);
@@ -142,18 +140,18 @@
           dot.className = "dot " + (st === "error" ? "error" : "ready");
           label.textContent = st === "error" ? "异常" : "完成";
           note.textContent = lastState?.status_note || "";
-          window.mydive.setOverlayVisible(true, follow);
+          window.mydive.setOverlayVisible(true);
           hideTimer = setTimeout(() => {
             hideTimer = null;
             endedCollapsed = true;
-            collapseIdle(follow);
+            collapseIdle();
           }, 2600);
         } else {
           clearTimeout(hideTimer);
           hideTimer = null;
           lastEndedKey = "";
           endedCollapsed = false;
-          collapseIdle(follow);
+          collapseIdle();
         }
       }
 

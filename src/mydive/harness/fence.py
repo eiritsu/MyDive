@@ -9,6 +9,7 @@ Replaces noisy background `pump()` frame flooding with a strict fence:
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Callable
 
@@ -68,9 +69,10 @@ def should_skip_initial_ocr(
 class FrameFence:
     """Strict post-action frame settle fence: wait once, observe one crisp settled frame."""
 
-    def __init__(self, ring: "FrameRing", *, response_timeout_s: float = 0.65):
+    def __init__(self, ring: "FrameRing", *, response_timeout_s: float = 0.65, ax_observer=None):
         self.ring = ring
         self.response_timeout_s = max(0.25, float(response_timeout_s))
+        self.ax_observer = ax_observer
 
     async def wait_settled(
         self,
@@ -80,11 +82,14 @@ class FrameFence:
         check_stop: Callable[[], None] | None = None,
         timeout_s: float | None = None,
         capturer=None,
+        ax_observer=None,
     ) -> tuple["Frame | None", bool]:
         """Wait for the screen to respond AFTER an action finishes executing and settle cleanly.
 
         Returns `(settled_frame, changed_after_post)`.
         """
+        obs = ax_observer if ax_observer is not None else self.ax_observer
+        post_mono = time.monotonic()
         if capturer is not None and hasattr(capturer, "trigger_now"):
             with suppress(Exception):
                 capturer.trigger_now()
@@ -92,6 +97,21 @@ class FrameFence:
         changed = await self.ring.wait_change_after(after_t, wait_s)
         if check_stop is not None:
             check_stop()
+        if obs is not None and obs.changed_since(post_mono):
+            # Debounce rapid AX notifications (~90ms quiet window) and wake capture once settled.
+            deadline = time.monotonic() + (0.28 if is_navigation else 0.16)
+            while obs.quiet_for() < 0.09 and time.monotonic() < deadline:
+                if check_stop is not None:
+                    check_stop()
+                await asyncio.sleep(0.03)
+            if capturer is not None and hasattr(capturer, "trigger_now"):
+                with suppress(Exception):
+                    capturer.trigger_now()
+            ax_frame = await self.ring.wait_change_after(
+                (changed.t if changed is not None else after_t), 0.15
+            )
+            if ax_frame is not None:
+                changed = ax_frame
         if changed is not None and is_navigation:
             # Give window switch / search selection up to 2 short settle windows (~180ms each)
             for _ in range(2):

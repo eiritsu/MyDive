@@ -9,50 +9,22 @@
 </head>
 <body>
   <main id="root">
-    <header>
-      <img src="../assets/ray.svg" width="20" height="20" alt="" />
-      <span class="brand-name">MyDive</span>
-      <span class="spacer"></span>
-      <span class="dot off" id="statusDot"></span>
-      <span class="subtle" id="statusLabel">连接中</span>
-      <button class="icon-btn" id="btnSettings" title="设置" aria-label="设置"></button>
-    </header>
-
-    <section id="compose">
-      <button id="routeLine" title="点击切换模型或渠道">
-        <span class="dot working"></span>
-        <span id="routeText">连接模型…</span>
-      </button>
-
-      <div class="composer">
-        <button id="btnVoice" class="mic-circle" title="点击开始语音输入" aria-label="语音输入"></button>
-        <textarea id="askInput" rows="1" placeholder="让 MyDive 帮你做点什么…（Enter 发送）" aria-label="任务指令"></textarea>
-        <button class="send-btn" disabled id="btnRun" title="发送（Enter）" aria-label="发送指令"></button>
+    <div class="siri-shell">
+      <div class="siri-inner">
+        <div class="siri-glow" aria-hidden="true"></div>
+        <div class="siri-rim" aria-hidden="true"></div>
+        <div class="composer">
+          <button id="btnOrb" class="siri-orb" type="button" title="打开 MyDive 控制台" aria-label="打开 MyDive 控制台">
+            <img src="../assets/logo.svg" alt="" width="20" height="20" />
+          </button>
+          <textarea id="askInput" rows="1" placeholder="通过键入使用 MyDive" aria-label="任务指令"></textarea>
+          <button id="btnVoice" class="mic-circle" type="button" title="点击语音输入" aria-label="语音输入"></button>
+          <button class="send-btn" disabled hidden id="btnRun" type="button" title="发送（Enter）" aria-label="发送指令"></button>
+        </div>
+        <div id="activityArea" aria-live="polite"></div>
+        <div id="notice" role="alert" class="error" hidden><span id="noticeText"></span> <button id="resolve" type="button"></button></div>
       </div>
-
-      <div class="hint-row">
-        <span id="inputHint">按</span>
-        <span class="keycap" id="voiceKey">⌥Space</span>
-        <span>语音 ·</span>
-        <span class="keycap" id="shortcutKey">⌘⇧Space</span>
-        <span class="spacer"></span>
-        <span class="subtle" id="stopHint">⌘⇧Esc 急停</span>
-      </div>
-
-      <div id="modeSegments" class="mode-track"></div>
-      <div id="modeNote" class="subtle"></div>
-      <div id="notice" role="alert" class="error" hidden><span id="noticeText"></span> <button id="resolve"></button></div>
-    </section>
-
-    <div id="activityArea" aria-live="polite"></div>
-
-    <footer>
-      <button id="permissions">隐私与权限</button>
-      <span class="spacer"></span>
-      <button id="btnModelsLink">模型设置</button>
-      <span class="spacer"></span>
-      <button id="btnQuit">退出</button>
-    </footer>
+    </div>
   </main>
   <script src="shared.js"></script>
   <script src="popover.js"></script>

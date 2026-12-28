@@ -88,7 +88,12 @@ class SCKBackend:
         sc_display = next((d for d in content.displays() if int(d.displayID()) == display.display_id), None)
         if sc_display is None:
             raise CaptureError(f"display {display.display_id} not shareable")
-        apps = [a for a in content.applications() if a.bundleIdentifier() in self.exclude]
+        apps = [
+            a
+            for a in content.applications()
+            if a.bundleIdentifier() in self.exclude
+            or (self.exclude and str(a.applicationName() or "") in {"MyDive", "Electron"})
+        ]
         self._filter = SCK.SCContentFilter.alloc().initWithDisplay_excludingApplications_exceptingWindows_(
             sc_display, apps, []
         )
@@ -231,6 +236,237 @@ def adaptive_max_edge(display: DisplayGeometry, speed: float = 0.5) -> tuple[int
     return max(640, min(physical, target)), q
 
 
+class SCStreamBackend:
+    """Persistent macOS ScreenCaptureKit SCStream backend (<5ms cached grabs).
+
+    Excludes MyDive's own floating UI at the WindowServer compositor level via
+    SCContentFilter(excludingApplications=[...]), mirroring Skydive's native
+    streaming capture pipeline.
+    """
+
+    name = "scstream"
+
+    def __init__(self, exclude_bundle_ids: list[str] | None = None, shows_cursor: bool = True, fps: int = 10):
+        import CoreMedia  # noqa: F401
+        import Quartz  # noqa: F401
+        import ScreenCaptureKit  # noqa: F401
+        import objc  # noqa: F401
+
+        self.exclude = set(exclude_bundle_ids or [])
+        self.shows_cursor = shows_cursor
+        self.fps = max(1, min(30, int(fps)))
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._latest_img: Image.Image | None = None
+        self._stream_error: str | None = None
+        self._stream = None
+        self._delegate = None
+        self._ci_ctx = None
+        self._active_key: tuple[int, int, int] | None = None
+
+    def _build_filter(self, display: DisplayGeometry):
+        import ScreenCaptureKit as SCK
+
+        content, error = _wait(
+            lambda h: (
+                SCK.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
+                    False, True, h
+                )
+            )
+        )
+        if content is None:
+            raise CaptureError(f"no shareable content (Screen Recording permission?): {error}")
+        sc_display = next((d for d in content.displays() if int(d.displayID()) == display.display_id), None)
+        if sc_display is None:
+            raise CaptureError(f"display {display.display_id} not shareable")
+        apps = [
+            a
+            for a in content.applications()
+            if a.bundleIdentifier() in self.exclude
+            or (self.exclude and str(a.applicationName() or "") in {"MyDive", "Electron"})
+        ]
+        return SCK.SCContentFilter.alloc().initWithDisplay_excludingApplications_exceptingWindows_(
+            sc_display, apps, []
+        )
+
+    def _make_delegate(self, width: int, height: int):
+        import CoreMedia as CM
+        import Quartz as Q
+        import ScreenCaptureKit as SCK
+        import objc
+        from Foundation import NSObject
+
+        owner = self
+        ci_ctx = Q.CIContext.contextWithOptions_(None)
+        owner._ci_ctx = ci_ctx
+        cls_name = f"MyDiveSCStreamOutput_{id(owner):x}"
+
+        def _did_output(self_obj, _stream, sample_buffer, output_type):
+            if int(output_type) != int(SCK.SCStreamOutputTypeScreen):
+                return
+            try:
+                with objc.autorelease_pool():
+                    pb = CM.CMSampleBufferGetImageBuffer(sample_buffer)
+                    if pb is None:
+                        return
+                    pw = Q.CVPixelBufferGetWidth(pb) or width
+                    ph = Q.CVPixelBufferGetHeight(pb) or height
+                    ci = Q.CIImage.imageWithCVImageBuffer_(pb)
+                    cg = ci_ctx.createCGImage_fromRect_(ci, Q.CGRectMake(0, 0, pw, ph))
+                    if cg is None:
+                        return
+                    img = _cgimage_to_pil(cg)
+                    with owner._lock:
+                        owner._latest_img = img
+                    owner._ready.set()
+            except Exception as exc:
+                with owner._lock:
+                    if owner._stream_error is None:
+                        owner._stream_error = str(exc)
+                owner._ready.set()
+
+        def _did_stop(self_obj, _stream, error):
+            with owner._lock:
+                owner._stream_error = str(error) if error is not None else "stream stopped"
+            owner._ready.set()
+
+        cls = type(
+            cls_name,
+            (NSObject,),
+            {
+                "stream_didOutputSampleBuffer_ofType_": _did_output,
+                "stream_didStopWithError_": _did_stop,
+            },
+        )
+        return cls.alloc().init()
+
+    def _start_stream(self, display: DisplayGeometry, w: int, h: int) -> None:
+        import CoreMedia as CM
+        import Quartz as Q
+        import ScreenCaptureKit as SCK
+
+        self.close()
+        filt = self._build_filter(display)
+        cfg = SCK.SCStreamConfiguration.alloc().init()
+        cfg.setWidth_(w)
+        cfg.setHeight_(h)
+        cfg.setShowsCursor_(self.shows_cursor)
+        cfg.setScalesToFit_(True)
+        cfg.setPixelFormat_(Q.kCVPixelFormatType_32BGRA)
+        cfg.setMinimumFrameInterval_(CM.CMTimeMake(1, self.fps))
+        cfg.setQueueDepth_(3)
+        delegate = self._make_delegate(w, h)
+        stream = SCK.SCStream.alloc().initWithFilter_configuration_delegate_(filt, cfg, delegate)
+        ok, err = stream.addStreamOutput_type_sampleHandlerQueue_error_(
+            delegate, SCK.SCStreamOutputTypeScreen, None, None
+        )
+        if not ok:
+            raise CaptureError(f"SCStream addStreamOutput failed: {err}")
+        done = threading.Event()
+        start_err: list = [None]
+
+        def _started(error):
+            start_err[0] = error
+            done.set()
+
+        stream.startCaptureWithCompletionHandler_(_started)
+        if not done.wait(3.0) or start_err[0] is not None:
+            raise CaptureError(f"SCStream start failed: {start_err[0]}")
+        self._stream = stream
+        self._delegate = delegate
+        self._active_key = (int(display.display_id), w, h)
+        self._stream_error = None
+        self._ready.clear()
+
+    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+        w, h = fit_size(int(display.width_pt * display.scale), int(display.height_pt * display.scale), max_edge)
+        key = (int(display.display_id), w, h)
+        if self._stream is None or self._active_key != key:
+            self._start_stream(display, w, h)
+        if not self._ready.is_set():
+            self._ready.wait(1.5)
+        with self._lock:
+            err = self._stream_error
+            img = self._latest_img
+        if img is None:
+            raise CaptureError(err or "SCStream produced no frames")
+        if err:
+            raise CaptureError(err)
+        return img.copy()
+
+    def close(self) -> None:
+        stream = self._stream
+        self._stream = None
+        self._delegate = None
+        self._active_key = None
+        self._latest_img = None
+        self._ready.clear()
+        if stream is not None:
+            done = threading.Event()
+            try:
+                stream.stopCaptureWithCompletionHandler_(lambda _e: done.set())
+                done.wait(1.0)
+            except Exception:
+                pass
+
+
+class _SCKWithElectronFallback:
+    """3-tier macOS capture backend:
+      1. Persistent SCStreamBackend (<5ms grab + WindowServer exclusion of MyDive)
+      2. One-shot SCKBackend (WindowServer exclusion of MyDive)
+      3. ElectronCaptureBackend (desktopCapturer fallback)
+    """
+
+    name = "scstream+fallback"
+
+    def __init__(self, exclude_bundle_ids: list[str] | None = None):
+        self._exclude = exclude_bundle_ids
+        self._tiers: list = []
+        for factory in (SCStreamBackend, SCKBackend, ElectronCaptureBackend):
+            try:
+                self._tiers.append(factory(exclude_bundle_ids))
+            except Exception:
+                pass
+        if not self._tiers:
+            raise CaptureError("no macOS capture backend available")
+        self._idx = 0
+
+    @property
+    def active_backend_name(self) -> str:
+        if 0 <= self._idx < len(self._tiers):
+            return getattr(self._tiers[self._idx], "name", self.name)
+        return self.name
+
+    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+        last_exc: Exception | None = None
+        while self._idx < len(self._tiers):
+            tier = self._tiers[self._idx]
+            try:
+                img = tier.grab(display, max_edge)
+                self.name = getattr(tier, "name", self.name)
+                return img
+            except Exception as exc:
+                last_exc = exc
+                close = getattr(tier, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                self._idx += 1
+        raise CaptureError(f"all macOS capture backends failed: {last_exc}") from last_exc
+
+    def close(self) -> None:
+        for tier in self._tiers:
+            close = getattr(tier, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        self._tiers.clear()
+
+
 def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = None):
     errors = []
     if sys.platform == "win32":
@@ -238,6 +474,16 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
         if prefer == "auto":
             prefer = "mss"
+    if (
+        sys.platform == "darwin"
+        and prefer == "auto"
+        and exclude_bundle_ids
+        and os.environ.get("MYDIVE_CAPTURE_URL")
+    ):
+        try:
+            return _SCKWithElectronFallback(exclude_bundle_ids)
+        except Exception as exc:
+            errors.append(f"sck+electron: {exc}")
     if sys.platform == "darwin" and prefer in ("auto", "electron") and os.environ.get("MYDIVE_CAPTURE_URL"):
         try:
             return ElectronCaptureBackend(exclude_bundle_ids)

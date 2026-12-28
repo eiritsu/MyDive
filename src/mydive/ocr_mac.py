@@ -42,7 +42,7 @@ def recognize(frame: Frame) -> list[dict]:
     try:
         import Vision
         import objc
-        from Foundation import NSData
+        from Foundation import NSData, NSDictionary
 
         # A Python worker thread has no per-request Cocoa autorelease pool.
         with objc.autorelease_pool():
@@ -51,7 +51,10 @@ def recognize(frame: Frame) -> list[dict]:
             request.setRecognitionLanguages_(["zh-Hans", "zh-Hant", "en-US"])
             request.setUsesLanguageCorrection_(True)
             data = NSData.dataWithBytes_length_(frame.jpeg, len(frame.jpeg))
-            handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
+            # PyObjC on macOS 27 rejects a native Python dict here with
+            # NSInvalidArgumentException ("key does not exist"). Use an
+            # Objective-C NSDictionary for the empty options map.
+            handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, NSDictionary.dictionary())
             ok, error = handler.performRequests_error_([request], None)
             if not ok or error is not None:
                 raise RuntimeError("Apple Vision OCR failed to process the frame")

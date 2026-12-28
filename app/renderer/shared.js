@@ -10,6 +10,18 @@ const uiMode = (mode) => (mode === "guide" ? "guide" : "drive");
 const controlsInput = (mode) => mode === "drive" || mode === "background";
 const metaReady = window.mydive.getMeta();
 
+function applyTheme(theme = "system") {
+  const value = ["light", "dark"].includes(String(theme)) ? String(theme) : "system";
+  if (value === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = value;
+  const actual = value === "system"
+    ? (window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+    : value;
+  document.querySelectorAll("[data-theme-logo]").forEach((img) => {
+    img.src = `../assets/logo-${actual}.svg`;
+  });
+}
+
 async function api(path, opts = {}) {
   const { bridgeURL } = await metaReady;
   const res = await fetch(bridgeURL + path, {

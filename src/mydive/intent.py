@@ -139,7 +139,7 @@ def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, s
         scroll_subgoal = (
             "若窗口内出现“跳转到最新消息/回到底部”提示先点至最新底部，仅读取最新一屏完整内容（不向上翻历史）"
             if single_screen_only
-            else "若窗口内出现“跳转到最新消息”提示先回到底部最新处；再按时间检查并向上逐屏滚动至昨天或更早日期分隔"
+            else "若窗口内出现“跳转到最新消息”提示先点回底部，否则可先向下滚动探底（无法继续下滚即已在最新处）；确认处于最新底部后再向上逐屏滚动至昨天或更早日期分隔"
         )
         return IntentPlan(
             raw_task=raw,
@@ -208,7 +208,7 @@ def heuristic_intent(task_text: str, matched_apps: list[str] | None = None, *, s
                 "进入每个活跃会话后核对右侧时间戳：若顶部仍是今天消息则向上滚动右侧 1–2 次补全今天更早内容，并用 note 记下具体谁说了什么、关键细节与待办（禁止笼统写「包含聊天内容」）",
                 f"完成全部今日个人与群聊巡检后，按「联系人/群：具体内容、关键时间与待办」输出详实《今日聊天要点（截至 {now_hhmm}）》",
             ],
-            deliverable=f"按从上到下顺序输出覆盖今天所有关键个人/群聊的《今日聊天要点（截至 {now_hhmm}）》，每条写清具体发言人/内容/时间/待办，绝不敷衍略过或笼统概括。",
+            deliverable=f"按从左侧上到下顺序输出覆盖全部今天候选个人/群聊的《今日聊天要点（截至 {now_hhmm}）》；公众号、服务号分类和昨天以前的历史会话不纳入，且每个候选条目都必须已在右侧打开并核对标题，写清是否有今日消息、具体发言人/内容/时间/待办。",
             needs_content_report=True,
             follow_up_hint="" if source == "mcp" else "如需深入查看某一条会话或代为回复，请告诉我。",
             source_llm=False,
@@ -288,6 +288,50 @@ async def _collect_stream(
     return "".join(parts).strip()
 
 
+_TEXT_OPTIMIZE_SYSTEM = """你是 MyDive 的主规划模型输入优化器。
+把用户键盘输入或语音识别得到的原始指令，修正为通顺、清晰、可执行的一条用户请求。
+
+规则：
+1. 保留原意、目标、应用名、人名、数量、时间、网址和引号内容，不添加用户没有说过的动作。
+2. 修正明显的口语断句、错别字、同音字、ASR 拆词和不通顺表达；无法确定的词保持原样。
+3. 不回答问题、不解释、不执行任务，只输出优化后的指令原文。
+4. 原文已经清楚时原样返回。
+5. 只输出一行文本，不要加引号、前缀、Markdown 或说明。"""
+
+
+async def optimize_user_text(
+    text: str,
+    provider: Any | None,
+    *,
+    language: str = "zh",
+    source: str = "desktop",
+    timeout_s: float = 8.0,
+) -> str:
+    """Use the configured main planner to clean typed or transcribed input."""
+    raw = str(text or "").strip()
+    if not raw or len(raw) < 2 or provider is None:
+        return raw
+    messages = [
+        Message(
+            "user",
+            f"{_TEXT_OPTIMIZE_SYSTEM}\n\n用户语言：{language or 'zh'}\n输入来源：{source}\n原始指令：\n{raw}",
+        )
+    ]
+    try:
+        async with asyncio.timeout(max(2.0, min(float(timeout_s), 10.0))):
+            reply = await _collect_stream(provider, messages, images=(), role="intent", max_tokens=256)
+    except Exception:
+        return raw
+    cleaned = str(reply or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:text|plaintext)?\s*", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    cleaned = re.sub(r"^(?:优化后|改写后|修正后|优化结果)\s*[:：]\s*", "", cleaned, flags=re.I).strip()
+    if not cleaned or len(cleaned) > max(1200, len(raw) * 4):
+        return raw
+    return cleaned
+
+
 _INTENT_SYSTEM = """你是 MyDive 桌面智能体的「语义理解与意图规划大脑」。
 你的职责不是直接输出键鼠坐标，而是在手脚执行前，快速理解用户真实目的、衍生隐含需求，并给出清晰的执行与交付标准。
 
@@ -333,6 +377,8 @@ async def understand_intent(
     if (
         provider is None
         or base.kind in ("inspect_report", "search_report")
+        or (matched_apps and len(raw) >= 4)
+        or ("http://" in raw.lower() or "https://" in raw.lower())
         or (len(raw) <= 24 and not base.needs_content_report)
         or (_PURE_ACTION_PREFIX_RE.search(raw) and len(raw) <= 36)
     ):
