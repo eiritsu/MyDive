@@ -554,6 +554,95 @@ class SkydiveP0P1Tests(unittest.TestCase):
         ):
             self.assertIn(token, main_src)
 
+    def test_click_text_not_found_skips_turn_without_triggering_killswitch(self) -> None:
+        from unittest.mock import patch
+        from mydive.brain.loop import Brain
+        from mydive.clock import ActionTiming, SessionClock
+        from mydive.commands import Command
+        from mydive.safety.gate import SafetyGate
+        from mydive.types import DisplayGeometry, Frame
+
+        class _FakeRing:
+            def __init__(self, f):
+                self._f = f
+
+            def newest(self):
+                return self._f
+
+        class _FakeExec:
+            def __init__(self, ks):
+                self.killswitch = ks
+                self.held = set()
+                self.ran = []
+
+            async def execute(self, cmd, _frame):
+                self.ran.append(cmd)
+                from mydive.types import ExecResult
+                return ExecResult(cmd)
+
+            def release_all(self):
+                return []
+
+        ks = KillSwitch()
+        disp = DisplayGeometry(display_id=1, x=0, y=0, width_pt=1000, height_pt=800, scale=1.0)
+        frame = Frame(jpeg=b"", width=1000, height=800, t=1.0, seq=1, display=disp)
+        brain = Brain(
+            provider=object(),
+            decider=None,
+            ring=_FakeRing(frame),
+            executor=_FakeExec(ks),
+            gate=SafetyGate(decider=None),
+            clock=SessionClock(),
+            killswitch=ks,
+        )
+        brain.task = "test"
+        cmd1 = Command("click_text", {"text": "不存在的文本"}, 'click "不存在的文本"', 1)
+        cmd2 = Command("wait", {"ms": 100}, "wait 100", 2)
+        t1 = ActionTiming(turn=1, index=1, command=cmd1.as_written, frame_t=1.0, request_t=1.0, headers_t=1.0, line_start_t=1.0, line_done_t=1.0)
+        t2 = ActionTiming(turn=1, index=2, command=cmd2.as_written, frame_t=1.0, request_t=1.0, headers_t=1.0, line_start_t=1.0, line_done_t=1.0)
+
+        with patch("mydive.local_vision.frontmost_window_info", return_value={"owner": "msedge", "bounds_px": (0, 0, 1000, 800)}), \
+             patch("mydive.local_vision.find_text_target", return_value={"ok": False, "candidates": ["结果A"]}):
+            asyncio.run(brain._dispatch(cmd1, t1, frame))
+            asyncio.run(brain._dispatch(cmd2, t2, frame))
+
+        self.assertFalse(ks.stopped, "click_text not found must not trigger killswitch")
+        self.assertTrue(brain._turn_aborted)
+        self.assertTrue(t2.extra.get("skipped"))
+        self.assertTrue(any("Visible OCR candidates: 结果A" in msg for msg in brain.feedback))
+
+        loop_src = (ROOT / "src/mydive/brain/loop.py").read_text(encoding="utf-8")
+        for line_check in ('"quit shortcut blocked"', '"focus drifted"', '"click_text not found"'):
+            self.assertNotIn(f"_stop_on_refused(cmd, {line_check})", loop_src)
+
+    def test_windows_cdp_profile_isolation_and_tcp_fallback(self) -> None:
+        from unittest.mock import patch
+        from mydive import browser_cdp as cdp
+
+        p_edge = cdp._browser_profile_dir(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "pipe")
+        p_chrome = cdp._browser_profile_dir(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "pipe")
+        self.assertEqual(p_edge.name, "cdp-pipe-edge")
+        self.assertEqual(p_chrome.name, "cdp-pipe-chrome")
+        self.assertNotEqual(p_edge, p_chrome)
+
+        cdp._WIN_PIPE_FAILED_AT.clear()
+        with patch.object(cdp.sys, "platform", "win32"), \
+             patch.object(cdp, "_get_win_pipe", return_value=(None, False)), \
+             patch.object(cdp, "discover_cdp_port", return_value=(None, {})), \
+             patch.object(cdp, "_win_pipe_action_sync", side_effect=RuntimeError("CDP pipe closed while waiting for response")), \
+             patch.object(cdp, "launch_cdp_browser", return_value={"ok": True, "browser_kind": "chromium", "port": 9222, "launched": True}) as mock_launch:
+            res = asyncio.run(cdp._browser_dispatch_inner("launch", "edge", {"url": "https://www.bing.com"}))
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(res.get("port"), 9222)
+        mock_launch.assert_called_once()
+        self.assertEqual(mock_launch.call_args.kwargs.get("prefer"), "edge")
+        cdp._WIN_PIPE_FAILED_AT.clear()
+
+    def test_toolbar_only_ax_triggers_ocr_guard(self) -> None:
+        loop_src = (ROOT / "src/mydive/brain/loop.py").read_text(encoding="utf-8")
+        self.assertIn("_body_cnt < 6", loop_src)
+        self.assertIn("if not skip_init_ocr and _need_ocr:", loop_src)
+
 
 if __name__ == "__main__":
     unittest.main()

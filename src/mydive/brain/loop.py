@@ -514,6 +514,7 @@ class Brain:
         self.ax_observer = None
         self.matched_apps: list[str] | None = None
         self._yielded_this_turn = False
+        self._turn_aborted = False
         self._prev_ax_lines: list[str] | None = None
         self._showed = False  # guide: this turn had a line that was not refused
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
@@ -1320,6 +1321,15 @@ class Brain:
             if assessment is not None:
                 assessment.cancel()
             return
+        if self._turn_aborted:
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            timing.extra["skipped"] = True
+            self.confirmed.append(f"{cmd.as_written} (skipped: earlier line in turn failed)")
+            self._finish_timing(timing)
+            return
         self._turn_verbs.add(cmd.verb)
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
@@ -1336,7 +1346,7 @@ class Brain:
                 f"Blocked {cmd.as_written}: quitting apps is disabled unless the user explicitly asks to quit/close an app."
             )
             self._finish_timing(timing)
-            self._stop_on_refused(cmd, "quit shortcut blocked")
+            self._turn_aborted = True
             return
         # SkyDive-style target-window focus-drift guard (for Planner mode; CheckedActions handles Realtime)
         if (
@@ -1380,7 +1390,7 @@ class Brain:
                 )
                 self.print(f"已拦截焦点漂移：{expected_app} -> {actual_owner}，停止投递 {cmd.verb}")
                 self._finish_timing(timing)
-                self._stop_on_refused(cmd, "focus drifted")
+                self._turn_aborted = True
                 return
         # Universal semantic `click "visible text"` resolution inside frontmost window
         if cmd.verb == "click_text":
@@ -1410,7 +1420,7 @@ class Brain:
                     + (f"Visible OCR candidates: {cands}" if cands else "Use coordinates or inspect.")
                 )
                 self._finish_timing(timing)
-                self._stop_on_refused(cmd, "click_text not found")
+                self._turn_aborted = True
                 return
             tx, ty = int(found["x_px"]), int(found["y_px"])
             matched = str(found.get("matched") or cmd.args.get("text") or "")
@@ -1916,6 +1926,7 @@ class Brain:
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         self._yielded_this_turn = False
+        self._turn_aborted = False
         if self.yield_gate is not None:
             if self.yield_gate.is_yielding():
                 await self.yield_gate.wait_clear(self.killswitch)
@@ -1981,7 +1992,27 @@ class Brain:
             from ..harness.fence import should_skip_initial_ocr
 
             skip_init_ocr = should_skip_initial_ocr(self.task, front_app, self.matched_apps)
-        if not skip_init_ocr and (not self.table or len(self.table) < 18):
+        _need_ocr = not self.table or len(self.table) < 18
+        if not _need_ocr and self.table is not None:
+            _raw_els = getattr(self.table, "elements", None)
+            if isinstance(_raw_els, dict) and _raw_els:
+                _win_top_band = float(frame.height) * 0.18
+                try:
+                    from ..local_vision import frontmost_window_info
+                    _wi = frontmost_window_info(frame)
+                    if _wi and _wi.get("bounds_px"):
+                        _bx1, _by1, _bx2, _by2 = _wi["bounds_px"]
+                        _win_top_band = float(_by1) + max(80.0, float(_by2 - _by1) * 0.18)
+                except Exception:
+                    pass
+                _body_cnt = sum(
+                    1
+                    for _el in _raw_els.values()
+                    if isinstance(_el, dict) and (float(_el.get("y", 0)) + float(_el.get("h", 0)) * 0.5) > _win_top_band
+                )
+                if _body_cnt < 6:
+                    _need_ocr = True
+        if not skip_init_ocr and _need_ocr:
             ocr_lines, ocr_scope = await _run_ocr()
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
@@ -2176,7 +2207,7 @@ class Brain:
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
                 await self._dispatch(cmd, timing, frame, assessment, plan)
-                if self.killswitch.stopped or timing.extra.get("skipped") or self._yielded_this_turn:
+                if self.killswitch.stopped or timing.extra.get("skipped") or self._yielded_this_turn or self._turn_aborted:
                     continue  # the lines left in the queue are skipped as interrupted or paused for user
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
@@ -3082,6 +3113,7 @@ class Brain:
             if (
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
+                and not self._turn_aborted  # let the planner recover after a skipped turn
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
