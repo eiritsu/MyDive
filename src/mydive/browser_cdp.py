@@ -62,15 +62,53 @@ def _http_json(port: int, path: str, *, method: str = "GET", timeout: float = 1.
     return json.loads(raw) if raw else {}
 
 
-def discover_cdp_port(preferred: int | None = None) -> tuple[int | None, dict[str, Any]]:
+def _cdp_info_matches_browser(info: dict[str, Any], browser: str) -> bool:
+    b = (browser or "").strip().lower()
+    if b not in ("chrome", "edge", "brave"):
+        return True
+    prod = str(info.get("Browser") or "").lower()
+    if b == "edge":
+        return "edg/" in prod or "edge" in prod
+    if b == "chrome":
+        return "chrome/" in prod and "edg/" not in prod and "brave" not in prod
+    if b == "brave":
+        return "brave" in prod
+    return True
+
+
+def discover_cdp_port(preferred: int | None = None, *, browser: str = "") -> tuple[int | None, dict[str, Any]]:
     for port in _cdp_ports(preferred):
         try:
             info = _http_json(port, "/json/version", timeout=0.4)
-            if isinstance(info, dict) and info.get("webSocketDebuggerUrl"):
+            if isinstance(info, dict) and info.get("webSocketDebuggerUrl") and _cdp_info_matches_browser(info, browser):
                 return port, info
         except Exception:
             continue
     return None, {}
+
+
+def _pick_free_cdp_port(preferred: int | None = None, *, browser: str = "") -> int:
+    b = (browser or "").strip().lower()
+    order: list[Any]
+    if b == "edge":
+        order = [preferred, 9223, 9222, 9333]
+    elif b == "chrome":
+        order = [preferred, 9222, 9223, 9333]
+    else:
+        order = [preferred, *DEFAULT_CDP_PORTS]
+    candidates: list[int] = []
+    for p in order:
+        try:
+            n = int(p)
+        except (TypeError, ValueError):
+            continue
+        if 1024 <= n <= 65535 and n not in candidates:
+            candidates.append(n)
+    for p in candidates:
+        existing, _ = discover_cdp_port(p)
+        if existing is None and not _tcp_open(p):
+            return p
+    return candidates[0] if candidates else 9222
 
 
 def _find_chromium_binary(prefer: str = "") -> str | None:
@@ -258,17 +296,19 @@ def _browser_profile_dir(exe: str, transport: str) -> Path:
     return profile
 
 
-def launch_cdp_browser(port: int = 9222, *, url: str = "about:blank", prefer: str = "") -> dict[str, Any]:
-    existing, info = discover_cdp_port(port)
+def launch_cdp_browser(port: int | None = None, *, url: str = "about:blank", prefer: str = "") -> dict[str, Any]:
+    existing, info = discover_cdp_port(port, browser=prefer)
     if existing:
         return {"ok": True, "browser_kind": "chromium", "port": existing, "browser": info.get("Browser", ""), "launched": False}
     exe = _find_chromium_binary(prefer)
     if not exe:
         return {"ok": False, "error": "未找到 Chrome / Edge / Brave 浏览器"}
+    slug = _chromium_slug(exe)
+    target_port = _pick_free_cdp_port(port, browser=prefer or slug)
     profile = _browser_profile_dir(exe, "port")
     _spawn_detached([
         exe,
-        f"--remote-debugging-port={port}",
+        f"--remote-debugging-port={target_port}",
         f"--user-data-dir={profile}",
         "--no-first-run",
         "--no-default-browser-check",
@@ -276,13 +316,13 @@ def launch_cdp_browser(port: int = 9222, *, url: str = "about:blank", prefer: st
         *(["--do-not-de-elevate", "--disable-background-mode", "--no-service-autorun"] if sys.platform == "win32" else []),
         _norm_url(url),
     ])
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 6.0
     while time.monotonic() < deadline:
-        found, ver = discover_cdp_port(port)
+        found, ver = discover_cdp_port(target_port, browser=prefer or slug)
         if found:
             return {"ok": True, "browser_kind": "chromium", "port": found, "browser": ver.get("Browser", ""), "launched": True}
         time.sleep(0.2)
-    return {"ok": False, "error": f"已启动浏览器但 CDP 端口 {port} 未就绪"}
+    return {"ok": False, "error": f"已启动浏览器但 CDP 端口 {target_port} 未就绪"}
 
 
 async def _cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, timeout: float = 8.0) -> Any:
@@ -381,7 +421,7 @@ class _WindowsCdpPipe:
     on Windows cannot drop CDP frames, with ~15-30ms per call and zero port conflicts.
     """
 
-    def __init__(self, exe: str, initial_url: str = "about:blank") -> None:
+    def __init__(self, exe: str, initial_url: str = "about:blank", *, profile_dir: Path | None = None) -> None:
         import ctypes
         from ctypes import wintypes
 
@@ -457,7 +497,9 @@ class _WindowsCdpPipe:
         si.lpReserved2 = res_arr
         pi = PROCESS_INFORMATION()
 
-        profile = _browser_profile_dir(exe, "pipe")
+        profile = profile_dir if profile_dir is not None else _browser_profile_dir(exe, "pipe")
+        profile.mkdir(parents=True, exist_ok=True)
+        self.profile_dir = profile
         cmdline = subprocess.list2cmdline([
             exe,
             "--remote-debugging-pipe",
@@ -496,7 +538,7 @@ class _WindowsCdpPipe:
         self._reader_thread.start()
 
         try:
-            ver = self.call("Browser.getVersion", {}, timeout=6.0)
+            ver = self.call("Browser.getVersion", {}, timeout=8.0)
             self.browser_name = str(ver.get("product") or "Chromium (Pipe)")
         except Exception:
             self.close()
@@ -660,6 +702,7 @@ class _WindowsCdpPipe:
 
 
 _WIN_PIPE: _WindowsCdpPipe | None = None
+_WIN_PIPES: dict[str, _WindowsCdpPipe] = {}
 _WIN_PIPE_LOCK = threading.Lock()
 _WIN_PIPE_FAILED_AT: dict[str, float] = {}
 _WIN_PIPE_COOLDOWN_S = 60.0
@@ -678,31 +721,82 @@ def _is_pipe_transport_error(msg: str) -> bool:
     )
 
 
+def _prune_stale_pipe_profiles(slug: str, max_age_s: float = 86400.0) -> None:
+    base = Path.home() / ".config" / "mydive"
+    prefix = f"cdp-pipe-{slug}-"
+    now = time.time()
+    try:
+        for entry in base.iterdir():
+            if not entry.is_dir() or not entry.name.startswith(prefix):
+                continue
+            try:
+                if now - entry.stat().st_mtime > max_age_s:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
+def _spawn_win_pipe_with_retry(exe: str, url: str) -> _WindowsCdpPipe:
+    slug = _chromium_slug(exe)
+    _prune_stale_pipe_profiles(slug)
+    default_profile = _browser_profile_dir(exe, "pipe")
+    try:
+        return _WindowsCdpPipe(exe, initial_url=url, profile_dir=default_profile)
+    except Exception as first_exc:
+        fresh_profile = Path.home() / ".config" / "mydive" / f"cdp-pipe-{slug}-{os.getpid()}-{int(time.time()) % 10000}"
+        fresh_profile.mkdir(parents=True, exist_ok=True)
+        try:
+            sys.stderr.write(
+                f"[mydive] win CDP pipe retry with isolated profile {fresh_profile.name} after: {first_exc}\n"
+            )
+        except Exception:
+            pass
+        return _WindowsCdpPipe(exe, initial_url=url, profile_dir=fresh_profile)
+
+
 def _get_win_pipe(*, create: bool = False, url: str = "about:blank", prefer: str = "") -> tuple[_WindowsCdpPipe | None, bool]:
-    """Return active `_WindowsCdpPipe` on Windows, optionally spawning one. Returns (pipe, launched_now)."""
+    """Return active `_WindowsCdpPipe` per browser slug on Windows, optionally spawning one."""
     global _WIN_PIPE
     if sys.platform != "win32":
         return None, False
     pref = (prefer or "").strip().lower()
     with _WIN_PIPE_LOCK:
-        if _WIN_PIPE is not None:
-            if _WIN_PIPE.is_alive():
-                if create and pref in ("edge", "chrome", "brave") and _chromium_slug(_WIN_PIPE.exe) != pref:
-                    _WIN_PIPE.close()
+        # Clean up dead pipes first.
+        for k in list(_WIN_PIPES.keys()):
+            p = _WIN_PIPES[k]
+            if not p.is_alive():
+                p.close()
+                _WIN_PIPES.pop(k, None)
+                if _WIN_PIPE is p:
                     _WIN_PIPE = None
-                else:
-                    return _WIN_PIPE, False
-            else:
-                _WIN_PIPE.close()
-                _WIN_PIPE = None
+
+        if pref in ("edge", "chrome", "brave"):
+            existing = _WIN_PIPES.get(pref)
+            if existing is not None:
+                _WIN_PIPE = existing
+                return existing, False
+        elif _WIN_PIPES:
+            # Prefer last active alive pipe when browser is "auto" / unspecified.
+            if _WIN_PIPE is not None and _WIN_PIPE.is_alive():
+                return _WIN_PIPE, False
+            any_pipe = next(iter(_WIN_PIPES.values()))
+            _WIN_PIPE = any_pipe
+            return any_pipe, False
+
         if not create:
             return None, False
         exe = _find_chromium_binary(pref)
         if not exe:
             raise RuntimeError("未找到 Chrome / Edge / Brave 浏览器")
-        _WIN_PIPE = _WindowsCdpPipe(exe, initial_url=url)
+        slug = _chromium_slug(exe)
+        pipe = _spawn_win_pipe_with_retry(exe, url)
+        _WIN_PIPES[slug] = pipe
+        _WIN_PIPE = pipe
         _WIN_PIPE_FAILED_AT.pop(pref or "default", None)
-        return _WIN_PIPE, True
+        _WIN_PIPE_FAILED_AT.pop(slug, None)
+        return pipe, True
 
 
 def _win_pipe_action_sync(action: str, args: dict[str, Any], prefer_bin: str) -> dict[str, Any]:
@@ -719,7 +813,7 @@ def _win_pipe_action_sync(action: str, args: dict[str, Any], prefer_bin: str) ->
             "launched": launched,
         }
     if action == "tabs":
-        pipe, _ = _get_win_pipe(create=False)
+        pipe, _ = _get_win_pipe(create=False, prefer=prefer_bin)
         if pipe is None:
             return {"ok": False, "browser_kind": "chromium", "tabs": [], "error": "浏览器直连管道未启动"}
         return {"ok": True, "browser_kind": "chromium", "transport": "pipe", "tabs": pipe.list_tabs()}
@@ -729,7 +823,7 @@ def _win_pipe_action_sync(action: str, args: dict[str, Any], prefer_bin: str) ->
         assert pipe is not None
         if launched:
             # Initial tab already navigated to target_url; wait for page target to appear and settle.
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + 5.0
             tabs: list[dict[str, Any]] = []
             while time.monotonic() < deadline:
                 tabs = pipe.list_tabs()
@@ -776,7 +870,7 @@ def _win_pipe_action_sync(action: str, args: dict[str, Any], prefer_bin: str) ->
         cur_url, cur_title = pipe.wait_ready(tab["id"], target_url, tab["title"])
         return {"ok": True, "browser_kind": "chromium", "transport": "pipe", "tab_id": tab["id"], "url": cur_url, "title": cur_title}
     if action == "close":
-        pipe, _ = _get_win_pipe(create=False)
+        pipe, _ = _get_win_pipe(create=False, prefer=prefer_bin)
         if pipe is None:
             return {"ok": False, "error": "浏览器直连管道未启动"}
         tabs = pipe.list_tabs()
@@ -785,7 +879,7 @@ def _win_pipe_action_sync(action: str, args: dict[str, Any], prefer_bin: str) ->
         pipe._sessions.pop(tab["id"], None)
         return {"ok": True, "browser_kind": "chromium", "transport": "pipe", "closed": tab["id"]}
 
-    pipe, _ = _get_win_pipe(create=False)
+    pipe, _ = _get_win_pipe(create=False, prefer=prefer_bin)
     if pipe is None:
         return {"ok": False, "error": "浏览器直连管道未启动，请先执行 browser \"open https://...\""}
     tabs = pipe.list_tabs()
@@ -845,12 +939,12 @@ def _win_pipe_action_sync(action: str, args: dict[str, Any], prefer_bin: str) ->
 
 
 async def _ensure_cdp_port(preferred: int | None = None, *, auto_launch: bool = True, prefer_bin: str = "") -> int:
-    port, _ = await asyncio.to_thread(discover_cdp_port, preferred)
+    port, _ = await asyncio.to_thread(discover_cdp_port, preferred, browser=prefer_bin)
     if port:
         return port
     if not auto_launch:
         raise RuntimeError("未检测到已开启 CDP 的 Chrome/Edge（可先启动或加 --remote-debugging-port=9222）")
-    res = await asyncio.to_thread(launch_cdp_browser, preferred or 9222, prefer=prefer_bin)
+    res = await asyncio.to_thread(launch_cdp_browser, preferred, prefer=prefer_bin)
     if not res.get("ok"):
         raise RuntimeError(str(res.get("error") or "无法启动 Chrome/Edge CDP"))
     return int(res["port"])
@@ -1226,7 +1320,7 @@ async def cdp_status(preferred: int | None = None, *, browser: str = "auto") -> 
         return await _firefox_action("status", {"port": preferred})
     chromium = {"available": False, "port": None, "browser": "", "tabs": []}
     if sys.platform == "win32":
-        pipe, _ = await asyncio.to_thread(_get_win_pipe)
+        pipe, _ = await asyncio.to_thread(_get_win_pipe, prefer=b if b in ("chrome", "edge", "brave") else "")
         if pipe is not None:
             try:
                 tabs = await asyncio.to_thread(pipe.list_tabs)
@@ -1241,7 +1335,7 @@ async def cdp_status(preferred: int | None = None, *, browser: str = "auto") -> 
                 "tabs": tabs[:20],
             }
     if not chromium["available"]:
-        port, info = await asyncio.to_thread(discover_cdp_port, preferred)
+        port, info = await asyncio.to_thread(discover_cdp_port, preferred, browser=b if b in ("chrome", "edge", "brave") else "")
         if port:
             try:
                 tabs = await asyncio.to_thread(_list_tabs_sync, port)
@@ -1288,7 +1382,7 @@ async def _pick_auto_browser(args: dict[str, Any]) -> str:
         return "safari"
     # Auto-select whichever browser engine is already live, else Chromium -> Firefox -> Safari.
     if sys.platform == "win32":
-        pipe, _ = await asyncio.to_thread(_get_win_pipe)
+        pipe, _ = await asyncio.to_thread(_get_win_pipe, prefer=b if b in ("chrome", "edge", "brave") else "")
         if pipe is not None:
             return "chromium"
     port, _ = await asyncio.to_thread(discover_cdp_port, args.get("port"))
@@ -1441,18 +1535,13 @@ async def _browser_dispatch_inner(action: str, target: str, args: dict[str, Any]
     tab_id = args.get("tab_id") or None
     prefer_bin = target if target in ("chrome", "edge", "brave", "arc") else ""
     if sys.platform == "win32" and not port:
-        # On Windows, prefer native anonymous-pipe CDP (`--remote-debugging-pipe`, fd 3/4)
-        # with isolated per-browser profiles, and automatically fall back to loopback TCP CDP
-        # (`--remote-debugging-port=9222`) if pipe transport fails or closes.
+        # On Windows, ALWAYS prefer native anonymous-pipe CDP (`--remote-debugging-pipe`, fd 3/4)
+        # with isolated per-browser profiles because corporate WFP/encryption drivers can stall
+        # loopback TCP WebSocket frames even when HTTP 101 Upgrade succeeds. Only fall back to
+        # loopback TCP CDP if pipe transport fails and enters cooldown.
         pipe_key = prefer_bin or "default"
-        pipe, _ = await asyncio.to_thread(_get_win_pipe)
-        pipe_matches = pipe is not None and (
-            prefer_bin not in ("edge", "chrome", "brave") or _chromium_slug(pipe.exe) == prefer_bin
-        )
-        discovered, _ = await asyncio.to_thread(discover_cdp_port, None)
-        if not pipe_matches and discovered:
-            pass  # reuse already-running TCP CDP browser directly
-        elif pipe_matches or not _pipe_in_cooldown(pipe_key):
+        pipe, _ = await asyncio.to_thread(_get_win_pipe, prefer=prefer_bin)
+        if pipe is not None or not _pipe_in_cooldown(pipe_key):
             try:
                 pipe_res = await asyncio.to_thread(_win_pipe_action_sync, action, args, prefer_bin)
                 if isinstance(pipe_res, dict) and pipe_res.get("ok"):
@@ -1461,9 +1550,17 @@ async def _browser_dispatch_inner(action: str, target: str, args: dict[str, Any]
                 if not _is_pipe_transport_error(err_txt):
                     return pipe_res
                 _WIN_PIPE_FAILED_AT[pipe_key] = time.monotonic()
+                try:
+                    sys.stderr.write(f"[mydive] win CDP pipe fallback ({prefer_bin or 'auto'}): {err_txt}\n")
+                except Exception:
+                    pass
             except Exception as exc:
                 if _is_pipe_transport_error(str(exc)):
                     _WIN_PIPE_FAILED_AT[pipe_key] = time.monotonic()
+                    try:
+                        sys.stderr.write(f"[mydive] win CDP pipe fallback ({prefer_bin or 'auto'}): {exc}\n")
+                    except Exception:
+                        pass
                 else:
                     raise
     if action == "launch":

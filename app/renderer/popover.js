@@ -4,6 +4,8 @@ let staleAnswerDismissed = false;
 let hoverRoot = false;
 let stoppingTaskId = "";
 let lastStopAt = 0;
+let lastCursorSeq = -1;
+let lastCursorVisible = false;
 let recording = false, transcribing = false;
 let mediaStream = null, audioCtx = null, audioProc = null, pcmChunks = [], recTimer = null, recStart = 0;
 let specId = 0, specPromise = null, specResult = "", specValid = false, specChunkCount = 0;
@@ -339,6 +341,15 @@ function render(st) {
     scheduleFinishedCollapse(3000);
   }
   wasRunning = nowRunning;
+  const ac = st?.agent_cursor;
+  if (nowRunning && ac && Number.isFinite(Number(ac.seq)) && Number(ac.seq) !== lastCursorSeq) {
+    lastCursorSeq = Number(ac.seq);
+    lastCursorVisible = Boolean(ac.visible);
+    window.mydive.updateAgentCursor?.(ac);
+  } else if (!nowRunning && lastCursorVisible) {
+    lastCursorVisible = false;
+    window.mydive.updateAgentCursor?.({ visible: false, action: "hide", seq: ac?.seq });
+  }
   syncPinnedState();
   if ((st.status === "done" || incomplete) && st.answer && !st.answer_is_error) {
     speakIfEnabled(st.answer, st.recent?.[0]?.id || "");

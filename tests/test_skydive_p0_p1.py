@@ -656,6 +656,83 @@ class SkydiveP0P1Tests(unittest.TestCase):
         self.assertIn('const interactive = opts?.interactive !== false;', pop_src)
         self.assertIn('if (!input.value.trim()) input.blur();', pop_src)
 
+    def test_agent_cursor_poll_disabled_when_idle_and_deduped(self) -> None:
+        main_src = (ROOT / "app/main.js").read_text(encoding="utf-8")
+        self.assertIn(
+            "if (!popoverPinned || agentCursorPollInFlight || Date.now() - lastAgentCursorIpcAt < 3000) return;",
+            main_src,
+        )
+        self.assertIn("lastAgentCursorSeq", main_src)
+        self.assertIn("lastAgentCursorIpcAt = Date.now();", main_src)
+
+        pop_src = (ROOT / "app/renderer/popover.js").read_text(encoding="utf-8")
+        self.assertIn("window.mydive.updateAgentCursor?.(ac);", pop_src)
+
+    def test_cdp_port_discovery_separates_chrome_and_edge(self) -> None:
+        from unittest.mock import patch
+        from mydive import browser_cdp as cdp
+
+        edge_info = {"Browser": "Edg/159.0.4402.78", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/x"}
+        chrome_info = {"Browser": "Chrome/159.0.8154.113", "webSocketDebuggerUrl": "ws://127.0.0.1:9223/y"}
+        self.assertTrue(cdp._cdp_info_matches_browser(edge_info, "edge"))
+        self.assertFalse(cdp._cdp_info_matches_browser(edge_info, "chrome"))
+        self.assertTrue(cdp._cdp_info_matches_browser(chrome_info, "chrome"))
+        self.assertFalse(cdp._cdp_info_matches_browser(chrome_info, "edge"))
+
+        def fake_http(port, path, **_kw):
+            if port == 9222:
+                return edge_info
+            if port == 9223:
+                return chrome_info
+            raise OSError("closed")
+
+        with patch.object(cdp, "_http_json", side_effect=fake_http):
+            p_chrome, _ = cdp.discover_cdp_port(browser="chrome")
+            p_edge, _ = cdp.discover_cdp_port(browser="edge")
+        self.assertEqual(p_chrome, 9223)
+        self.assertEqual(p_edge, 9222)
+
+    def test_windows_prefers_pipe_over_lingering_tcp_port(self) -> None:
+        from unittest.mock import patch
+        from mydive import browser_cdp as cdp
+
+        cdp._WIN_PIPE_FAILED_AT.clear()
+        with patch.object(cdp.sys, "platform", "win32"), \
+             patch.object(cdp, "_get_win_pipe", return_value=(None, False)), \
+             patch.object(cdp, "discover_cdp_port", return_value=(9222, {"Browser": "Chrome/159.0"})) as mock_tcp, \
+             patch.object(cdp, "_win_pipe_action_sync", return_value={"ok": True, "transport": "pipe", "text": "hello"}) as mock_pipe:
+            res = asyncio.run(cdp._browser_dispatch_inner("read", "chrome", {}))
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(res.get("transport"), "pipe")
+        mock_pipe.assert_called_once()
+        mock_tcp.assert_not_called()
+
+    def test_windows_pipe_retries_with_isolated_profile_on_lock(self) -> None:
+        from unittest.mock import patch
+        from mydive import browser_cdp as cdp
+
+        seen_profiles = []
+        sentinel = object()
+
+        def fake_pipe(exe, initial_url="about:blank", *, profile_dir=None):
+            seen_profiles.append(profile_dir)
+            if len(seen_profiles) == 1:
+                raise RuntimeError("CDP pipe closed while waiting for response")
+            return sentinel
+
+        with patch.object(cdp, "_WindowsCdpPipe", side_effect=fake_pipe), \
+             patch.object(cdp, "_prune_stale_pipe_profiles"):
+            got = cdp._spawn_win_pipe_with_retry(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "https://www.bing.com")
+
+        self.assertIs(got, sentinel)
+        self.assertEqual(len(seen_profiles), 2)
+        self.assertEqual(seen_profiles[0].name, "cdp-pipe-chrome")
+        self.assertTrue(seen_profiles[1].name.startswith("cdp-pipe-chrome-"))
+        # Clean up temp isolated dir created in local HOME during test.
+        import shutil
+        if seen_profiles[1] and seen_profiles[1].exists() and seen_profiles[1].name.startswith("cdp-pipe-chrome-"):
+            shutil.rmtree(seen_profiles[1], ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

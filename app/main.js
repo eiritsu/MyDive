@@ -20,6 +20,8 @@ let agentCursorReady = false;
 let pendingAgentCursor = null;
 let agentCursorPollTimer = null;
 let lastAgentCursorSeq = -1;
+let lastAgentCursorIpcAt = 0;
+let agentCursorPollInFlight = false;
 let agentCursorPos = { x: 0, y: 0 };
 let agentCursorTarget = { x: 0, y: 0 };
 let agentCursorTimer = null;
@@ -675,11 +677,18 @@ function handleAgentCursor(payload) {
 
 function startAgentCursorStatePoll() {
   if (agentCursorPollTimer) return;
+  // Idle hosts with Windows WFP/encryption drivers stall short-lived loopback TCP sockets in CLOSING.
+  // SSE IPC drives agent_cursor during normal operation; only fall back to throttled polling when
+  // a task is active and IPC has gone silent for >3s.
   agentCursorPollTimer = setInterval(() => {
-    http.get(`${BRIDGE_URL}/api/state`, { timeout: 800 }, (res) => {
+    if (!popoverPinned || agentCursorPollInFlight || Date.now() - lastAgentCursorIpcAt < 3000) return;
+    agentCursorPollInFlight = true;
+    const req = http.get(`${BRIDGE_URL}/api/state`, { timeout: 800 }, (res) => {
       let body = "";
       res.on("data", (chunk) => { body += chunk; if (body.length > 200000) res.destroy(); });
+      res.on("error", () => { agentCursorPollInFlight = false; });
       res.on("end", () => {
+        agentCursorPollInFlight = false;
         try {
           const state = JSON.parse(body);
           const ac = state?.agent_cursor;
@@ -698,8 +707,10 @@ function startAgentCursorStatePoll() {
           }
         } catch {}
       });
-    }).on("error", () => {});
-  }, 300);
+    });
+    req.on("timeout", () => { agentCursorPollInFlight = false; req.destroy(); });
+    req.on("error", () => { agentCursorPollInFlight = false; });
+  }, 1500);
 }
 
 function stopAgentCursorGlide() {
@@ -1036,6 +1047,10 @@ ipcMain.on("buddy-voice", (_e, payload) => {
   }
 });
 ipcMain.on("agent-cursor", (_e, payload) => {
+  lastAgentCursorIpcAt = Date.now();
+  if (payload && payload.visible && Number.isFinite(Number(payload.seq)) && Number(payload.seq) === lastAgentCursorSeq) {
+    return;
+  }
   handleAgentCursor(payload);
 });
 
