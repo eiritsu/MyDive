@@ -520,6 +520,40 @@ class SkydiveP0P1Tests(unittest.TestCase):
         ocr_mac_src = (ROOT / "src/mydive/ocr_mac.py").read_text(encoding="utf-8")
         self.assertIn("NSDictionary.dictionary()", ocr_mac_src)
 
+    def test_windows_icon_and_bottom_right_popover_guard(self) -> None:
+        ico_path = ROOT / "app/assets/icon.ico"
+        self.assertTrue(ico_path.is_file(), "app/assets/icon.ico must exist")
+        self.assertEqual(ico_path.read_bytes()[:4], b"\x00\x00\x01\x00")
+
+        nsh_path = ROOT / "app/build/installer.nsh"
+        self.assertTrue(nsh_path.is_file(), "app/build/installer.nsh must exist")
+        nsh_src = nsh_path.read_text(encoding="utf-8")
+        self.assertIn("SHChangeNotify", nsh_src)
+        self.assertIn("0x00002000", nsh_src)
+        self.assertIn("app-icon-${VERSION}.ico", nsh_src)
+        self.assertIn("ie4uinit.exe", nsh_src)
+
+        build_cjs_src = (ROOT / "app/build-native.cjs").read_text(encoding="utf-8")
+        self.assertIn("app-icon-${version}.ico", build_cjs_src)
+
+        import json
+        pkg = json.loads((ROOT / "app/package.json").read_text(encoding="utf-8"))
+        self.assertEqual(pkg["build"]["win"]["icon"], "assets/icon.ico")
+        nsis = pkg["build"]["nsis"]
+        for key in ("installerIcon", "uninstallerIcon", "installerHeaderIcon"):
+            self.assertEqual(nsis[key], "assets/icon.ico")
+        self.assertEqual(nsis["include"], "build/installer.nsh")
+
+        main_src = (ROOT / "app/main.js").read_text(encoding="utf-8")
+        for token in (
+            "WIN_APP_ICON",
+            "isPositioningPopover",
+            "computePopoverBounds",
+            "applyPopoverBounds",
+            "movable: IS_MAC",
+        ):
+            self.assertIn(token, main_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ const BRIDGE_PORT = Number(process.env.MYDIVE_BRIDGE_PORT || 8766);
 const BRIDGE_URL = `http://127.0.0.1:${BRIDGE_PORT}`;
 const IS_MAC = process.platform === "darwin";
 const IS_WIN = process.platform === "win32";
+const WIN_APP_ICON = path.join(__dirname, "assets", "icon.ico");
 
 let tray = null;
 let popoverWin = null;
@@ -31,6 +32,8 @@ let shortcutStop = "CommandOrControl+Shift+Escape";
 let shortcutStatus = { openOk: null, voiceOk: null, stopOk: null };
 let recordingVoice = false;
 let popoverMovedByUser = false;
+let isPositioningPopover = false;
+let positioningResetTimer = null;
 let popoverPinned = false;
 let lastPopoverBlurHideAt = 0;
 let lastTrayBounds = null;
@@ -294,37 +297,62 @@ function makeTrayIcon() {
   return IS_MAC ? image : image.resize({ width: 18, height: 18 });
 }
 
+function computePopoverBounds(targetWidth, targetHeight, anchorBounds = null) {
+  const w = Math.max(240, Math.round(Number(targetWidth) || 332));
+  const h = Math.max(52, Math.min(560, Math.round(Number(targetHeight) || 56)));
+  const tb = (anchorBounds && anchorBounds.width > 0)
+    ? anchorBounds
+    : (lastTrayBounds && lastTrayBounds.width > 0)
+      ? lastTrayBounds
+      : (tray && tray.getBounds ? tray.getBounds() : null);
+  const display = (tb && tb.width > 0)
+    ? screen.getDisplayNearestPoint({ x: Math.round(tb.x + tb.width / 2), y: Math.round(tb.y + tb.height / 2) })
+    : screen.getPrimaryDisplay();
+  const area = display.workArea;
+  if (IS_WIN) {
+    let x = Math.round(area.x + area.width - w - 12);
+    let y = Math.round(area.y + area.height - h - 10);
+    x = Math.round(Math.max(area.x + 8, Math.min(x, area.x + area.width - w - 8)));
+    y = Math.round(Math.max(area.y + 8, Math.min(y, area.y + area.height - h - 8)));
+    return { x, y, width: w, height: h };
+  }
+  let x;
+  let y;
+  if (tb && tb.width > 0) {
+    x = Math.round(tb.x + tb.width / 2 - w / 2);
+    if (tb.y < area.y + area.height / 2) {
+      y = Math.max(area.y + 6, Math.round(tb.y + tb.height + 6));
+    } else {
+      y = Math.min(area.y + area.height - h - 6, Math.round(tb.y - h - 6));
+    }
+  } else {
+    x = Math.round(area.x + area.width - w - 14);
+    y = area.y + 8;
+  }
+  x = Math.round(Math.max(area.x + 10, Math.min(x, area.x + area.width - w - 10)));
+  y = Math.round(Math.max(area.y + 6, Math.min(y, area.y + area.height - h - 6)));
+  return { x, y, width: w, height: h };
+}
+
+function applyPopoverBounds(bounds) {
+  if (!popoverWin || popoverWin.isDestroyed() || !bounds) return;
+  if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y) || !Number.isFinite(bounds.width) || !Number.isFinite(bounds.height)) return;
+  isPositioningPopover = true;
+  if (positioningResetTimer) clearTimeout(positioningResetTimer);
+  try {
+    popoverWin.setBounds(bounds, false);
+  } catch {}
+  positioningResetTimer = setTimeout(() => {
+    isPositioningPopover = false;
+    positioningResetTimer = null;
+  }, 120);
+}
+
 function positionPopover(anchorBounds = null) {
   if (!popoverWin || popoverWin.isDestroyed()) return;
   try {
-    const winBounds = popoverWin.getBounds();
-    const tb = (anchorBounds && anchorBounds.width > 0)
-      ? anchorBounds
-      : (lastTrayBounds && lastTrayBounds.width > 0)
-        ? lastTrayBounds
-        : (tray && tray.getBounds ? tray.getBounds() : null);
-    const display = (tb && tb.width > 0)
-      ? screen.getDisplayNearestPoint({ x: Math.round(tb.x + tb.width / 2), y: Math.round(tb.y + tb.height / 2) })
-      : screen.getPrimaryDisplay();
-    const area = display.workArea;
-    let x;
-    let y;
-    if (tb && tb.width > 0) {
-      x = Math.round(tb.x + tb.width / 2 - winBounds.width / 2);
-      if (tb.y < area.y + area.height / 2) {
-        y = Math.max(area.y + 6, Math.round(tb.y + tb.height + 6));
-      } else {
-        y = Math.min(area.y + area.height - winBounds.height - 6, Math.round(tb.y - winBounds.height - 6));
-      }
-    } else {
-      x = Math.round(area.x + area.width - winBounds.width - 14);
-      y = area.y + 8;
-    }
-    x = Math.round(Math.max(area.x + 10, Math.min(x, area.x + area.width - winBounds.width - 10)));
-    y = Math.round(Math.max(area.y + 6, Math.min(y, area.y + area.height - winBounds.height - 6)));
-    if (Number.isFinite(x) && Number.isFinite(y)) {
-      popoverWin.setPosition(x, y, false);
-    }
+    const [w, h] = popoverWin.getSize();
+    applyPopoverBounds(computePopoverBounds(w, h, anchorBounds));
   } catch {}
 }
 
@@ -336,7 +364,7 @@ function createPopover() {
     frame: false,
     transparent: true,
     resizable: false,
-    movable: true,
+    movable: IS_MAC,
     skipTaskbar: true,
     alwaysOnTop: true,
     acceptFirstMouse: true,
@@ -371,6 +399,7 @@ function createPopover() {
     popoverMovedByUser = false;
   });
   popoverWin.on("moved", () => {
+    if (IS_WIN || isPositioningPopover) return;
     popoverMovedByUser = true;
   });
   popoverWin.on("close", (event) => {
@@ -384,11 +413,16 @@ function showPopover(anchorBounds = null) {
   if (setupWin && !setupWin.isDestroyed()) return openSetup();
   if (anchorBounds && anchorBounds.width > 0) lastTrayBounds = anchorBounds;
   if (!popoverWin) createPopover();
-  if (!popoverMovedByUser) positionPopover(anchorBounds);
+  if (IS_WIN || !popoverMovedByUser) positionPopover(anchorBounds);
   if (IS_MAC) {
     try { app.focus({ steal: true }); } catch {}
   }
   if (!popoverWin.isVisible()) popoverWin.show();
+  if (IS_WIN) {
+    setImmediate(() => {
+      if (popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) positionPopover(anchorBounds);
+    });
+  }
   popoverWin.focus();
   try { popoverWin.webContents.send("popover-focus", true); } catch {}
   popoverWin.webContents.send("popover-shown");
@@ -480,6 +514,7 @@ function openSettings(tab = "models") {
     minWidth: 700,
     minHeight: 480,
     title: "MyDive Settings",
+    ...(IS_WIN ? { icon: WIN_APP_ICON } : {}),
     autoHideMenuBar: IS_WIN,
     titleBarStyle: IS_MAC ? "hiddenInset" : "default",
     webPreferences: {
@@ -509,6 +544,7 @@ function openSetup() {
   setupWin = new BrowserWindow({
     width: 800, height: 548, useContentSize: true, resizable: false,
     show: false, title: "欢迎使用 MyDive",
+    ...(IS_WIN ? { icon: WIN_APP_ICON } : {}),
     autoHideMenuBar: IS_WIN,
     titleBarStyle: IS_MAC ? "hiddenInset" : "default",
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false },
@@ -772,8 +808,13 @@ function triggerVoiceFromShortcut() {
   const created = !popoverWin;
   if (!popoverWin) createPopover();
   if (!popoverWin.isVisible()) {
-    if (!popoverMovedByUser) positionPopover();
+    if (IS_WIN || !popoverMovedByUser) positionPopover();
     popoverWin.show();
+    if (IS_WIN) {
+      setImmediate(() => {
+        if (popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) positionPopover();
+      });
+    }
     popoverWin.focus();
   }
   const send = () => popoverWin && !popoverWin.isDestroyed() && popoverWin.webContents.send("toggle-voice");
@@ -956,8 +997,13 @@ ipcMain.on("stop-task", (_e, taskId) => {
 });
 ipcMain.on("show-popover", () => {
   if (!popoverWin) createPopover();
-  if (!popoverMovedByUser) positionPopover();
+  if (IS_WIN || !popoverMovedByUser) positionPopover();
   if (!popoverWin.isVisible()) popoverWin.showInactive();
+  if (IS_WIN) {
+    setImmediate(() => {
+      if (popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) positionPopover();
+    });
+  }
   try { popoverWin.webContents.send("popover-shown"); } catch {}
 });
 ipcMain.on("hide-popover", () => {
@@ -965,11 +1011,14 @@ ipcMain.on("hide-popover", () => {
 });
 ipcMain.on("quit-app", () => app.quit());
 ipcMain.on("resize-popover", (_e, height) => {
-  if (!popoverWin) return;
+  if (!popoverWin || popoverWin.isDestroyed()) return;
   const h = Math.max(52, Math.min(560, Math.round(Number(height) || 56)));
   const [w] = popoverWin.getSize();
-  popoverWin.setSize(w, h, false);
-  if (popoverWin.isVisible() && !popoverMovedByUser) positionPopover();
+  if (IS_WIN || !popoverMovedByUser) {
+    applyPopoverBounds(computePopoverBounds(w, h));
+  } else {
+    popoverWin.setSize(w, h, false);
+  }
 });
 ipcMain.on("overlay-visible", (_e, visible) => {
   if (!overlayWin || overlayWin.isDestroyed()) return;
@@ -1006,6 +1055,12 @@ app.whenReady().then(async () => {
   createOverlay();
   createAgentCursor();
   startAgentCursorStatePoll();
+  const repositionOnDisplayChange = () => {
+    if (IS_WIN && popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) positionPopover();
+  };
+  screen.on("display-metrics-changed", repositionOnDisplayChange);
+  screen.on("display-added", repositionOnDisplayChange);
+  screen.on("display-removed", repositionOnDisplayChange);
   if (!firstRun && !status.ok) openSetup();
 });
 

@@ -136,7 +136,10 @@ async function main() {
   try {
     run(py, ["-I", "-B", "scripts/bundle-runtime.py", runtime]);
     config.extraResources = [{ from: runtime, to: "runtime", filter: ["**/*", "!**/__pycache__/**", "!**/*.pyc"] }];
-    if (windows) config.extraResources.push({ from: "../WINDOWS.md", to: "WINDOWS.md" });
+    if (windows) {
+      config.extraResources.push({ from: "../WINDOWS.md", to: "WINDOWS.md" });
+      config.extraResources.push({ from: "assets/icon.ico", to: `app-icon-${version}.ico` });
+    }
     config.afterPack = async ({ appOutDir }) => {
       const res = path.join(appOutDir, windows ? "resources" : "MyDive.app/Contents/Resources");
       const tree = path.join(res, "runtime");

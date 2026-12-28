@@ -12,6 +12,10 @@ body {
   transform-origin: top center;
 }
 
+body.platform-win #root {
+  transform-origin: bottom right;
+}
+
 @keyframes siriEnter {
   from {
     opacity: 0;
@@ -23,8 +27,23 @@ body {
   }
 }
 
+@keyframes siriEnterBottom {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 body.popover-entering #root {
   animation: siriEnter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+body.platform-win.popover-entering #root {
+  animation: siriEnterBottom 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @keyframes siriFlow {

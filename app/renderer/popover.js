@@ -510,7 +510,8 @@ async function stop(taskId = "") {
   }
 }
 
-metaReady.then(({ bridgeURL }) => {
+metaReady.then(({ bridgeURL, platform }) => {
+  if (platform === "win32") document.body.classList.add("platform-win");
   $("btnRun").onclick = runTask;
   $("btnVoice").onclick = toggleVoice;
   if ($("btnOrb")) $("btnOrb").onclick = () => window.mydive.openSettings("models");
