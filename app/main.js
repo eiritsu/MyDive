@@ -417,7 +417,8 @@ function showPopover(anchorBounds = null) {
   if (IS_MAC) {
     try { app.focus({ steal: true }); } catch {}
   }
-  if (!popoverWin.isVisible()) popoverWin.show();
+  const wasVisible = popoverWin.isVisible();
+  if (!wasVisible) popoverWin.show();
   if (IS_WIN) {
     setImmediate(() => {
       if (popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) positionPopover(anchorBounds);
@@ -425,7 +426,7 @@ function showPopover(anchorBounds = null) {
   }
   popoverWin.focus();
   try { popoverWin.webContents.send("popover-focus", true); } catch {}
-  popoverWin.webContents.send("popover-shown");
+  popoverWin.webContents.send("popover-shown", { interactive: true, wasVisible });
 }
 
 function activatePopover() {
@@ -998,13 +999,14 @@ ipcMain.on("stop-task", (_e, taskId) => {
 ipcMain.on("show-popover", () => {
   if (!popoverWin) createPopover();
   if (IS_WIN || !popoverMovedByUser) positionPopover();
-  if (!popoverWin.isVisible()) popoverWin.showInactive();
+  const wasVisible = popoverWin.isVisible();
+  if (!wasVisible) popoverWin.showInactive();
   if (IS_WIN) {
     setImmediate(() => {
       if (popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) positionPopover();
     });
   }
-  try { popoverWin.webContents.send("popover-shown"); } catch {}
+  try { popoverWin.webContents.send("popover-shown", { interactive: false, wasVisible }); } catch {}
 });
 ipcMain.on("hide-popover", () => {
   if (popoverWin && !popoverWin.isDestroyed()) popoverWin.hide();

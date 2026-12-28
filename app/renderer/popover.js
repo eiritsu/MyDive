@@ -35,7 +35,8 @@ function scheduleFinishedCollapse(delayMs = 3000) {
       (state?.queued_tasks || []).length ||
       state?.current
     );
-    if (!pending && !recording && !transcribing && !hoverRoot && document.activeElement !== input && !hasTasks && !state?.pending_confirm) {
+    const activelyTyping = Boolean(document.hasFocus() && document.activeElement === input);
+    if (!pending && !recording && !transcribing && !hoverRoot && !activelyTyping && !hasTasks && !state?.pending_confirm) {
       staleAnswerDismissed = true;
       window.mydive.hidePopover();
     }
@@ -333,6 +334,7 @@ function render(st) {
   } else if (wasRunning && !nowRunning) {
     stoppingTaskId = "";
     staleAnswerDismissed = false;
+    if (!input.value.trim()) input.blur();
     window.mydive.showPopover();
     scheduleFinishedCollapse(3000);
   }
@@ -544,6 +546,16 @@ metaReady.then(({ bridgeURL, platform }) => {
     clearTimeout(finishedHideTimer);
     if (state.status !== "working") window.mydive.activatePopover?.();
   });
+  input.addEventListener("blur", () => {
+    const hasTasks = Boolean(
+      (state?.active_tasks || []).length ||
+      (state?.queued_tasks || []).length ||
+      state?.current
+    );
+    if (!pending && !recording && !transcribing && !hoverRoot && !hasTasks && !state?.pending_confirm && $("activityArea").childElementCount > 0) {
+      scheduleFinishedCollapse(3000);
+    }
+  });
   input.addEventListener("compositionend", () => { resizeInput(); syncRun(); });
   input.addEventListener("keydown", (e) => {
     if ((e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter")
@@ -559,17 +571,24 @@ metaReady.then(({ bridgeURL, platform }) => {
       state?.current ? stop() : window.mydive.hidePopover();
     }
   });
-  window.mydive.onPopoverShown(() => {
-    clearTimeout(finishedHideTimer);
+  window.mydive.onPopoverShown((opts = {}) => {
+    const interactive = opts?.interactive !== false;
+    if (interactive) {
+      clearTimeout(finishedHideTimer);
+    }
     const hasRunning = Boolean((state?.active_tasks || []).length || state?.current || state?.pending_confirm || state?.last_interrupted);
-    if (staleAnswerDismissed && !hasRunning) {
+    if (interactive && staleAnswerDismissed && !hasRunning) {
       $("activityArea").innerHTML = "";
       document.body.classList.remove("has-activity");
     }
-    document.body.classList.remove("popover-entering");
-    void document.body.offsetWidth;
-    document.body.classList.add("popover-entering");
-    input.focus();
+    if (interactive || !opts?.wasVisible) {
+      document.body.classList.remove("popover-entering");
+      void document.body.offsetWidth;
+      document.body.classList.add("popover-entering");
+    }
+    if (interactive) {
+      input.focus();
+    }
   });
   const applyPopoverFocus = (focused) => {
     document.body.classList.toggle("popover-focused", Boolean(focused));

@@ -24,7 +24,7 @@ contextBridge.exposeInMainWorld("mydive", {
   onAgentCursor: (fn) => ipcRenderer.on("agent-cursor", (_e, payload) => fn(payload)),
   sendBuddyVoice: (payload) => ipcRenderer.send("buddy-voice", payload),
   onBuddyVoice: (fn) => ipcRenderer.on("buddy-voice", (_e, payload) => fn(payload)),
-  onPopoverShown: (fn) => ipcRenderer.on("popover-shown", () => fn()),
+  onPopoverShown: (fn) => ipcRenderer.on("popover-shown", (_e, opts) => fn(opts || {})),
   onPopoverFocus: (fn) => ipcRenderer.on("popover-focus", (_e, focused) => fn(Boolean(focused))),
   onToggleVoice: (fn) => ipcRenderer.on("toggle-voice", () => fn()),
   onSettingsTab: (fn) => ipcRenderer.on("settings-tab", (_e, tab) => fn(tab)),

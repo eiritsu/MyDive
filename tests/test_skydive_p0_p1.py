@@ -643,6 +643,19 @@ class SkydiveP0P1Tests(unittest.TestCase):
         self.assertIn("_body_cnt < 6", loop_src)
         self.assertIn("if not skip_init_ocr and _need_ocr:", loop_src)
 
+    def test_popover_passive_show_preserves_3s_autohide_timer(self) -> None:
+        main_src = (ROOT / "app/main.js").read_text(encoding="utf-8")
+        self.assertIn('{ interactive: true, wasVisible }', main_src)
+        self.assertIn('{ interactive: false, wasVisible }', main_src)
+
+        preload_src = (ROOT / "app/preload.js").read_text(encoding="utf-8")
+        self.assertIn('(_e, opts) => fn(opts || {})', preload_src)
+
+        pop_src = (ROOT / "app/renderer/popover.js").read_text(encoding="utf-8")
+        self.assertIn('document.hasFocus() && document.activeElement === input', pop_src)
+        self.assertIn('const interactive = opts?.interactive !== false;', pop_src)
+        self.assertIn('if (!input.value.trim()) input.blur();', pop_src)
+
 
 if __name__ == "__main__":
     unittest.main()
