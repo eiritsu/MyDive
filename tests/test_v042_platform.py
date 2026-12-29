@@ -157,6 +157,8 @@ class TestV042Phase2QuickIndex(unittest.TestCase):
         self.assertIn("搜索应用或文件…", js)
         self.assertIn(".quick-list::-webkit-scrollbar", css)
         self.assertIn("white-space: nowrap", css)
+        self.assertIn("[hidden]", css)
+        self.assertIn('input.value = "";\n      resizeInput();', js)
 
 
 class TestV042PostRunOpener(unittest.TestCase):

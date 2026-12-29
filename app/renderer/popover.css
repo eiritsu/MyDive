@@ -3,6 +3,9 @@ html, body {
   overflow: hidden;
   margin: 0;
 }
+[hidden] {
+  display: none !important;
+}
 body {
   padding: 7px 8px 9px;
 }

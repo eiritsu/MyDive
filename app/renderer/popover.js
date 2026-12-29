@@ -56,6 +56,9 @@ function scheduleFinishedCollapse(delayMs = 3000) {
     const activelyTyping = Boolean(document.hasFocus() && document.activeElement === input);
     if (!pending && !isLiveVoiceOn() && !recording && !transcribing && !hoverRoot && !activelyTyping && !hasTasks && !state?.pending_confirm) {
       staleAnswerDismissed = true;
+      $("activityArea").innerHTML = "";
+      document.body.classList.remove("has-activity");
+      resizeInput();
       window.mydive.hidePopover();
     }
   }, delayMs);
@@ -781,7 +784,10 @@ async function runTask() {
     delete input.dataset.fromVoice;
     if (mode === "drive") input.blur();
     await post("/api/task/run", { text, mode, source: src });
-    if (input.value.trim() === rawText) input.value = "";
+    if (input.value.trim() === rawText) {
+      input.value = "";
+      resizeInput();
+    }
     attachedPaths = [];
     renderAttachBar();
   } catch (error) {
@@ -969,6 +975,7 @@ metaReady.then(({ bridgeURL, platform }) => {
     if (interactive && staleAnswerDismissed && !hasRunning) {
       $("activityArea").innerHTML = "";
       document.body.classList.remove("has-activity");
+      resizeInput();
     }
     if (interactive || !opts?.wasVisible) {
       document.body.classList.remove("popover-entering");
