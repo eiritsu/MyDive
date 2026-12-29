@@ -280,6 +280,14 @@ async function startBridge() {
       } catch {}
     }
     env.MYDIVE_AUDIO_PIPE = "1";
+    env.MYDIVE_NODE_EXE = process.execPath;
+    env.MYDIVE_NODE_RUN_AS_NODE = "1";
+    const piCliPath = app.isPackaged
+      ? path.join(process.resourcesPath, "app.asar.unpacked", "node_modules", "@mariozechner", "pi-coding-agent", "dist", "cli.js")
+      : path.join(__dirname, "node_modules", "@mariozechner", "pi-coding-agent", "dist", "cli.js");
+    if (fs.existsSync(piCliPath)) {
+      env.MYDIVE_PI_CLI = piCliPath;
+    }
     const args = bundled ? ["-I", "-B", "-X", "utf8"] : [];
     args.push("-u", "-m", "mydive.cli", "desktop-bridge", "--port", String(BRIDGE_PORT));
     const child = spawn(exe, args, {

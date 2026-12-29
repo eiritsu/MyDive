@@ -7,12 +7,33 @@ let layaFetchInFlight = false;
 let mcpState = null;
 let mcpSnippetTab = "stdio";
 let mcpTokenVisible = false;
+let extSubTab = "work"; // "work" | "skills" | "mcp"
+let extState = null;
+let quickIndexStatus = null;
+let memoryText = null;
+let memoryPathStr = "";
+let historyItems = null;
+let historyDisk = null;
+let historyQuery = "";
+let historyStatusFilter = "all";
+let historyExpandedId = "";
+let historyDetailCache = {};
+let historyFetchInFlight = false;
 
 function mapPane(tab) {
   const t = String(tab || "models").toLowerCase();
   if (t === "general" || t === "safety" || t === "control") return "control";
   if (t === "shortcuts" || t === "privacy" || t === "permissions" || t === "system") return "system";
-  if (t === "voice" || t === "models" || t === "mcp" || t === "cli" || t === "about") return t === "cli" ? "mcp" : t;
+  if (t === "history" || t === "sessions") return "history";
+  if (t === "mcp" || t === "cli") {
+    extSubTab = "mcp";
+    return "extensions";
+  }
+  if (t === "extensions" || t === "skills") {
+    if (t === "skills") extSubTab = "skills";
+    return "extensions";
+  }
+  if (t === "voice" || t === "models" || t === "about") return t;
   return "models";
 }
 
@@ -54,8 +75,9 @@ const PANE_META = {
   models: { title: "模型与规划", sub: "配置主规划模型、思考强度、实时执行策略、订阅账户与自定义渠道商" },
   control: { title: "操控与安全", sub: "调整执行模式、决策引擎、高危确认、浏览器接管与桌面执行浮标" },
   voice: { title: "语音", sub: "管理麦克风、本机离线语音转写模型与系统原生朗读" },
-  mcp: { title: "MCP & CLI", sub: "将 MyDive 作为桌面操控工具接入外部 Agent 宿主，或在终端直接调用 CLI" },
-  system: { title: "权限与快捷键", sub: "自定义全局快捷键、检查系统隐私权限并管理本地任务记忆" },
+  extensions: { title: "扩展与能力", sub: "内置 Pi 编程引擎、AI 生图与 Photoshop 路由、快速索引、Skills 记忆与 MCP & CLI" },
+  system: { title: "权限与快捷键", sub: "自定义全局快捷键、检查系统隐私权限并管理启动项" },
+  history: { title: "历史记录", sub: "查看、搜索、续跑与透明清理本机会话历史与运行缓存" },
   about: { title: "关于 MyDive", sub: "运行环境诊断、配置路径与首次使用引导" },
 };
 
@@ -141,8 +163,9 @@ function render() {
   if (currentPane === "models") renderModels();
   else if (currentPane === "control") renderControl();
   else if (currentPane === "voice") renderVoice();
-  else if (currentPane === "mcp") renderMcpCli();
+  else if (currentPane === "extensions") renderExtensions();
   else if (currentPane === "system") renderSystem();
+  else if (currentPane === "history") renderHistory();
   else renderAbout();
 }
 
@@ -1416,7 +1439,356 @@ async function copyText(text, btn) {
   } catch {}
 }
 
-function renderMcpCli() {
+function renderExtensions() {
+  const s = state.settings || {};
+  const subTabsHtml = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <div class="segmented" id="extSubSeg">
+        <button data-et="work" class="${extSubTab === "work" ? "active" : ""}">编程 · 生图 · 索引</button>
+        <button data-et="skills" class="${extSubTab === "skills" ? "active" : ""}">Skills 与记忆</button>
+        <button data-et="mcp" class="${extSubTab === "mcp" ? "active" : ""}">MCP &amp; CLI</button>
+      </div>
+      <button class="btn btn-sm" id="btnExtRefresh">刷新状态</button>
+    </div>
+    <div id="extSubBody" style="display:flex;flex-direction:column;gap:14px"></div>
+  `;
+  $("paneBody").innerHTML = subTabsHtml;
+
+  $("extSubSeg").onclick = (e) => {
+    const et = e.target.closest("button")?.dataset.et;
+    if (!et || et === extSubTab) return;
+    extSubTab = et;
+    renderExtensions();
+  };
+  $("btnExtRefresh").onclick = async () => {
+    extState = null;
+    quickIndexStatus = null;
+    mcpState = null;
+    memoryText = null;
+    renderExtensions();
+  };
+
+  if (extSubTab === "mcp") {
+    renderMcpCli($("extSubBody"));
+    return;
+  }
+
+  if (!extState) {
+    api("/api/extensions/status").then((res) => {
+      extState = res;
+      if (currentPane === "extensions" && extSubTab !== "mcp") renderExtensions();
+    }).catch(() => { extState = {}; });
+  }
+  if (!quickIndexStatus && extSubTab === "work") {
+    api("/api/quick/status").then((res) => {
+      quickIndexStatus = res;
+      if (currentPane === "extensions" && extSubTab === "work") renderExtensions();
+    }).catch(() => {});
+  }
+  if (memoryText === null && extSubTab === "skills") {
+    api("/api/extensions/memory").then((res) => {
+      memoryText = res?.content ?? "";
+      memoryPathStr = res?.path || "";
+      if (currentPane === "extensions" && extSubTab === "skills") renderExtensions();
+    }).catch(() => { memoryText = ""; });
+  }
+
+  const host = $("extSubBody");
+  if (extSubTab === "skills") {
+    const skills = extState?.skills || [];
+    const shareExt = s.share_external_skills !== false;
+    host.innerHTML = `
+      <div class="card">
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">共享外部工具 Skills 目录</span>
+            <span class="row-sub">自动读取 ~/.mydive/skills 以及 ~/.agents/skills、~/.claude/skills、~/.codex/skills 中的 SKILL.md，同步喂给内置 Pi SDK。</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="chkShareSkills" ${shareExt ? "checked" : ""}/><span></span></label>
+        </div>
+      </div>
+
+      <div>
+        <div class="sec-head">
+          <span class="sec-title">已发现的 Skills（共 ${skills.length} 个）</span>
+        </div>
+        <div class="card skills-scroll">
+          ${skills.length === 0
+            ? `<div class="row"><span class="muted">暂未发现 SKILL.md，可将技能目录放入 ~/.mydive/skills/。</span></div>`
+            : skills.map((sk) => `
+              <div class="row">
+                <div class="row-info">
+                  <span class="row-title">${esc(sk.name)}</span>
+                  <span class="row-sub">${esc(sk.description || sk.path)}</span>
+                </div>
+                <span class="pill">${esc(sk.source)}</span>
+              </div>`).join("")}
+        </div>
+      </div>
+
+      <div>
+        <div class="sec-head">
+          <span class="sec-title">长期工作记忆（${esc(memoryPathStr || "~/.mydive/memory.md")}）</span>
+          <button class="btn btn-sm btn-primary" id="btnSaveMemory">保存记忆</button>
+        </div>
+        <div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:8px">
+          <textarea id="txtMemory" class="mem-editor" placeholder="记录你的常用项目目录、编码偏好、语言习惯等，内置 Pi SDK 与任务代理都会自动遵守…">${esc(memoryText ?? "")}</textarea>
+          <div id="memToast" class="toast"></div>
+        </div>
+      </div>
+    `;
+    $("chkShareSkills").onchange = async (e) => {
+      extState = null;
+      await saveSettings({ share_external_skills: e.target.checked });
+    };
+    $("btnSaveMemory").onclick = async () => {
+      const btn = $("btnSaveMemory");
+      btn.disabled = true;
+      try {
+        const content = $("txtMemory").value;
+        await post("/api/extensions/memory", { content });
+        memoryText = content;
+        $("memToast").textContent = "已保存到本地 memory.md。";
+      } catch (err) {
+        $("memToast").textContent = `保存失败：${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    return;
+  }
+
+  // Default sub-tab: "work" (Coding Runners + Image/Photoshop Router + Quick Index)
+  const runners = extState?.runners || {};
+  const runnerOrder = ["pi", "claude", "codex"];
+  const activeRunner = runnerOrder.includes(s.coding_runner) ? s.coding_runner : "pi";
+  const codingIde = s.coding_ide || "auto";
+  const ides = extState?.ides || {};
+  const ps = extState?.photoshop || {};
+  const imgTools = extState?.image_tools || {};
+  const imgMode = s.image_route_mode || "smart";
+  const qi = quickIndexStatus || {};
+
+  // Reuse configured providers, channels, subscriptions & models directly from 模型与规划
+  const providerDisplay = (pid) => {
+    if (!pid) return "主规划";
+    if (pid.startsWith("channel:")) {
+      const ch = (state.channels || []).find((c) => `channel:${c.id}` === pid);
+      return ch ? ch.name : pid.slice(8);
+    }
+    if (pid.startsWith("sub:")) {
+      const acc = (state.accounts || []).find((a) => `sub:${a.id}` === pid);
+      return acc ? acc.name : pid.slice(4);
+    }
+    return pid === "Local" ? "Local (Ollama)" : pid;
+  };
+  const mainLabel = `${providerDisplay(s.provider)} · ${s.model || "默认"}`;
+  const buildProviderOpts = (val) => {
+    const cur = val === "auto" ? "" : (val || "");
+    const chOpts = (state.channels || [])
+      .map((c) => `<option value="channel:${esc(c.id)}" ${cur === `channel:${c.id}` ? "selected" : ""}>${esc(c.name)}</option>`)
+      .join("");
+    const subOpts = (state.accounts || [])
+      .map((a) => `<option value="sub:${esc(a.id)}" ${cur === `sub:${a.id}` ? "selected" : ""}>${esc(a.name)}</option>`)
+      .join("");
+    const biOpts = (state.builtin_providers || [])
+      .map((p) => `<option value="${esc(p.id)}" ${cur === p.id ? "selected" : ""}>${p.id === "Local" ? "Local (Ollama)" : esc(p.id)}</option>`)
+      .join("");
+    return `<option value="" ${!cur ? "selected" : ""}>跟随主规划（${esc(mainLabel)}）</option>`
+      + (chOpts ? `<optgroup label="自定义渠道商">${chOpts}</optgroup>` : "")
+      + (subOpts ? `<optgroup label="订阅账户">${subOpts}</optgroup>` : "")
+      + `<optgroup label="内置提供商">${biOpts}</optgroup>`;
+  };
+  const codingProv = s.coding_provider || "";
+  const codingModel = s.coding_model || "";
+  const codingThinking = s.coding_thinking ?? "";
+  const codingModelsList = codingProv ? savedModelsFor(codingProv) : [];
+  const rawImgProv = s.image_api_provider === "auto" ? "" : (s.image_api_provider || "");
+  const imgModel = s.image_api_model || "";
+  const effImgProv = rawImgProv || s.provider || "";
+  const imgModelsBase = savedModelsFor(effImgProv);
+  const imgPresets = effImgProv.toLowerCase().includes("gemini")
+    ? ["gemini-2.5-flash-image", "imagen-3.0-generate-002"]
+    : ["gpt-image-1", "dall-e-3", "gemini-2.5-flash-image"];
+  const imgModelsList = [...new Set([...(imgModel ? [imgModel] : []), ...imgModelsBase, ...imgPresets])];
+  const piThinkingOpts = [
+    ["", "跟随主规划"],
+    ["off", "关闭"],
+    ["low", "低"],
+    ["medium", "中"],
+    ["high", "高"],
+    ["xhigh", "极高"],
+  ];
+
+  host.innerHTML = `
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">编程与工程引擎（与 MyDive 桌面操控并行协同）</span>
+        <span class="pill ok">MyDive 桌面引擎 · 常驻并行</span>
+      </div>
+      <div class="card">
+        ${runnerOrder.map((rid) => {
+          const r = runners[rid] || { id: rid, name: rid, installed: false };
+          const isDefault = activeRunner === rid;
+          const badge = r.embedded && r.installed
+            ? `<span class="pill ok">内置就绪${r.version ? ` v${esc(r.version)}` : ""}</span>`
+            : r.installed
+              ? `<span class="pill ok">已就绪</span>`
+              : `<span class="pill">未安装</span>`;
+          const desc = rid === "pi"
+            ? "官方 Pi SDK 内嵌运行，自动复用「模型与规划」渠道与密钥"
+            : rid === "claude"
+              ? "外部并行接入，可随时说“用 Claude Code …”并发调用"
+              : "外部并行接入，可随时说“用 Codex …”并发调用";
+          return `
+            <div class="row">
+              <div class="row-info">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span class="row-title">${esc(r.name || rid)}</span>
+                  ${badge}
+                </div>
+                <span style="font-size:11.5px;color:var(--ink3)">${desc}</span>
+              </div>
+              <div class="row-actions">
+                ${isDefault
+                  ? `<span class="pill accent">默认首选</span>`
+                  : `<button type="button" class="btn btn-sm" data-runner="${esc(rid)}">设为默认</button>`}
+              </div>
+            </div>`;
+        }).join("")}
+      </div>
+      <div class="card" style="margin-top:10px">
+        <div class="row stack">
+          <div class="row-head">
+            <span class="row-title">Pi 编程模型</span>
+            <button class="btn btn-sm" data-goto-models="1">管理渠道</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <select id="selCodingProv" style="flex:1;min-width:0">${buildProviderOpts(codingProv)}</select>
+            ${codingProv
+              ? (codingModelsList.length
+                  ? `<select id="selCodingModel" style="flex:1;min-width:0">${codingModelsList.map((m) => `<option value="${esc(m)}" ${m === (codingModel || codingModelsList[0]) ? "selected" : ""}>${esc(m)}</option>`).join("")}</select>`
+                  : `<input type="text" id="inpCodingModel" class="mono" style="flex:1;min-width:0" placeholder="${esc(defaultModelFor(codingProv) || "模型名")}" value="${esc(codingModel)}" />`)
+              : ""}
+          </div>
+        </div>
+        <div class="row">
+          <span class="row-title">Pi 思考强度</span>
+          <div class="segmented" id="codingThinkingSeg">
+            ${piThinkingOpts.map(([v, l]) => `<button data-ct="${esc(v)}" class="${codingThinking === v ? "active" : ""}">${l}</button>`).join("")}
+          </div>
+        </div>
+        <div class="row">
+          <span class="row-title">自动打开 IDE</span>
+          <div class="row-actions">
+            <span class="pill ${ides.vscode?.installed ? "ok" : ""}">VS Code ${ides.vscode?.installed ? "✓" : "未装"}</span>
+            <span class="pill ${ides.cursor?.installed ? "ok" : ""}">Cursor ${ides.cursor?.installed ? "✓" : "未装"}</span>
+            <div class="segmented" id="ideSeg">
+              ${[["auto", "自动"], ["vscode", "VS Code"], ["cursor", "Cursor"], ["none", "关闭"]].map(([v, l]) => `<button data-ide="${v}" class="${codingIde === v ? "active" : ""}">${l}</button>`).join("")}
+            </div>
+          </div>
+        </div>
+        <div class="row">
+          <span class="row-title">默认项目目录</span>
+          <input type="text" id="inpWorkDir" class="mono" style="width:260px" placeholder="~/Desktop" value="${esc(s.coding_workspace_dir || "")}" />
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">图片与修图路由（本地像素引擎 · 内置 AI 生图 · Photoshop）</span>
+      </div>
+      <div class="card">
+        <div class="row">
+          <span class="row-title">默认路由策略</span>
+          <div class="segmented" id="imgModeSeg">
+            ${[["smart", "智能分流"], ["ai_model", "AI 生图"], ["photoshop", "Photoshop"], ["ask", "每次询问"]].map(([v, l]) => `<button data-im="${v}" class="${imgMode === v ? "active" : ""}">${l}</button>`).join("")}
+          </div>
+        </div>
+        <div class="row">
+          <span class="row-title">本机图像能力</span>
+          <div class="row-actions">
+            <span class="pill ${imgTools.pillow ? "ok" : ""}">Pillow ${imgTools.pillow ? "就绪" : "缺失"}</span>
+            ${imgTools.sips ? `<span class="pill ok">macOS sips 就绪</span>` : ""}
+            <span class="pill ${ps.installed ? "ok" : ""}">${ps.installed ? esc(ps.name || "Photoshop 已安装") : "未检测到 Photoshop"}</span>
+          </div>
+        </div>
+        <div class="row stack">
+          <div class="row-head">
+            <span class="row-title">AI 生图模型</span>
+            <button class="btn btn-sm" data-goto-models="1">管理渠道</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <select id="selImgProv" style="flex:1;min-width:0">${buildProviderOpts(rawImgProv)}</select>
+            <select id="selImgModel" style="flex:1;min-width:0">
+              <option value="" ${!imgModel ? "selected" : ""}>自动默认</option>
+              ${imgModelsList.map((m) => `<option value="${esc(m)}" ${m === imgModel ? "selected" : ""}>${esc(m)}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">快速检索索引（胶囊放大镜按钮 / ⌘K）</span>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div class="row-info">
+            <span class="row-title">${esc(qi.engine || "正在检测索引引擎…")}</span>
+            <span class="row-sub">已扫描应用 ${qi.app_count ?? 0} 个 · 常用目录缓存文件 ${qi.indexed_files ?? 0} 项</span>
+          </div>
+          <div class="row-actions">
+            <span class="pill accent">应用 ${qi.app_count ?? 0} · 文件 ${qi.indexed_files ?? 0}</span>
+            <button class="btn btn-sm" id="btnReindexQuick">${qi.indexing ? "索引中…" : "立即重建索引"}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  host.querySelectorAll("[data-runner]").forEach((btn) => {
+    btn.onclick = () => saveSettings({ coding_runner: btn.dataset.runner });
+  });
+  host.querySelectorAll("[data-goto-models]").forEach((btn) => {
+    btn.onclick = () => showPane("models");
+  });
+  $("selCodingProv").onchange = (e) => {
+    const p = e.target.value;
+    saveSettings({ coding_provider: p, coding_model: p ? defaultModelFor(p) : "" });
+  };
+  if ($("selCodingModel")) $("selCodingModel").onchange = (e) => saveSettings({ coding_model: e.target.value });
+  if ($("inpCodingModel")) $("inpCodingModel").onchange = (e) => saveSettings({ coding_model: e.target.value.trim() });
+  $("codingThinkingSeg").onclick = (e) => {
+    const v = e.target.closest("button")?.dataset.ct;
+    if (v !== undefined) saveSettings({ coding_thinking: v });
+  };
+  $("ideSeg").onclick = (e) => {
+    const v = e.target.closest("button")?.dataset.ide;
+    if (v) saveSettings({ coding_ide: v, coding_auto_open_ide: v !== "none" });
+  };
+  $("inpWorkDir").onchange = (e) => saveSettings({ coding_workspace_dir: e.target.value.trim() });
+  $("imgModeSeg").onclick = (e) => {
+    const v = e.target.closest("button")?.dataset.im;
+    if (v) saveSettings({ image_route_mode: v });
+  };
+  $("selImgProv").onchange = (e) => saveSettings({ image_api_provider: e.target.value, image_api_model: "" });
+  $("selImgModel").onchange = (e) => saveSettings({ image_api_model: e.target.value });
+  $("btnReindexQuick").onclick = async () => {
+    const btn = $("btnReindexQuick");
+    btn.disabled = true;
+    btn.textContent = "索引中…";
+    try {
+      quickIndexStatus = await post("/api/quick/reindex", {});
+    } catch {}
+    if (currentPane === "extensions") renderExtensions();
+  };
+}
+
+function renderMcpCli(targetEl = null) {
+  const mcpHost = targetEl || $("paneBody");
   const s = state.settings;
   const info = mcpState;
   const port = Number(s.mcp_http_port || info?.port || 8767);
@@ -1461,7 +1833,7 @@ function renderMcpCli() {
   const pillText = !info ? "检测中…" : info.running ? "HTTP MCP 运行中" : info.mcp_installed ? "Stdio 已就绪 · HTTP 未启动" : "未安装 mcp 依赖";
   const pillCls = info?.running ? "ok" : info?.mcp_installed ? "accent" : "warn";
 
-  $("paneBody").innerHTML = `
+  mcpHost.innerHTML = `
     <div class="hero-card">
       <div class="hero-top">
         <div class="hero-meta">
@@ -1590,7 +1962,7 @@ function renderMcpCli() {
 
   const refreshMcp = async () => {
     mcpState = await api("/api/mcp/status").catch(() => null);
-    if (currentPane === "mcp") renderMcpCli();
+    if (currentPane === "extensions" && extSubTab === "mcp") renderExtensions();
   };
   if (!mcpState) refreshMcp();
 
@@ -1602,7 +1974,7 @@ function renderMcpCli() {
   };
   $("mcpTabSeg").onclick = (e) => {
     const t = e.target.closest("button")?.dataset.t;
-    if (t) { mcpSnippetTab = t; renderMcpCli(); }
+    if (t) { mcpSnippetTab = t; renderExtensions(); }
   };
   $("btnCopyMcpJson").onclick = () => copyText(mcpSnippetTab === "stdio" ? stdioJson : httpJson, $("btnCopyMcpJson"));
   $("chkMcpLan").onchange = async (e) => {
@@ -1614,12 +1986,12 @@ function renderMcpCli() {
     mcpState = null;
     await saveSettings({ mcp_no_auth: e.target.checked });
   };
-  if ($("btnToggleTok")) $("btnToggleTok").onclick = () => { mcpTokenVisible = !mcpTokenVisible; renderMcpCli(); };
+  if ($("btnToggleTok")) $("btnToggleTok").onclick = () => { mcpTokenVisible = !mcpTokenVisible; renderExtensions(); };
   if ($("btnCopyTok")) $("btnCopyTok").onclick = () => copyText(tok, $("btnCopyTok"));
   if ($("btnRegenTok")) {
     $("btnRegenTok").onclick = async () => {
       mcpState = await post("/api/mcp/regen-token", {});
-      renderMcpCli();
+      renderExtensions();
     };
   }
   $("inpMcpPort").onchange = async (e) => {
@@ -1632,7 +2004,7 @@ function renderMcpCli() {
     $("btnMcpStart").onclick = async () => {
       try {
         mcpState = await post("/api/mcp/start", {});
-        renderMcpCli();
+        renderExtensions();
       } catch (err) {
         $("saveError").textContent = `启动 MCP 失败：${err.message}`;
       }
@@ -1641,7 +2013,7 @@ function renderMcpCli() {
   if ($("btnMcpStop")) {
     $("btnMcpStop").onclick = async () => {
       mcpState = await post("/api/mcp/stop", {});
-      renderMcpCli();
+      renderExtensions();
     };
   }
   document.querySelectorAll("[data-copy-cli]").forEach((btn) => {
@@ -1776,7 +2148,7 @@ function renderSystem() {
     </div>
 
     <div>
-      <div class="sec-head"><span class="sec-title">隐私、记忆与启动</span></div>
+      <div class="sec-head"><span class="sec-title">隐私与启动</span></div>
       <div class="card">
         <div class="row">
           <div class="row-info">
@@ -1784,21 +2156,6 @@ function renderSystem() {
             <span class="row-sub">推荐保持关闭，防止截图拍到浮窗或浮标干扰点击定位。</span>
           </div>
           <label class="switch"><input type="checkbox" id="chkSeeSelf" ${s.let_model_see ? "checked" : ""}/><span></span></label>
-        </div>
-        <div class="row">
-          <div class="row-info">
-            <span class="row-title">本机任务历史与运行缓存</span>
-            <span class="row-sub" id="historyDiskDesc">${(() => {
-              const rc = (state?.recent || []).length;
-              const hd = state?.history_disk || { files: 0, bytes: 0 };
-              const sz = hd.bytes >= 1048576 ? `${(hd.bytes / 1048576).toFixed(1)} MB` : `${Math.max(0, Math.round(hd.bytes / 1024))} KB`;
-              return `保存 ${rc} 条最近任务 · 磁盘日志与截图缓存 ${hd.files} 项（${sz}，清空不影响配置与语音模型）`;
-            })()}</span>
-          </div>
-          <div class="row-actions">
-            <label class="switch"><input type="checkbox" id="chkMemory" ${s.memory_enabled !== false ? "checked" : ""}/><span></span></label>
-            <button class="btn btn-sm" id="btnClearHistory" ${((state?.recent || []).length || (state?.session_turns || 0) || (state?.history_disk?.files || 0)) ? "" : "disabled"}>清空</button>
-          </div>
         </div>
         <div class="row">
           <div class="row-info"><span class="row-title">登录系统时自动启动 MyDive</span></div>
@@ -1922,19 +2279,309 @@ function renderSystem() {
       await applyShortcutPatch(def);
     };
     $("chkSeeSelf").onchange = (e) => saveSettings({ let_model_see: e.target.checked });
-    $("chkMemory").onchange = (e) => saveSettings({ memory_enabled: e.target.checked });
-    $("btnClearHistory").onclick = async () => {
-      const btn = $("btnClearHistory");
-      btn.disabled = true;
-      btn.textContent = "清理中…";
-      const res = await post("/api/history/clear", {});
-      state = res.state;
-      render();
-    };
   }
   $("chkLoginItem").onchange = async (e) => {
     meta.loginItem = await window.mydive.setLoginItem(e.target.checked);
   };
+}
+
+// MARK: - 6. History & Persistent Sessions Workspace
+
+function fmtHistoryTime(ts) {
+  if (!ts) return "";
+  const d = new Date(Number(ts) * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (d.toDateString() === now.toDateString()) return `今天 ${hm}`;
+  return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+
+function fmtDuration(ms) {
+  const s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}m${rem ? `${rem}s` : ""}`;
+}
+
+function historyStatusPill(item) {
+  if (item.failed || item.status === "error") {
+    return `<span class="pill" style="color:var(--danger);border-color:color-mix(in srgb,var(--danger) 35%,transparent)">失败</span>`;
+  }
+  if (item.status === "stopped" || item.status === "max_turns" || item.status === "timeout") {
+    return `<span class="pill warn">已中断</span>`;
+  }
+  return `<span class="pill ok">已完成</span>`;
+}
+
+function historySourceLabel(src) {
+  if (src === "voice") return "语音";
+  if (src === "mcp") return "MCP";
+  return "桌面";
+}
+
+async function fetchHistory(force = false) {
+  if (historyFetchInFlight && !force) return;
+  historyFetchInFlight = true;
+  try {
+    const qs = new URLSearchParams({
+      q: historyQuery.trim(),
+      status: historyStatusFilter,
+      limit: "100",
+    });
+    const res = await api(`/api/history?${qs.toString()}`);
+    historyItems = res.items || [];
+    historyDisk = res.disk || state?.history_disk || null;
+  } catch (err) {
+    if (historyItems === null) historyItems = [];
+  } finally {
+    historyFetchInFlight = false;
+    if (currentPane === "history") renderHistory(false);
+  }
+}
+
+function renderHistory(autoFetch = true) {
+  const s = state?.settings || {};
+  const disk = historyDisk || state?.history_disk || {
+    session_count: 0,
+    total_bytes: 0,
+    total_label: "0 B",
+    sessions_bytes: 0,
+    sessions_label: "0 B",
+    cache_bytes: 0,
+    cache_label: "0 B",
+    cache_files: 0,
+  };
+  const items = historyItems || [];
+  const hasCache = (disk.cache_bytes || 0) > 0 || (disk.cache_files || 0) > 0;
+  const hasAny = (disk.total_bytes || 0) > 0 || (disk.session_count || 0) > 0 || items.length > 0;
+
+  const listHtml = historyItems === null
+    ? `<div class="row"><span class="muted">正在加载历史记录…</span></div>`
+    : items.length === 0
+      ? `<div class="row"><span class="muted">${historyQuery || historyStatusFilter !== "all" ? "没有匹配的历史任务。" : "暂无历史记录，执行任务后会自动持久化保存在这里。"}</span></div>`
+      : items.map((item) => {
+          const expanded = historyExpandedId === item.id;
+          const detail = expanded ? historyDetailCache[item.id] : null;
+          const steps = detail?.steps || [];
+          return `
+            <div class="history-item" data-hid="${esc(item.id)}">
+              <div class="history-item-head" data-toggle-hid="${esc(item.id)}">
+                <div class="history-item-main">
+                  <div class="history-item-title">${esc(item.title || "(无标题任务)")}</div>
+                  <div class="history-item-meta">
+                    ${historyStatusPill(item)}
+                    <span>${esc(historySourceLabel(item.source))}</span>
+                    <span>·</span>
+                    <span>${esc(fmtHistoryTime(item.ended_at || item.started_at))}</span>
+                    <span>·</span>
+                    <span>${esc(fmtDuration(item.duration_ms))}</span>
+                    ${item.steps_count ? `<span>· ${item.steps_count} 步</span>` : ""}
+                    ${item.model ? `<span class="mono">· ${esc(item.model)}</span>` : ""}
+                    <span class="mono">· ${esc(item.size_label || "0 B")}</span>
+                  </div>
+                </div>
+                <span class="muted" style="font-size:11px;flex-shrink:0">${expanded ? "收起 ▴" : "详情 ▾"}</span>
+              </div>
+              ${expanded ? `
+                <div class="history-item-detail">
+                  <div class="history-summary">${esc(detail?.summary || item.summary || "（无摘要输出）")}</div>
+                  ${detail === undefined ? `<div class="muted" style="font-size:11.5px">正在读取步骤日志…</div>` : steps.length ? `
+                    <div class="history-steps">
+                      ${steps.map((st, idx) => `<div class="history-step"><span>${idx + 1}.</span><span>${esc(st.text)}</span></div>`).join("")}
+                    </div>
+                  ` : ""}
+                  <div class="row-actions">
+                    <button class="btn btn-sm btn-primary" data-rerun-hid="${esc(item.id)}">重跑</button>
+                    <button class="btn btn-sm" data-resume-hid="${esc(item.id)}">续跑</button>
+                    <button class="btn btn-sm" data-copy-hid="${esc(item.id)}">复制摘要</button>
+                    <span class="spacer"></span>
+                    <button class="btn btn-sm" style="color:var(--danger)" data-del-hid="${esc(item.id)}">删除</button>
+                  </div>
+                </div>
+              ` : ""}
+            </div>`;
+        }).join("");
+
+  $("paneBody").innerHTML = `
+    <div class="hero-card">
+      <div class="hero-top">
+        <div class="hero-meta">
+          <span class="pill accent">本地持久化会话</span>
+          <span class="pill">共 ${disk.session_count ?? items.length} 条记录</span>
+          <span class="pill">总占用 ${esc(disk.total_label || "0 B")}</span>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-sm" id="btnCleanCache" ${hasCache ? "" : "disabled"}>仅清缓存（${esc(disk.cache_label || "0 B")}）</button>
+          <button class="btn btn-sm" id="btnClearAllHistory" style="color:var(--danger)" ${hasAny ? "" : "disabled"}>清空全部（${esc(disk.total_label || "0 B")}）</button>
+        </div>
+      </div>
+      <div class="storage-grid">
+        <div class="storage-stat">
+          <span class="storage-stat-label">会话历史 (SQLite + JSONL)</span>
+          <span class="storage-stat-val">${esc(disk.sessions_label || "0 B")}</span>
+        </div>
+        <div class="storage-stat">
+          <span class="storage-stat-label">截图与运行缓存 (${disk.cache_files || 0} 项)</span>
+          <span class="storage-stat-val">${esc(disk.cache_label || "0 B")}</span>
+        </div>
+        <div class="storage-stat">
+          <span class="storage-stat-label">当前总占用（清理不影响配置与模型）</span>
+          <span class="storage-stat-val">${esc(disk.total_label || "0 B")}</span>
+        </div>
+      </div>
+      <div class="row" style="padding:4px 0 0;border-top:0.5px solid var(--hairline)">
+        <div class="row-info">
+          <span class="row-title">记录任务历史与上下文记忆</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="chkHistoryEnabled" ${s.memory_enabled !== false ? "checked" : ""}/><span></span></label>
+      </div>
+    </div>
+
+    <div class="history-toolbar">
+      <input type="search" id="inpHistorySearch" placeholder="搜索任务标题、摘要或模型…" value="${esc(historyQuery)}" />
+      <div class="segmented" id="historyStatusSeg">
+        ${[["all", "全部"], ["done", "已完成"], ["stopped", "已中断"], ["error", "失败"]].map(([v, label]) => `<button data-hs="${v}" class="${historyStatusFilter === v ? "active" : ""}">${label}</button>`).join("")}
+      </div>
+      <button class="btn btn-sm" id="btnRefreshHistory">刷新</button>
+    </div>
+
+    <div>
+      <div class="sec-head">
+        <span class="sec-title">任务会话列表（按时间倒序 · 卡片内滚动）</span>
+      </div>
+      <div class="card history-scroll" id="historyListCard">
+        ${listHtml}
+      </div>
+    </div>
+  `;
+
+  if (autoFetch && historyItems === null) {
+    fetchHistory(true);
+  }
+
+  $("chkHistoryEnabled").onchange = (e) => saveSettings({ memory_enabled: e.target.checked });
+  $("btnRefreshHistory").onclick = () => {
+    historyDetailCache = {};
+    fetchHistory(true);
+  };
+  let searchTimer = null;
+  $("inpHistorySearch").oninput = (e) => {
+    historyQuery = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => fetchHistory(true), 180);
+  };
+  $("historyStatusSeg").onclick = (e) => {
+    const hs = e.target.closest("button")?.dataset.hs;
+    if (!hs || hs === historyStatusFilter) return;
+    historyStatusFilter = hs;
+    fetchHistory(true);
+  };
+  $("btnCleanCache").onclick = async () => {
+    const btn = $("btnCleanCache");
+    btn.disabled = true;
+    btn.textContent = "清理中…";
+    try {
+      const res = await post("/api/history/clear", { scope: "cache_only" });
+      state = res.state;
+      historyDisk = res.disk;
+      await fetchHistory(true);
+    } catch (err) {
+      $("saveError").textContent = `清理缓存失败：${err.message}`;
+      renderHistory(false);
+    }
+  };
+  $("btnClearAllHistory").onclick = async () => {
+    const btn = $("btnClearAllHistory");
+    btn.disabled = true;
+    btn.textContent = "清空中…";
+    try {
+      const res = await post("/api/history/clear", { scope: "all" });
+      state = res.state;
+      historyDisk = res.disk;
+      historyItems = [];
+      historyDetailCache = {};
+      historyExpandedId = "";
+      renderHistory(false);
+    } catch (err) {
+      $("saveError").textContent = `清空历史失败：${err.message}`;
+      renderHistory(false);
+    }
+  };
+
+  document.querySelectorAll("[data-toggle-hid]").forEach((el) => {
+    el.onclick = async () => {
+      const sid = el.dataset.toggleHid;
+      if (historyExpandedId === sid) {
+        historyExpandedId = "";
+        renderHistory(false);
+        return;
+      }
+      historyExpandedId = sid;
+      renderHistory(false);
+      if (!historyDetailCache[sid]) {
+        try {
+          historyDetailCache[sid] = await api(`/api/history/${encodeURIComponent(sid)}`);
+        } catch {
+          historyDetailCache[sid] = { steps: [], summary: "" };
+        }
+        if (currentPane === "history" && historyExpandedId === sid) renderHistory(false);
+      }
+    };
+  });
+
+  document.querySelectorAll("[data-rerun-hid]").forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        await post("/api/history/rerun", { id: btn.dataset.rerunHid });
+        btn.textContent = "已发起";
+      } catch (err) {
+        $("saveError").textContent = `重跑失败：${err.message}`;
+        btn.disabled = false;
+      }
+    };
+  });
+  document.querySelectorAll("[data-resume-hid]").forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        await post("/api/history/resume", { id: btn.dataset.resumeHid });
+        btn.textContent = "已续跑";
+      } catch (err) {
+        $("saveError").textContent = `续跑失败：${err.message}`;
+        btn.disabled = false;
+      }
+    };
+  });
+  document.querySelectorAll("[data-copy-hid]").forEach((btn) => {
+    btn.onclick = () => {
+      const sid = btn.dataset.copyHid;
+      const item = items.find((x) => x.id === sid);
+      const text = historyDetailCache[sid]?.summary || item?.summary || item?.title || "";
+      copyText(text, btn);
+    };
+  });
+  document.querySelectorAll("[data-del-hid]").forEach((btn) => {
+    btn.onclick = async () => {
+      const sid = btn.dataset.delHid;
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/history/${encodeURIComponent(sid)}`, { method: "DELETE" });
+        state = res.state;
+        historyDisk = res.disk;
+        historyItems = (historyItems || []).filter((x) => x.id !== sid);
+        delete historyDetailCache[sid];
+        if (historyExpandedId === sid) historyExpandedId = "";
+        renderHistory(false);
+      } catch (err) {
+        $("saveError").textContent = `删除失败：${err.message}`;
+        btn.disabled = false;
+      }
+    };
+  });
 }
 
 // MARK: - 5. About Workspace
@@ -2135,7 +2782,7 @@ function openAccountModal(acc, isNew) {
         <div class="sub-banner">
           <div style="display:flex;align-items:center;gap:8px;min-width:0">
             <span class="dot ${cliReady ? "ready" : "off"}"></span>
-            <span class="row-sub" style="color:var(--ink)">${esc(msg)}</span>
+            <span style="font-size:12px;color:var(--ink)">${esc(msg)}</span>
           </div>
           <button class="btn btn-sm" id="btnProbeCli">重新检测</button>
         </div>`;
@@ -2144,7 +2791,7 @@ function openAccountModal(acc, isNew) {
         <div class="sub-banner">
           <div style="display:flex;align-items:center;gap:8px;min-width:0">
             <span class="dot ${tokenReady ? "ready" : "off"}"></span>
-            <span class="row-sub" style="color:var(--ink)">${tokenReady ? "已获取 OAuth 凭证" : "点击右侧通过浏览器完成 OAuth 授权"}</span>
+            <span style="font-size:12px;color:var(--ink)">${tokenReady ? "已获取 OAuth 凭证" : "点击右侧通过浏览器完成 OAuth 授权"}</span>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
             ${tokenReady ? `<button class="btn btn-sm" id="btnClearToken">清除</button>` : ""}
@@ -2305,10 +2952,13 @@ function openAccountModal(acc, isNew) {
     }
     if ($("btnOAuthLogin")) {
       $("btnOAuthLogin").onclick = async () => {
+        const btn = $("btnOAuthLogin");
+        btn.disabled = true;
+        btn.textContent = "等待授权…";
         sync();
         acc.fetched_models = fetched;
         acc.selected_models = [...selected];
-        $("accToast").textContent = "已打开浏览器，请完成授权…";
+        $("accToast").textContent = "已打开浏览器，请在浏览器完成登录授权…";
         try {
           await post("/api/accounts", acc);
           const res = await post(`/api/accounts/${encodeURIComponent(acc.id)}/login`, {});
@@ -2317,8 +2967,10 @@ function openAccountModal(acc, isNew) {
           fetched = (acc.fetched_models || []).filter((m) => m && m.toLowerCase() !== "default");
           selected = new Set((acc.selected_models || []).filter((m) => m && m.toLowerCase() !== "default"));
           draw();
-          $("accToast").textContent = fetched.length ? `登录成功，已拉取 ${fetched.length} 个上游模型！` : "登录成功！";
+          $("accToast").textContent = fetched.length ? `登录成功，已就绪 ${fetched.length} 个订阅模型！` : "登录成功！";
         } catch (err) {
+          btn.disabled = false;
+          btn.textContent = acc.access_token ? "重新登录" : "浏览器登录";
           $("accToast").textContent = `登录失败：${err.message}`;
         }
       };
@@ -2329,7 +2981,7 @@ function openAccountModal(acc, isNew) {
         $("accToast").textContent = "正在拉取上游模型…";
         try {
           const res = await post("/api/accounts/fetch", {
-            protocol: acc.protocol, base_url: acc.base_url, access_token: acc.access_token, auth_mode: acc.auth_mode,
+            kind: acc.kind, protocol: acc.protocol, base_url: acc.base_url, access_token: acc.access_token, auth_mode: acc.auth_mode,
           });
           fetched = (res.models || []).filter((m) => m && m.toLowerCase() !== "default");
           if (selected.size === 0) selected = new Set(fetched);
@@ -2378,6 +3030,7 @@ function closeModal() {
 function showPane(tab) {
   closeModal();
   currentPane = mapPane(tab);
+  if (currentPane === "history") historyItems = null;
   $("paneBody").scrollTop = 0;
   render();
 }

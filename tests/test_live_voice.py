@@ -21,10 +21,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestLiveVoiceV041(unittest.TestCase):
-    def test_version_is_0_4_1(self) -> None:
-        self.assertEqual(__version__, "0.4.1")
+    def test_version_is_0_4_2(self) -> None:
+        self.assertEqual(__version__, "0.4.2")
         pkg = (ROOT / "app" / "package.json").read_text(encoding="utf-8")
-        self.assertIn('"version": "0.4.1"', pkg)
+        self.assertIn('"version": "0.4.2"', pkg)
 
     def test_match_voice_confirm(self) -> None:
         self.assertEqual(match_voice_confirm("确认执行"), (True, False))

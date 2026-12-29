@@ -100,6 +100,7 @@
       display: inline-flex; align-items: center; gap: 5px;
       font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
       background: var(--surface-sunken); border: 0.5px solid var(--hairline-strong); color: var(--ink2);
+      white-space: nowrap; flex-shrink: 0;
     }
     .pill.accent { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
     .pill.ok { color: var(--landed); }
@@ -124,6 +125,90 @@
       -ms-overflow-style: none;
     }
     .voice-scroll-card::-webkit-scrollbar { display: none; }
+    .history-scroll {
+      max-height: 440px;
+      overflow-y: auto;
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+    }
+    .history-scroll::-webkit-scrollbar { display: none; }
+    .history-item {
+      border-bottom: 0.5px solid var(--hairline);
+      transition: background 0.12s ease;
+    }
+    .history-item:last-child { border-bottom: none; }
+    .history-item-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 14px; cursor: pointer;
+    }
+    .history-item-head:hover { background: rgba(255, 255, 255, 0.025); }
+    .history-item-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+    .history-item-title {
+      font-size: 13px; font-weight: 550; color: var(--ink);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .history-item-meta {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      font-size: 11px; color: var(--ink3);
+    }
+    .history-item-detail {
+      padding: 10px 14px 12px;
+      background: var(--surface-sunken);
+      border-top: 0.5px solid var(--hairline);
+      display: flex; flex-direction: column; gap: 9px;
+    }
+    .history-summary {
+      font-size: 12px; line-height: 1.55; color: var(--ink2);
+      white-space: pre-wrap; word-break: break-word;
+      user-select: text;
+    }
+    .history-steps {
+      display: flex; flex-direction: column; gap: 4px;
+      max-height: 180px; overflow-y: auto;
+      scrollbar-width: none; -ms-overflow-style: none;
+    }
+    .history-steps::-webkit-scrollbar { display: none; }
+    .history-step {
+      font-size: 11.5px; color: var(--ink3); font-family: var(--font-mono);
+      display: flex; gap: 7px; align-items: flex-start;
+    }
+    .history-toolbar {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .history-toolbar input { flex: 1; min-width: 160px; }
+    .storage-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+    }
+    .storage-stat {
+      background: var(--surface-sunken);
+      border: 0.5px solid var(--hairline);
+      border-radius: 9px;
+      padding: 8px 10px;
+      display: flex; flex-direction: column; gap: 2px;
+    }
+    .storage-stat-label { font-size: 11px; color: var(--ink3); }
+    .storage-stat-val { font-size: 14px; font-weight: 700; color: var(--ink); font-family: var(--font-mono); }
+    .skills-scroll {
+      max-height: 240px;
+      overflow-y: auto;
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+    }
+    .skills-scroll::-webkit-scrollbar { display: none; }
+    .mem-editor {
+      width: 100%;
+      min-height: 150px;
+      resize: vertical;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      background: var(--surface-sunken);
+      color: var(--ink);
+      border: 0.5px solid var(--hairline-strong);
+      border-radius: 9px;
+      padding: 10px 12px;
+      box-sizing: border-box;
+    }
     .row {
       display: flex; align-items: center; justify-content: space-between; gap: 14px;
       padding: 10px 14px;
@@ -262,8 +347,9 @@
         <button class="nav-item active" data-pane="models"><span class="nav-ico" data-ico="models"></span>模型与规划</button>
         <button class="nav-item" data-pane="control"><span class="nav-ico" data-ico="sliders"></span>操控与安全</button>
         <button class="nav-item" data-pane="voice"><span class="nav-ico" data-ico="microphone"></span>语音</button>
-        <button class="nav-item" data-pane="mcp"><span class="nav-ico" data-ico="terminal"></span>MCP &amp; CLI</button>
+        <button class="nav-item" data-pane="extensions"><span class="nav-ico" data-ico="extensions"></span>扩展与能力</button>
         <button class="nav-item" data-pane="system"><span class="nav-ico" data-ico="privacy"></span>权限与快捷键</button>
+        <button class="nav-item" data-pane="history"><span class="nav-ico" data-ico="history"></span>历史记录</button>
         <button class="nav-item" data-pane="about"><span class="nav-ico" data-ico="info"></span>关于</button>
       </nav>
       <div class="rail-foot">

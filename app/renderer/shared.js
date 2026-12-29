@@ -52,6 +52,12 @@ function icon(name, size = 18) {
     lock: "M5 10h14v11H5zM8 10V7a4 4 0 018 0v3",
     power: "M12 3v9M6 6a9 9 0 1012 0",
     terminal: "M4 17l6-6-6-6M12 19h8",
+    history: "M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-1v5l3 2",
+    extensions: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM17 14v6M14 17h6",
+    search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm10 17-4.35-4.35",
+    trash: "M3 6h18M8 6V4h8v2m-9 0 1 14h8l1-14M10 11v6M14 11v6",
+    play: "M6 4l14 8-14 8V4Z",
+    copy: "M8 8h11v12H8zM5 16H4V4h12v1",
   };
   return `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;
 }

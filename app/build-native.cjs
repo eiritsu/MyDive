@@ -74,10 +74,12 @@ function signMacInsideOut(application, runtimeTree, workDir) {
 
   console.log(`Signing MyDive.app inside-out (identity: ${identity}, hardened runtime)`);
 
-  // 1. Bundled Python runtime: sign all nested .so/.dylib deepest-first, then python3.12.
+  // 1. Bundled Python runtime & unpacked Node native addons: sign all nested .so/.dylib/.node deepest-first, then python3.12.
   const runtimeMachOs = walkMachOs(runtimeTree);
+  const unpackedDir = path.join(application, "Contents", "Resources", "app.asar.unpacked");
+  const unpackedMachOs = fs.existsSync(unpackedDir) ? walkMachOs(unpackedDir) : [];
   const runtimeExes = runtimeMachOs.filter((p) => path.basename(path.dirname(p)) === "bin");
-  const runtimeLibs = runtimeMachOs.filter((p) => path.basename(path.dirname(p)) !== "bin");
+  const runtimeLibs = [...runtimeMachOs.filter((p) => path.basename(path.dirname(p)) !== "bin"), ...unpackedMachOs];
   for (let i = 0; i < runtimeLibs.length; i += 64) {
     run(signer, [...baseArgs, ...runtimeLibs.slice(i, i + 64)]);
   }
@@ -143,7 +145,18 @@ async function main() {
     config.afterPack = async ({ appOutDir }) => {
       const res = path.join(appOutDir, windows ? "resources" : "MyDive.app/Contents/Resources");
       const tree = path.join(res, "runtime");
+      // Prune foreign-OS koffi native prebuilds inside unpacked node_modules before macOS signing
+      const koffiDir = path.join(res, "app.asar.unpacked", "node_modules", "koffi", "build", "koffi");
+      if (fs.existsSync(koffiDir)) {
+        const keepPrefix = windows ? "win32_x64" : "darwin_";
+        for (const ent of fs.readdirSync(koffiDir)) {
+          if (!ent.startsWith(keepPrefix)) {
+            fs.rmSync(path.join(koffiDir, ent), { recursive: true, force: true });
+          }
+        }
+      }
       fs.accessSync(path.join(tree, site, "mydive/tested_models.json"));
+      fs.accessSync(path.join(res, "app.asar.unpacked", "node_modules", "@mariozechner", "pi-coding-agent", "dist", "cli.js"));
       if (!windows) {
         signMacInsideOut(path.join(appOutDir, "MyDive.app"), tree, work);
       }

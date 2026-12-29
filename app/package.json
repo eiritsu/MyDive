@@ -1,7 +1,7 @@
 {
   "name": "mydive-desktop",
   "productName": "MyDive",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "MyDive cross-platform voice-and-screen computer-use agent (macOS & Windows)",
   "main": "main.js",
   "scripts": {
@@ -23,7 +23,12 @@
       "main.js",
       "preload.js",
       "renderer/**/*",
-      "assets/**/*"
+      "assets/**/*",
+      "node_modules/**/*",
+      "!node_modules/koffi/build/koffi/{linux_*,freebsd_*,openbsd_*,musl_*}/**"
+    ],
+    "asarUnpack": [
+      "node_modules/**"
     ],
     "mac": {
       "category": "public.app-category.productivity",
@@ -48,7 +53,9 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ]
     },
@@ -60,5 +67,8 @@
       "installerHeaderIcon": "assets/icon.ico",
       "include": "build/installer.nsh"
     }
+  },
+  "dependencies": {
+    "@mariozechner/pi-coding-agent": "^0.73.0"
   }
 }

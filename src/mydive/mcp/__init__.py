@@ -301,6 +301,18 @@ def build(bridge=None, host="127.0.0.1", port=8767, *, http=False, mode: str | N
             ]
 
         @m.tool()
+        async def mydive_search_files(
+            query: str = "",
+            kind: Literal["all", "app", "file", "folder"] = "all",
+            limit: int = 15,
+        ) -> dict:
+            """Search local applications, folders, and files using macOS Spotlight / Windows Everything / local fast index."""
+            try:
+                return await bridge.call("search_files", query=query, kind=kind, limit=limit)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        @m.tool()
         async def mydive_stop() -> dict:
             """Emergency stop the currently running MyDive task."""
             try:

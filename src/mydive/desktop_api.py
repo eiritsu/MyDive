@@ -18,8 +18,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import __version__
 from .channels import (
     PROTOCOLS,
     CustomChannel,
@@ -67,8 +68,11 @@ def settings_path() -> Path:
 
 
 def default_settings() -> dict[str, Any]:
+    from .extensions import EXTENSION_DEFAULTS
+
     return {
         **rt.DEFAULTS,
+        **EXTENSION_DEFAULTS,
         "execution_strategy": "smart",  # smart (recommended) | planner | realtime
         "provider": "DeepSeek",
         "model": "deepseek-chat",
@@ -460,16 +464,20 @@ def _laya_installed() -> bool:
 
 class DesktopRuntime:
     def __init__(self, *, emit_audio: Callable[[dict[str, Any]], None] | None = None) -> None:
+        from .history_store import SessionStore
         from .live_voice import LiveVoiceController
+        from .quick_index import QuickIndexer
 
         self.lock = threading.RLock()
+        self.history = SessionStore()
+        self.quick_index = QuickIndexer()
         self.status = "idle"
         self.status_note = ""
         self.current: dict[str, Any] | None = None
         self.active_tasks: dict[str, dict[str, Any]] = {}
         self.queued_tasks: list[tuple[dict[str, Any], str, dict[str, Any], Any]] = []
         self._controls: dict[str, dict[str, Any]] = {}
-        self.recent: list[dict[str, Any]] = []
+        self.recent: list[dict[str, Any]] = self._hydrate_recent()
         self.answer: str = ""
         self.answer_is_error = False
         self._subs: set[queue.Queue[str]] = set()
@@ -824,6 +832,7 @@ class DesktopRuntime:
             keys = set(saved_key_envs) - rt.START_KEYS.keys()
             keys.update(item["key"] for engine, item in rt.ENGINES.items() if rt.key_for(settings, engine))
             return {
+                "version": __version__,
                 "platform": sys.platform,
                 "status": self.status,
                 "status_note": self.status_note,
@@ -1092,75 +1101,115 @@ class DesktopRuntime:
             self._laya_proc = proc
         return self.laya_status()
 
-    def _history_disk_stats(self) -> dict[str, int]:
-        root = Path.home() / ".mydive"
-        files = 0
-        total_bytes = 0
-        for sub in ("runs", "screenshots", "captures"):
-            d = root / sub
-            if d.is_dir():
-                for p in d.rglob("*"):
-                    if p.is_file():
-                        files += 1
-                        try:
-                            total_bytes += p.stat().st_size
-                        except OSError:
-                            pass
-        for name in ("tasks.sqlite", "tasks.sqlite-wal", "tasks.sqlite-shm"):
-            p = root / name
-            if p.is_file():
-                files += 1
-                try:
-                    total_bytes += p.stat().st_size
-                except OSError:
-                    pass
-        return {"files": files, "bytes": total_bytes}
+    def _hydrate_recent(self) -> list[dict[str, Any]]:
+        try:
+            rows = self.history.list_sessions(limit=20)
+        except Exception:
+            return []
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            items.append(
+                {
+                    "id": r["id"],
+                    "title": r["title"],
+                    "mode": r["mode"],
+                    "route": r["route"],
+                    "source": r["source"],
+                    "state": r["status"],
+                    "failed": r["failed"],
+                    "started": r["started_at"],
+                    "ended": r["ended_at"],
+                    "duration_ms": r["duration_ms"],
+                    "steps_count": r["steps_count"],
+                    "final_summary": r["summary"],
+                    "engine": r["engine"],
+                    "model": r["model"],
+                    "workspace": r["workspace"],
+                    "artifacts": r["artifacts"],
+                    "bytes_size": r["bytes_size"],
+                    "size_label": r["size_label"],
+                    "steps": [],
+                }
+            )
+        return items
 
-    def clear_history(self) -> dict[str, Any]:
-        import shutil
-        import tempfile
+    def _history_disk_stats(self) -> dict[str, Any]:
+        try:
+            return self.history.disk_breakdown()
+        except Exception:
+            return {
+                "files": 0,
+                "bytes": 0,
+                "session_count": 0,
+                "total_bytes": 0,
+                "total_label": "0 B",
+                "sessions_bytes": 0,
+                "sessions_label": "0 B",
+                "cache_bytes": 0,
+                "cache_label": "0 B",
+                "cache_files": 0,
+            }
 
-        root = Path.home() / ".mydive"
-        removed_files = 0
-        freed_bytes = 0
+    def list_history(
+        self,
+        *,
+        q: str = "",
+        status: str = "all",
+        source: str = "all",
+        limit: int = 80,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        items = self.history.list_sessions(q=q, status=status, source=source, limit=limit, offset=offset)
+        return {"items": items, "disk": self._history_disk_stats()}
 
-        def _rm_file(p: Path) -> None:
-            nonlocal removed_files, freed_bytes
-            try:
-                sz = p.stat().st_size
-                p.unlink()
-                removed_files += 1
-                freed_bytes += sz
-            except OSError:
-                pass
+    def get_history_detail(self, session_id: str) -> dict[str, Any] | None:
+        return self.history.get_session(session_id)
 
-        for sub in ("runs", "screenshots", "captures"):
-            d = root / sub
-            if d.is_dir():
-                for p in list(d.rglob("*")):
-                    if p.is_file():
-                        _rm_file(p)
-                for p in sorted(d.rglob("*"), reverse=True):
-                    if p.is_dir():
-                        shutil.rmtree(p, ignore_errors=True)
-        for name in ("tasks.sqlite", "tasks.sqlite-wal", "tasks.sqlite-shm"):
-            p = root / name
-            if p.is_file():
-                _rm_file(p)
-        tmp = Path(tempfile.gettempdir())
-        for pattern in ("mydive_*.jpg", "mydive_*.jpeg", "mydive_*.png", "mydive_*.wav"):
-            for p in tmp.glob(pattern):
-                if p.is_file():
-                    _rm_file(p)
-
+    def delete_history_item(self, session_id: str) -> dict[str, Any]:
+        res = self.history.delete_session(session_id)
         with self.lock:
-            self.recent.clear()
-            self.session_context.clear()
-            self.last_interrupted = None
-            self.answer = ""
-            self.answer_is_error = False
+            self.recent = [r for r in self.recent if str(r.get("id")) != str(session_id)]
         self.broadcast()
-        return {"ok": True, "removed_files": removed_files, "freed_bytes": freed_bytes, "state": self.snapshot()}
+        return {**res, "disk": self._history_disk_stats(), "state": self.snapshot()}
+
+    def rerun_history_item(self, session_id: str, *, resume: bool = False) -> dict[str, Any]:
+        detail = self.history.get_session(session_id)
+        if detail is None:
+            raise ValueError(f"未找到历史会话 {session_id}")
+        title = str(detail.get("title") or "").strip()
+        if not title:
+            raise ValueError("该历史记录没有可执行的任务内容。")
+        mode = str(detail.get("mode") or "drive")
+        if resume:
+            steps = [str(s.get("text") or "").strip() for s in (detail.get("steps") or []) if str(s.get("text") or "").strip()][-6:]
+            steps_line = f"\n上次已执行步骤：{' -> '.join(steps)}" if steps else ""
+            summary_line = f"\n上次结果摘要：{str(detail.get('summary') or '')[:300]}" if detail.get("summary") else ""
+            prompt = (
+                f"继续此前会话（{session_id}）的任务：{title}{steps_line}{summary_line}\n"
+                "请观察当前状态并继续完成剩余目标，不要重复已经生效的步骤。"
+            )
+            return self.start_task(prompt, mode=mode)
+        return self.start_task(title, mode=mode)
+
+    def clear_history(self, scope: str = "all") -> dict[str, Any]:
+        res = self.history.clear(scope=scope)
+        if res.get("scope") != "cache_only":
+            with self.lock:
+                self.recent.clear()
+                self.session_context.clear()
+                self.last_interrupted = None
+                self.answer = ""
+                self.answer_is_error = False
+        self.broadcast()
+        return {
+            "ok": True,
+            "scope": res.get("scope", "all"),
+            "removed_files": res.get("removed_files", 0),
+            "freed_bytes": res.get("freed_bytes", 0),
+            "freed_label": res.get("freed_label", "0 B"),
+            "disk": self._history_disk_stats(),
+            "state": self.snapshot(),
+        }
 
     def reset_session(self) -> dict[str, Any]:
         with self.lock:
@@ -1232,6 +1281,7 @@ class DesktopRuntime:
                 {"name": "mydive_execute", "desc": "接收自然语言任务，由 MyDive 自主执行并返回结果"},
                 {"name": "mydive_wait", "desc": "继续等待长任务完成（避免 60s MCP 超时，不中断任务）"},
                 {"name": "mydive_observe", "desc": "250ms 轻量截屏与前台控件状态（不调 LLM）"},
+                {"name": "mydive_search_files", "desc": "调用本机 Spotlight / Everything 快速检索应用与文件"},
                 {"name": "mydive_stop", "desc": "紧急中止正在运行的任务"},
                 {"name": "mydive_reset_session", "desc": "清空当前多轮会话上下文"},
             ]
@@ -1540,6 +1590,12 @@ class DesktopRuntime:
         import base64
 
         settings = load_settings()
+        if op == "search_files":
+            return self.quick_index.search(
+                str(args.get("query") or ""),
+                kind=str(args.get("kind") or "all"),
+                limit=int(args.get("limit") or 15),
+            )
         if op == "observe":
             import io
             import subprocess
@@ -1736,6 +1792,7 @@ class DesktopRuntime:
                 summary = summary or "任务已执行完成。"
             out: dict[str, Any] = {
                 "task_id": tid,
+                "session_id": tid,
                 "mode": task["mode"],
                 "status": status,
                 "ok": ok,
@@ -1803,6 +1860,7 @@ class DesktopRuntime:
                         clean_steps = [s for s in raw_steps if not s.startswith(("turn ", "gate:", "interrupted:", "posted:"))][-12:]
                         return {
                             "task_id": tid,
+                            "session_id": tid,
                             "status": "in_progress",
                             "ok": True,
                             "running": True,
@@ -1835,6 +1893,7 @@ class DesktopRuntime:
                         clean_steps = [s for s in raw_steps if not s.startswith(("turn ", "gate:", "interrupted:", "posted:"))][-12:]
                         return {
                             "task_id": tid,
+                            "session_id": tid,
                             "status": "in_progress",
                             "ok": True,
                             "running": True,
@@ -2267,17 +2326,26 @@ class DesktopRuntime:
                 run_mode = "guide"
             if run_mode not in ("guide", *LIVE_MODES):
                 raise ValueError("未知的任务模式。")
+            from .agent_runners import classify_work_intent
+
+            work_intent = classify_work_intent(prompt, settings)
             live = run_mode in LIVE_MODES
-            if live and settings.get("drive_consent") is not True:
-                raise ValueError("Drive 和 Background 都会操作真实键鼠，请先在设置中授权。")
+            if work_intent == "desktop":
+                if live and settings.get("drive_consent") is not True:
+                    raise ValueError("Drive 和 Background 都会操作真实键鼠，请先在设置中授权。")
             spec = resolve_spec(settings["provider"], settings["model"])
             task_source = source if source in ("desktop", "voice", "mcp") else ("mcp" if delegated else "desktop")
-            route, engine = _resolve_execution_route(
-                settings, spec, prompt, run_mode, task_source, force_planner=force_planner
-            )
-            if route == "realtime" and engine:
-                rt.validate({**settings, "realtime_enabled": True}, require_key=True)
-            _preflight(live)
+            if work_intent == "coding":
+                route, engine = "coding_runner", str(settings.get("coding_runner") or "pi")
+            elif work_intent == "image":
+                route, engine = "image_router", str(settings.get("image_route_mode") or "smart")
+            else:
+                route, engine = _resolve_execution_route(
+                    settings, spec, prompt, run_mode, task_source, force_planner=force_planner
+                )
+                if route == "realtime" and engine:
+                    rt.validate({**settings, "realtime_enabled": True}, require_key=True)
+                _preflight(live)
             task = {
                 "context_engine": f"live:{engine}" if (route == "realtime" and engine) else settings["provider"],
                 "route": route,
@@ -2295,8 +2363,12 @@ class DesktopRuntime:
                 "notes": [],
                 "steps": [],
             }
-            has_drive = any(t["mode"] == "drive" for t in self.active_tasks.values())
-            if (run_mode == "drive" and has_drive) or len(self.active_tasks) >= MAX_CONCURRENT:
+            is_gui_drive = work_intent == "desktop" and run_mode == "drive"
+            has_gui_drive = any(
+                t.get("route") not in ("coding_runner", "image_router") and t["mode"] == "drive"
+                for t in self.active_tasks.values()
+            )
+            if (is_gui_drive and has_gui_drive) or len(self.active_tasks) >= MAX_CONCURRENT:
                 task["state"] = "queued"
                 self.queued_tasks.append((task, spec, settings, reply))
                 self._sync_primary_locked()
@@ -2398,6 +2470,11 @@ class DesktopRuntime:
                 self.last_interrupted = None
             task["final_summary"] = summary
             task["failed"] = failed
+            if load_settings().get("memory_enabled", True):
+                try:
+                    self.history.record_task_finish(task, summary, failed)
+                except Exception:
+                    pass
             self.answer = summary
             self.answer_is_error = failed
             self._drain_queue_locked()
@@ -2436,10 +2513,42 @@ class DesktopRuntime:
                     reply.put_nowait(("", True, len(self.session_context)))
                 return
             try:
-                options = {"closing": closing} if task.get("route") in ("joint", "realtime") else {}
-                summary, failed = await self._execute_brain(
-                    task, spec, task["mode"] in LIVE_MODES, settings, **options
-                )
+                if task.get("route") == "coding_runner":
+                    from .agent_runners import run_coding_task
+
+                    res = await asyncio.to_thread(
+                        run_coding_task,
+                        task["title"],
+                        settings,
+                        session_id=tid,
+                        on_step=lambda msg: self._append_step(task, msg),
+                        cancel_event=ctrl["cancel"] if ctrl else None,
+                    )
+                    task["runner"] = res.get("runner") or "pi"
+                    task["workspace"] = res.get("workspace") or ""
+                    if res.get("model"):
+                        task["planner_model"] = res["model"]
+                    summary = str(res.get("summary") or "已完成编程任务。")
+                    failed = not bool(res.get("ok", False))
+                elif task.get("route") == "image_router":
+                    from .agent_runners import run_image_task
+
+                    res = await asyncio.to_thread(
+                        run_image_task,
+                        task["title"],
+                        settings,
+                        on_step=lambda msg: self._append_step(task, msg),
+                    )
+                    task["runner"] = res.get("engine") or "image"
+                    if res.get("artifacts"):
+                        task["artifacts"] = list(res["artifacts"])
+                    summary = str(res.get("summary") or "已完成图片任务。")
+                    failed = not bool(res.get("ok", False))
+                else:
+                    options = {"closing": closing} if task.get("route") in ("joint", "realtime") else {}
+                    summary, failed = await self._execute_brain(
+                        task, spec, task["mode"] in LIVE_MODES, settings, **options
+                    )
             except asyncio.CancelledError:
                 summary, failed = "任务已取消", True
             except Exception as exc:
@@ -3319,6 +3428,52 @@ def make_handler(runtime: DesktopRuntime):
 
                 self._send_json(200, asyncio.run(cdp_status()))
                 return
+            if path == "/api/history":
+                qs = parse_qs(urlsplit(self.path).query)
+                q = (qs.get("q") or [""])[0]
+                st = (qs.get("status") or ["all"])[0]
+                src = (qs.get("source") or ["all"])[0]
+                try:
+                    limit = int((qs.get("limit") or ["80"])[0])
+                except ValueError:
+                    limit = 80
+                try:
+                    offset = int((qs.get("offset") or ["0"])[0])
+                except ValueError:
+                    offset = 0
+                self._send_json(200, runtime.list_history(q=q, status=st, source=src, limit=limit, offset=offset))
+                return
+            if path.startswith("/api/history/"):
+                sid = unquote(path[len("/api/history/") :]).strip()
+                detail = runtime.get_history_detail(sid)
+                if detail is None:
+                    self._send_json(404, {"error": "not found"})
+                else:
+                    self._send_json(200, detail)
+                return
+            if path == "/api/quick/search":
+                qs = parse_qs(urlsplit(self.path).query)
+                q = (qs.get("q") or [""])[0]
+                kind = (qs.get("kind") or ["all"])[0]
+                try:
+                    limit = int((qs.get("limit") or ["20"])[0])
+                except ValueError:
+                    limit = 20
+                self._send_json(200, runtime.quick_index.search(q, kind=kind, limit=limit))
+                return
+            if path == "/api/quick/status":
+                self._send_json(200, runtime.quick_index.status())
+                return
+            if path == "/api/extensions/status":
+                from .extensions import detect_extensions
+
+                self._send_json(200, detect_extensions(load_settings()))
+                return
+            if path == "/api/extensions/memory":
+                from .extensions import memory_path, read_memory
+
+                self._send_json(200, {"path": str(memory_path()), "content": read_memory()})
+                return
             if path == "/api/events":
                 with runtime.lock:
                     initial = json.dumps(runtime.snapshot(), ensure_ascii=False)
@@ -3415,7 +3570,60 @@ def make_handler(runtime: DesktopRuntime):
                     self._send_json(200, res)
                     return
                 if path == "/api/history/clear":
-                    self._send_json(200, runtime.clear_history())
+                    scope = str(body.get("scope") or "all")
+                    self._send_json(200, runtime.clear_history(scope=scope))
+                    return
+                if path == "/api/history/delete":
+                    sid = str(body.get("id") or "").strip()
+                    self._send_json(200, runtime.delete_history_item(sid))
+                    return
+                if path == "/api/history/rerun":
+                    sid = str(body.get("id") or "").strip()
+                    task = runtime.rerun_history_item(sid, resume=False)
+                    self._send_json(200, {"task": task})
+                    return
+                if path == "/api/history/resume":
+                    sid = str(body.get("id") or "").strip()
+                    task = runtime.rerun_history_item(sid, resume=True)
+                    self._send_json(200, {"task": task})
+                    return
+                if path == "/api/quick/launch":
+                    self._send_json(200, runtime.quick_index.launch_item(str(body.get("path") or "")))
+                    return
+                if path == "/api/quick/reveal":
+                    self._send_json(200, runtime.quick_index.reveal_item(str(body.get("path") or "")))
+                    return
+                if path == "/api/quick/reindex":
+                    self._send_json(200, runtime.quick_index.reindex_files())
+                    return
+                if path == "/api/extensions/memory":
+                    from .extensions import write_memory
+
+                    self._send_json(200, write_memory(str(body.get("content") or "")))
+                    return
+                if path == "/api/extensions/run-coding":
+                    from .agent_runners import run_coding_task
+
+                    res = run_coding_task(
+                        str(body.get("prompt") or ""),
+                        load_settings(),
+                        workspace=str(body.get("workspace") or ""),
+                        project_name=str(body.get("project_name") or ""),
+                        runner=str(body.get("runner") or ""),
+                    )
+                    self._send_json(200, res)
+                    return
+                if path == "/api/extensions/image":
+                    from .agent_runners import run_image_task
+
+                    res = run_image_task(
+                        str(body.get("prompt") or ""),
+                        load_settings(),
+                        input_paths=list(body.get("input_paths") or []),
+                        mode=str(body.get("mode") or ""),
+                        output_dir=str(body.get("output_dir") or ""),
+                    )
+                    self._send_json(200, res)
                     return
                 if path == "/api/session/reset":
                     self._send_json(200, {"ok": True, "state": runtime.reset_session()})
@@ -3628,12 +3836,19 @@ def make_handler(runtime: DesktopRuntime):
                     self._send_json(200, {"account": asdict(saved), "state": runtime.snapshot()})
                     return
                 if path == "/api/accounts/fetch":
-                    models = fetch_upstream_models(
-                        str(body.get("protocol") or "openai-chat"),
-                        str(body.get("base_url") or ""),
-                        str(body.get("access_token") or ""),
-                        use_bearer=bool(body.get("auth_mode", "oauth") != "cli"),
-                    )
+                    from .subscriptions import decode_chatgpt_account_id, fetch_codex_subscription_models
+
+                    acc_kind = str(body.get("kind") or "").strip().lower()
+                    tok = str(body.get("access_token") or "").strip()
+                    if (acc_kind == "codex" or "chatgpt.com/backend-api" in str(body.get("base_url") or "")) and decode_chatgpt_account_id(tok):
+                        models = fetch_codex_subscription_models(tok)
+                    else:
+                        models = fetch_upstream_models(
+                            str(body.get("protocol") or "openai-chat"),
+                            str(body.get("base_url") or ""),
+                            tok,
+                            use_bearer=bool(body.get("auth_mode", "oauth") != "cli"),
+                        )
                     self._send_json(200, {"models": models})
                     return
                 if path.startswith("/api/accounts/") and path.endswith("/login"):
@@ -3659,6 +3874,10 @@ def make_handler(runtime: DesktopRuntime):
                 ok = remove_account(aid)
                 runtime.broadcast()
                 self._send_json(200, {"removed": ok, "state": runtime.snapshot()})
+                return
+            if path.startswith("/api/history/"):
+                sid = unquote(path[len("/api/history/") :]).strip()
+                self._send_json(200, runtime.delete_history_item(sid))
                 return
             self._send_json(404, {"error": "not found"})
 

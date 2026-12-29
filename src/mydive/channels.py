@@ -248,6 +248,7 @@ def build_provider_for_protocol(
     use_bearer: bool = False,
     vendor: str = "channel",
     reasoning_effort: str = "",
+    extra_headers: dict[str, str] | None = None,
 ):
     """Instantiate the matching streaming provider for one of the 4 supported protocols."""
     proto = protocol.strip().lower()
@@ -260,6 +261,7 @@ def build_provider_for_protocol(
             base_url=base_url,
             vendor=vendor,
             reasoning_effort=reasoning_effort,
+            extra_headers=extra_headers,
         )
     if proto == "google":
         from .providers.gemini import GeminiProvider

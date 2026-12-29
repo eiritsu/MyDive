@@ -11,6 +11,14 @@ let liveCallActive = false, liveCallStarting = false, liveUsePipe = true;
 let mediaStream = null, audioCtx = null, audioProc = null, livePcmPending = [];
 let playCtx = null, playNextTime = 0, playSources = new Set();
 let lastAudioLevel = 0;
+let quickOpen = false;
+let quickKind = "all";
+let quickItems = [];
+let quickEngine = "";
+let quickSelectedIdx = 0;
+let quickSearchTimer = null;
+let quickReqSeq = 0;
+let attachedPaths = [];
 
 function resizeInput() {
   input.style.height = "auto";
@@ -30,7 +38,7 @@ function syncPinnedState() {
     state?.current
   );
   const liveOn = isLiveVoiceOn();
-  const pinned = Boolean(liveOn || recording || transcribing || state?.pending_confirm || hasTasks);
+  const pinned = Boolean(liveOn || recording || transcribing || quickOpen || state?.pending_confirm || hasTasks);
   window.mydive.setPopoverPinned?.(pinned);
   document.body.classList.toggle("voice-active", Boolean(liveOn || recording || transcribing));
   const phase = state?.live_voice?.phase || "";
@@ -110,15 +118,195 @@ function notice(text = "", tab) {
 }
 
 function syncRun() {
-  const hasText = Boolean(input.value.trim());
+  const hasText = Boolean(input.value.trim()) || attachedPaths.length > 0;
   const liveOn = isLiveVoiceOn();
-  $("btnRun").hidden = !hasText;
-  $("btnVoice").hidden = hasText;
+  $("btnRun").hidden = quickOpen || !hasText;
+  $("btnVoice").hidden = !quickOpen && hasText;
   $("btnRun").disabled = pending || transcribing || !connected || !hasText;
   $("btnVoice").disabled = pending || liveCallStarting || !connected;
   $("btnVoice").classList.toggle("recording", liveOn || recording);
   $("btnVoice").innerHTML = icon("microphone", 13);
   $("btnVoice").title = liveOn ? "点击挂断实时语音" : "点击开启实时语音操控";
+  if ($("btnQuick")) {
+    $("btnQuick").innerHTML = icon("search", 13);
+    $("btnQuick").classList.toggle("active", quickOpen);
+    $("btnQuick").disabled = !connected;
+  }
+}
+
+function renderAttachBar() {
+  const bar = $("attachBar");
+  if (!bar) return;
+  if (!attachedPaths.length) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  bar.hidden = false;
+  bar.innerHTML = attachedPaths.map((p, idx) => {
+    const base = String(p).split(/[\\/]/).pop() || p;
+    return `<span class="attach-chip" title="${esc(p)}"><span>@${esc(base)}</span><button type="button" data-rm-attach="${idx}" aria-label="移除引用">×</button></span>`;
+  }).join("");
+  bar.querySelectorAll("[data-rm-attach]").forEach((btn) => {
+    btn.onclick = () => {
+      attachedPaths.splice(Number(btn.dataset.rmAttach), 1);
+      renderAttachBar();
+      syncRun();
+    };
+  });
+}
+
+function attachPath(pathStr) {
+  const p = String(pathStr || "").trim();
+  if (!p) return;
+  if (!attachedPaths.includes(p)) attachedPaths.push(p);
+  renderAttachBar();
+  closeQuickSearch(true);
+  input.value = "";
+  resizeInput();
+  syncRun();
+  input.focus();
+}
+
+function renderQuickPanel() {
+  const panel = $("quickPanel");
+  if (!panel) return;
+  if (!quickOpen) {
+    panel.hidden = true;
+    panel.innerHTML = "";
+    document.body.classList.toggle("quick-open", false);
+    return;
+  }
+  panel.hidden = false;
+  document.body.classList.toggle("quick-open", true);
+  const kindLabels = { app: "应用", folder: "目录", file: "文件" };
+  const listHtml = !quickItems.length
+    ? `<div class="quick-empty">未找到匹配的应用或文件</div>`
+    : quickItems.map((it, idx) => `
+      <div class="quick-row${idx === quickSelectedIdx ? " selected" : ""}" data-q-idx="${idx}">
+        <span class="quick-badge kind-${esc(it.kind)}">${esc(kindLabels[it.kind] || "项")}</span>
+        <div class="quick-row-main">
+          <div class="quick-row-name">${esc(it.name)}</div>
+          <div class="quick-row-sub">${esc(it.subtitle || it.path)}</div>
+        </div>
+        <div class="quick-row-ops">
+          <button type="button" class="quick-op" data-q-attach="${idx}" title="引用到 AI 输入框（Tab）">+ 引用</button>
+          <button type="button" class="quick-op" data-q-reveal="${idx}" title="在访达/资源管理器显示（⌘/Ctrl+Enter）">定位</button>
+        </div>
+      </div>`).join("");
+
+  panel.innerHTML = `
+    <div class="quick-head">
+      <div class="quick-tabs">
+        ${[["all", "全部"], ["app", "应用"], ["file", "文件"]].map(([k, lbl]) => `<button type="button" class="quick-tab${quickKind === k ? " active" : ""}" data-q-kind="${k}">${lbl}</button>`).join("")}
+      </div>
+      <span class="quick-meta">${esc(quickEngine || "快速检索")} · Enter 打开 · Tab 引用</span>
+    </div>
+    <div class="quick-list">${listHtml}</div>
+  `;
+
+  panel.querySelectorAll("[data-q-kind]").forEach((btn) => {
+    btn.onclick = () => {
+      quickKind = btn.dataset.qKind;
+      quickSelectedIdx = 0;
+      fetchQuickResults();
+    };
+  });
+  panel.querySelectorAll("[data-q-attach]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const it = quickItems[Number(btn.dataset.qAttach)];
+      if (it) attachPath(it.path);
+    };
+  });
+  panel.querySelectorAll("[data-q-reveal]").forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const it = quickItems[Number(btn.dataset.qReveal)];
+      if (!it) return;
+      try {
+        await post("/api/quick/reveal", { path: it.path });
+        closeQuickSearch(false);
+        window.mydive.hidePopover();
+      } catch (err) {
+        notice(`定位失败：${err.message}`);
+      }
+    };
+  });
+  panel.querySelectorAll("[data-q-idx]").forEach((row) => {
+    row.onmouseenter = () => {
+      quickSelectedIdx = Number(row.dataset.qIdx);
+      panel.querySelectorAll(".quick-row").forEach((el, i) => el.classList.toggle("selected", i === quickSelectedIdx));
+    };
+    row.onclick = () => {
+      const it = quickItems[Number(row.dataset.qIdx)];
+      if (it) launchQuickItem(it);
+    };
+  });
+}
+
+async function fetchQuickResults() {
+  if (!quickOpen || !connected) return;
+  const seq = ++quickReqSeq;
+  const qs = new URLSearchParams({
+    q: input.value.trim(),
+    kind: quickKind,
+    limit: "18",
+  });
+  try {
+    const res = await api(`/api/quick/search?${qs.toString()}`);
+    if (seq !== quickReqSeq || !quickOpen) return;
+    quickItems = res.items || [];
+    quickEngine = res.engine || "";
+    if (quickSelectedIdx >= quickItems.length) quickSelectedIdx = 0;
+    renderQuickPanel();
+  } catch {
+    if (seq !== quickReqSeq || !quickOpen) return;
+    quickItems = [];
+    renderQuickPanel();
+  }
+}
+
+async function launchQuickItem(item) {
+  try {
+    await post("/api/quick/launch", { path: item.path });
+    input.value = "";
+    resizeInput();
+    closeQuickSearch(false);
+    window.mydive.hidePopover();
+  } catch (err) {
+    notice(`打开失败：${err.message}`);
+  }
+}
+
+function openQuickSearch() {
+  if (!connected) return;
+  quickOpen = true;
+  quickSelectedIdx = 0;
+  clearTimeout(finishedHideTimer);
+  input.placeholder = "搜索本机应用、文件夹或文件…（Enter 打开 · Tab 引用）";
+  syncPinnedState();
+  syncRun();
+  renderQuickPanel();
+  input.focus();
+  fetchQuickResults();
+}
+
+function closeQuickSearch(keepFocus = true) {
+  if (!quickOpen) return;
+  quickOpen = false;
+  quickItems = [];
+  clearTimeout(quickSearchTimer);
+  input.placeholder = "通过键入使用 MyDive";
+  renderQuickPanel();
+  syncPinnedState();
+  syncRun();
+  if (keepFocus) input.focus();
+}
+
+function toggleQuickSearch() {
+  if (quickOpen) closeQuickSearch(true);
+  else openQuickSearch();
 }
 
 function floatTo16kInt16(floatSamples, inRate) {
@@ -556,8 +744,15 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
 }
 
 async function runTask() {
-  let text = input.value.trim();
-  if (!text || pending || transcribing || !connected) return;
+  let rawText = input.value.trim();
+  if ((!rawText && !attachedPaths.length) || pending || transcribing || !connected) return;
+  if (quickOpen) closeQuickSearch(false);
+  let text = rawText;
+  const refs = [...attachedPaths];
+  if (refs.length) {
+    const refBlock = `[本地参考路径]\n${refs.map((p) => `- ${p}`).join("\n")}`;
+    text = text ? `${refBlock}\n\n${text}` : `请查看并处理以下本地路径：\n${refBlock}`;
+  }
   const { provider, mode } = state.settings;
   const model = state.builtin_providers.find((p) => p.id === provider);
   if (model?.key_env && !state.saved_key_envs.includes(model.key_env)) {
@@ -579,7 +774,9 @@ async function runTask() {
     delete input.dataset.fromVoice;
     if (mode === "drive") input.blur();
     await post("/api/task/run", { text, mode, source: src });
-    if (input.value.trim() === text) input.value = "";
+    if (input.value.trim() === rawText) input.value = "";
+    attachedPaths = [];
+    renderAttachBar();
   } catch (error) {
     if (mode === "drive") window.mydive.showPopover();
     notice(error.message, error.message.includes("权限") ? "privacy" : null);
@@ -611,6 +808,7 @@ metaReady.then(({ bridgeURL, platform }) => {
   if (platform === "win32") document.body.classList.add("platform-win");
   $("btnRun").onclick = runTask;
   $("btnVoice").onclick = toggleVoice;
+  if ($("btnQuick")) $("btnQuick").onclick = toggleQuickSearch;
   if ($("btnOrb")) $("btnOrb").onclick = () => window.mydive.openSettings("models");
   $("root").addEventListener("mouseenter", () => {
     hoverRoot = true;
@@ -659,7 +857,16 @@ metaReady.then(({ bridgeURL, platform }) => {
     stopBtn.classList.add("stopping");
     stop(stopBtn.dataset.stopId || "");
   });
-  input.addEventListener("input", () => { delete input.dataset.fromVoice; delete input.dataset.optimizedText; resizeInput(); syncRun(); });
+  input.addEventListener("input", () => {
+    delete input.dataset.fromVoice;
+    delete input.dataset.optimizedText;
+    resizeInput();
+    syncRun();
+    if (quickOpen) {
+      clearTimeout(quickSearchTimer);
+      quickSearchTimer = setTimeout(fetchQuickResults, 80);
+    }
+  });
   input.addEventListener("focus", () => {
     clearTimeout(finishedHideTimer);
     if (state.status !== "working") window.mydive.activatePopover?.();
@@ -676,6 +883,49 @@ metaReady.then(({ bridgeURL, platform }) => {
   });
   input.addEventListener("compositionend", () => { resizeInput(); syncRun(); });
   input.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      toggleQuickSearch();
+      return;
+    }
+    if (quickOpen && !e.isComposing && e.keyCode !== 229) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (quickItems.length) {
+          quickSelectedIdx = (quickSelectedIdx + 1) % quickItems.length;
+          renderQuickPanel();
+        }
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (quickItems.length) {
+          quickSelectedIdx = (quickSelectedIdx - 1 + quickItems.length) % quickItems.length;
+          renderQuickPanel();
+        }
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const it = quickItems[quickSelectedIdx];
+        if (it) attachPath(it.path);
+        return;
+      }
+      if (e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter") {
+        e.preventDefault();
+        const it = quickItems[quickSelectedIdx];
+        if (!it) return;
+        if (e.metaKey || e.ctrlKey) {
+          post("/api/quick/reveal", { path: it.path }).then(() => {
+            closeQuickSearch(false);
+            window.mydive.hidePopover();
+          }).catch((err) => notice(`定位失败：${err.message}`));
+        } else {
+          launchQuickItem(it);
+        }
+        return;
+      }
+    }
     if ((e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter")
         && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
@@ -685,6 +935,10 @@ metaReady.then(({ bridgeURL, platform }) => {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !e.isComposing) {
+      if (quickOpen) {
+        closeQuickSearch(true);
+        return;
+      }
       window.speechSynthesis?.cancel();
       if (isLiveVoiceOn()) stopLiveVoice();
       else if (state?.current) stop();

@@ -18,9 +18,12 @@
             <img src="../assets/logo.svg" alt="" width="20" height="20" />
           </button>
           <textarea id="askInput" rows="1" placeholder="通过键入使用 MyDive" aria-label="任务指令"></textarea>
+          <button id="btnQuick" class="quick-circle" type="button" title="快速检索应用与文件（⌘K / Ctrl+K）" aria-label="快速检索应用与文件"></button>
           <button id="btnVoice" class="mic-circle" type="button" title="点击语音输入" aria-label="语音输入"></button>
           <button class="send-btn" disabled hidden id="btnRun" type="button" title="发送（Enter）" aria-label="发送指令"></button>
         </div>
+        <div id="attachBar" class="attach-bar" hidden></div>
+        <div id="quickPanel" class="quick-panel" hidden></div>
         <div id="activityArea" aria-live="polite"></div>
         <div id="notice" role="alert" class="error" hidden><span id="noticeText"></span> <button id="resolve" type="button"></button></div>
       </div>

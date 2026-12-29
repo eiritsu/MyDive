@@ -704,3 +704,218 @@ body.live-speaking .siri-glow,
 body.live-speaking .siri-rim {
   animation-duration: 1.8s;
 }
+
+/* v0.4.2 Siri Capsule Quick Search & @path Chips */
+.quick-circle {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  border: 0.5px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(235, 238, 246, 0.78);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.quick-circle:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.quick-circle.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #7dd3fc;
+}
+
+.attach-bar {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  padding: 0 10px 6px;
+}
+
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.16);
+  border: 0.5px solid rgba(56, 189, 248, 0.35);
+}
+
+.attach-chip button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 1px;
+  opacity: 0.8;
+}
+
+.attach-chip button:hover {
+  opacity: 1;
+}
+
+.quick-panel {
+  position: relative;
+  z-index: 1;
+  border-top: 0.5px solid rgba(255, 255, 255, 0.10);
+  padding: 6px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quick-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.quick-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.quick-tab {
+  border: 0.5px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(235, 238, 246, 0.72);
+  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.quick-tab.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.48);
+  color: #e0f2fe;
+}
+
+.quick-meta {
+  font-size: 10px;
+  color: rgba(203, 213, 225, 0.55);
+  white-space: nowrap;
+}
+
+.quick-list {
+  max-height: 230px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.quick-list::-webkit-scrollbar {
+  display: none;
+}
+
+.quick-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+
+.quick-row.selected,
+.quick-row:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.quick-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.10);
+  color: #cbd5e1;
+}
+
+.quick-badge.kind-app {
+  background: rgba(56, 189, 248, 0.20);
+  color: #7dd3fc;
+}
+
+.quick-badge.kind-folder {
+  background: rgba(250, 204, 21, 0.18);
+  color: #fde047;
+}
+
+.quick-row-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.quick-row-name {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: #f8fafc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-row-sub {
+  font-size: 10.5px;
+  color: rgba(203, 213, 225, 0.56);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+
+.quick-row-ops {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.quick-op {
+  border: 0.5px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(241, 245, 249, 0.82);
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.quick-op:hover {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: rgba(56, 189, 248, 0.50);
+  color: #ffffff;
+}
+
+.quick-empty {
+  padding: 16px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: rgba(203, 213, 225, 0.55);
+}

@@ -248,6 +248,10 @@ _APP_ALIASES_WIN: dict[str, str] = {
     "vs code": "Visual Studio Code",
 }
 _DOMAIN_RE = re.compile(r"^(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?)$", re.I)
+_T2S_TRANS = str.maketrans(
+    "打開關關閉啟動切換點點擊標籤頁頁後退進滾滾動頂壓縮確認幫煩給這個鍵盤復複貼撤銷選備忘錄設置腦圖書瀏覽器檔案夾發訊號網際網路飛書釘釘終端計算機",
+    "打开关关闭启动切换点点击标签页页后退进滚滚动顶压缩确认帮烦给这个键盘复复贴撤销选备忘录设置脑图书浏览器档案夹发讯号网际网路飞书钉钉终端计算机",
+)
 
 
 def match_direct_voice_command(
@@ -261,7 +265,7 @@ def match_direct_voice_command(
     Returns a descriptor dict (`kind`: `'act'` | `'browser'`, `lines`/`args`, `reply`, `needs_ocr`)
     or `None` when the utterance should go through the full AI planner.
     """
-    raw = (text or "").strip().strip("。！？!?,.，、 ")
+    raw = (text or "").translate(_T2S_TRANS).strip().strip("。！？!?,.，、 ")
     if not raw or len(raw) > 36:
         return None
     if _DIRECT_COMPOUND_RE.search(raw):

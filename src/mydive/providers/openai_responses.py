@@ -39,6 +39,7 @@ class OpenAIResponses:
         base_url="https://api.openai.com/v1",
         vendor="openai",
         reasoning_effort: str = "",
+        extra_headers: dict[str, str] | None = None,
     ):
         self.model = model
         self.name = f"{vendor}:{model}"
@@ -46,6 +47,7 @@ class OpenAIResponses:
         self.base_url = base_url.rstrip("/")
         self.vendor = vendor
         self.reasoning_effort = reasoning_effort.strip().lower()
+        self.extra_headers = dict(extra_headers or {})
 
     async def stream(self, messages: list[Message], *, images=(), tools=(), max_tokens: int | None = None):
         from ..model_meta import get_provider_metadata, supports_reasoning
@@ -55,13 +57,25 @@ class OpenAIResponses:
         eff_max = max_tokens
         if eff_max is not None and meta is not None and meta.max_output_tokens > 0:
             eff_max = min(int(eff_max), meta.max_output_tokens)
-        body: dict = {
-            "model": self.model,
-            "input": inputs(messages, images),
-            "stream": True,
-            "store": False,
-        }
-        if eff_max is not None and eff_max > 0:
+        is_codex_backend = "chatgpt.com/backend-api" in self.base_url
+        if is_codex_backend:
+            sys_parts = [str(m.content) for m in messages if m.role == "system" and m.content]
+            non_sys = [m for m in messages if m.role != "system"]
+            body: dict = {
+                "model": self.model,
+                "instructions": "\n\n".join(sys_parts) or "You are a helpful assistant.",
+                "input": inputs(non_sys, images),
+                "stream": True,
+                "store": False,
+            }
+        else:
+            body = {
+                "model": self.model,
+                "input": inputs(messages, images),
+                "stream": True,
+                "store": False,
+            }
+        if eff_max is not None and eff_max > 0 and not is_codex_backend:
             body["max_output_tokens"] = int(eff_max)
         if supports_reasoning(self) and self.reasoning_effort in ("none", "minimal", "low", "medium", "high"):
             body["reasoning"] = {"effort": self.reasoning_effort}
@@ -69,6 +83,8 @@ class OpenAIResponses:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
         key = self.api_key or (os.environ.get("OPENAI_API_KEY") if self.vendor == "openai" else None)
         headers = {"Authorization": f"Bearer {key}"} if key else {}
+        if self.extra_headers:
+            headers.update(self.extra_headers)
         async with httpx.AsyncClient(timeout=60, trust_env=True) as client:
             retried = False
             while True:
