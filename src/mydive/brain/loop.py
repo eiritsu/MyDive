@@ -2782,13 +2782,44 @@ class Brain:
             elif act == "close" and rest:
                 bargs["tab_id"] = rest[0]
             res = await run_browser_op(bargs)
-            if act == "read" and isinstance(res, dict) and res.get("ok") and res.get("text"):
+            if act == "read" and isinstance(res, dict) and res.get("ok") and res.get("text") and not res.get("needs_human_action"):
                 title = str(res.get("title") or "").strip()
                 url = str(res.get("url") or "").strip()
                 txt = str(res.get("text") or "").strip()
                 self._browser_reads.append(f"[{title}]({url})\n{txt}"[:3600])
         timing.dispatched_t = self.clock.now()
         timing.extra["verdict"] = "allow"
+        if isinstance(res, dict) and res.get("needs_human_action"):
+            hv = res.get("human_verification") or {}
+            prov = str(hv.get("provider") or "安全验证")
+            hv_url = str(hv.get("url") or res.get("url") or raw_arg)[:200]
+            hv_reason = str(hv.get("reason") or "页面要求手动完成人机验证")
+            self.print(f"检测到 {prov} 人机验证页，已自动暂停，请在浏览器中手动完成后继续")
+            confirm = getattr(self.gate, "confirm", None)
+            if confirm is not None:
+                verdict = Verdict("confirm", reason=f"HUMAN_VERIFY:{prov}|{hv_url}|{hv_reason}")
+                continued = await confirm(cmd, verdict)
+                if continued:
+                    self.print("已收到验证完成确认，继续读取页面")
+                    self.confirmed.append(f"{cmd.as_written} -> human verified")
+                    self.feedback.append(
+                        f"Human verification ({prov}) on {hv_url} was manually completed by the user. "
+                        "Re-read the page (`browser \"read\"`) and continue the user's task. "
+                        "Never attempt to automate or bypass any security challenge."
+                    )
+                else:
+                    self.confirmed.append(f"{cmd.as_written} -> paused (human verification cancelled)")
+                    self.killswitch.stop(f"遇到 {prov} 人机验证，任务已暂停取消")
+            else:
+                self.confirmed.append(f"{cmd.as_written} -> blocked ({prov} human verification)")
+                self.feedback.append(
+                    f"BLOCKED by {prov} human verification on {hv_url}. "
+                    "Do NOT retry or attempt to click/solve the challenge; finish immediately with `done` "
+                    "asking the user to complete the verification manually in the browser."
+                )
+                self.killswitch.stop(f"检测到 {prov} 人机验证，请在浏览器手动完成验证后再重试")
+            self._finish_timing(timing)
+            return
         brief = _json.dumps(res, ensure_ascii=False)
         if len(brief) > 4200:
             brief = brief[:4200] + "…"

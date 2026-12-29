@@ -243,17 +243,19 @@ class QuickIndexer:
                         except OSError:
                             pass
         elif sys.platform == "win32":
-            roots = []
+            start_roots = []
             for env_name in ("ProgramData", "APPDATA"):
                 val = os.environ.get(env_name)
                 if val:
-                    roots.append(Path(val) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
-            roots.append(Path.home() / "Desktop")
-            for root in roots:
+                    start_roots.append((Path(val) / "Microsoft" / "Windows" / "Start Menu" / "Programs", True))
+            # Desktop shortcuts are top-level only — never recursively walk nested Desktop project dirs.
+            start_roots.append((Path.home() / "Desktop", False))
+            for root, recursive in start_roots:
                 if not root.is_dir():
                     continue
                 try:
-                    for p in root.rglob("*.lnk"):
+                    it = root.rglob("*.lnk") if recursive else root.glob("*.lnk")
+                    for p in it:
                         low_name = p.stem.lower()
                         if any(skip in low_name for skip in ("uninstall", "卸载", "readme", "help", "manual")):
                             continue

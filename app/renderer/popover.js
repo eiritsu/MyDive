@@ -639,15 +639,22 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
   }
   if (pending_confirm) {
     const rem = Math.max(0, Math.ceil((pending_confirm.expires_at || 0) - Date.now() / 1000));
+    const isHumanVerify = pending_confirm.kind === "human_verification";
+    const titleTxt = isHumanVerify
+      ? `需要手动完成${pending_confirm.provider ? ` ${pending_confirm.provider}` : ""}人机验证`
+      : "高危操作确认";
+    const hintTxt = isHumanVerify
+      ? `${pending_confirm.reason || "检测到安全验证页"}，MyDive 已自动暂停。请在浏览器中手动完成验证后再点继续。`
+      : `请核对当前窗口/联系人是否正确（${pending_confirm.reason}）`;
     blocks.push(`
       <div class="confirm-box">
-        <div class="toolbar"><span class="dot hold"></span><span style="color:var(--hold)">高危操作确认</span><span class="spacer"></span><span class="mono subtle" id="confirmTimer">${rem}s</span></div>
+        <div class="toolbar"><span class="dot hold"></span><span style="color:var(--hold)">${esc(titleTxt)}</span><span class="spacer"></span><span class="mono subtle" id="confirmTimer">${rem}s</span></div>
         <div class="confirm-cmd">${esc(pending_confirm.command)}</div>
-        <div class="subtle">请核对当前窗口/联系人是否正确（${esc(pending_confirm.reason)}）</div>
+        <div class="subtle">${esc(hintTxt)}</div>
         <div class="confirm-actions">
-          <button id="btnConfirmDeny" class="btn btn-sm btn-danger">取消此步</button>
-          <button id="btnConfirmSkip" class="btn btn-sm">本次不再询问</button>
-          <button id="btnConfirmAllow" class="btn btn-sm btn-primary">确认执行</button>
+          <button id="btnConfirmDeny" class="btn btn-sm btn-danger">${isHumanVerify ? "取消任务" : "取消此步"}</button>
+          ${isHumanVerify ? "" : `<button id="btnConfirmSkip" class="btn btn-sm">本次不再询问</button>`}
+          <button id="btnConfirmAllow" class="btn btn-sm btn-primary">${isHumanVerify ? "已完成验证，继续" : "确认执行"}</button>
         </div>
       </div>`);
   }
@@ -712,9 +719,9 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
         if (allow) { allow.textContent = "重试确认"; allow.title = String(err?.message || err); }
       }
     };
-    $("btnConfirmAllow").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: true });
-    $("btnConfirmSkip").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: true, skip_rest: true });
-    $("btnConfirmDeny").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: false });
+    if ($("btnConfirmAllow")) $("btnConfirmAllow").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: true });
+    if ($("btnConfirmSkip")) $("btnConfirmSkip").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: true, skip_rest: true });
+    if ($("btnConfirmDeny")) $("btnConfirmDeny").onclick = () => resolveConfirmClick({ id: pending_confirm.id, allow: false });
     confirmTick = setInterval(() => {
       const el = $("confirmTimer");
       if (!el) return clearInterval(confirmTick);

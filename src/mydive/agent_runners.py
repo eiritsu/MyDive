@@ -252,7 +252,7 @@ def resolve_project_workspace(prompt: str, settings: dict[str, Any], *, explicit
 
 
 def _has_windows_file_handler(suffix: str) -> bool:
-    """Return True if Windows has an executable registered to open `suffix` (prevents 'Open With' popup)."""
+    """Return True if Windows has a Win32 exe or UWP app registered to open `suffix` (prevents 'Open With' popup)."""
     if sys.platform != "win32" or not suffix:
         return True
     try:
@@ -260,18 +260,23 @@ def _has_windows_file_handler(suffix: str) -> bool:
 
         ASSOCF_NOTRUNCATE = 0x20
         ASSOCSTR_EXECUTABLE = 2
-        buf = ctypes.create_unicode_buffer(512)
-        size = ctypes.c_uint32(len(buf))
-        hr = ctypes.windll.shlwapi.AssocQueryStringW(  # type: ignore[attr-defined]
-            ASSOCF_NOTRUNCATE,
-            ASSOCSTR_EXECUTABLE,
-            suffix,
-            "open",
-            buf,
-            ctypes.byref(size),
-        )
-        exe = buf.value.strip()
-        return hr == 0 and bool(exe) and "openwith.exe" not in exe.lower()
+        ASSOCSTR_APPID = 17
+        shlwapi = ctypes.windll.shlwapi  # type: ignore[attr-defined]
+        for query_type in (ASSOCSTR_EXECUTABLE, ASSOCSTR_APPID):
+            buf = ctypes.create_unicode_buffer(512)
+            size = ctypes.c_uint32(len(buf))
+            hr = shlwapi.AssocQueryStringW(
+                ASSOCF_NOTRUNCATE,
+                query_type,
+                suffix,
+                "open",
+                buf,
+                ctypes.byref(size),
+            )
+            val = buf.value.strip()
+            if hr == 0 and val and "openwith" not in val.lower():
+                return True
+        return False
     except Exception:
         return False
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -218,8 +219,109 @@ _READ_JS = r"""(() => {
     if (tag === "input" || tag === "textarea") item.type = el.type || tag;
     els.push(item);
   }
-  return JSON.stringify({ url: location.href, title: document.title, text: txt, elements: els });
+  let challengeWidget = "";
+  if (document.querySelector('.cf-turnstile, iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile.cloudflare.com"], input[name="cf-turnstile-response"]')) {
+    challengeWidget = "Cloudflare Turnstile";
+  } else if (document.querySelector('.g-recaptcha, iframe[src*="google.com/recaptcha"], iframe[src*="recaptcha.net"]')) {
+    challengeWidget = "reCAPTCHA";
+  } else if (document.querySelector('.h-captcha, iframe[src*="hcaptcha.com"]')) {
+    challengeWidget = "hCaptcha";
+  } else if (document.querySelector('.geetest_holder, .geetest_captcha, iframe[src*="geetest"]')) {
+    challengeWidget = "Geetest";
+  }
+  return JSON.stringify({ url: location.href, title: document.title, text: txt, elements: els, challenge_widget: challengeWidget });
 })()"""
+
+
+_CF_TITLE_RE = re.compile(
+    r"(?:^just a moment\.{0,3}$|^attention required!\s*\|\s*cloudflare|^checking your browser|^请稍候[.。…]*$|^one more step$|^ddos-guard$|^security check$|^human verification$)",
+    re.I,
+)
+_CHALLENGE_URL_RE = re.compile(
+    r"(?:/cdn-cgi/challenge-platform|challenges\.cloudflare\.com|__cf_chl_|turnstile\.cloudflare\.com|google\.com/recaptcha|hcaptcha\.com|captcha\.geetest)",
+    re.I,
+)
+_CF_BODY_RE = re.compile(
+    r"(?:verify you are human|checking if the site connection is secure|performing security verification|enable javascript and cookies to continue|确认您是真人|验证您是真人|请完成以下操作.{0,12}真人|ray id:\s*[0-9a-f]{8,})",
+    re.I,
+)
+_GENERIC_CAPTCHA_BODY_RE = re.compile(
+    r"(?:verify that you are not a robot|i'?m not a robot|请完成安全验证|请拖动滑块完成拼图|人机身份验证|安全验证中|行为验证|access denied.{0,80}reference\s*#)",
+    re.I | re.S,
+)
+
+
+def detect_human_verification(
+    *,
+    title: str = "",
+    url: str = "",
+    text: str = "",
+    html_snippet: str = "",
+    challenge_widget: str = "",
+    status_code: int = 0,
+    headers: dict[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Read-only detector for Cloudflare / CAPTCHA / anti-bot interstitial pages.
+
+    Returns a descriptor dict when human intervention is required so the agent can
+    pause immediately and hand off to the user in a visible browser window.
+    """
+    t = (title or "").strip()
+    u = (url or "").strip()
+    body = (text or "").strip()
+    raw = (html_snippet or "")[:12000]
+    widget = (challenge_widget or "").strip()
+    hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+
+    if hdrs.get("cf-mitigated", "").lower() == "challenge":
+        return {
+            "provider": "Cloudflare",
+            "reason": "检测到 Cloudflare 安全验证响应（cf-mitigated: challenge）",
+            "url": u,
+            "title": t,
+        }
+    if widget:
+        prov = "Cloudflare" if "cloudflare" in widget.lower() else widget
+        return {
+            "provider": prov,
+            "reason": f"页面包含 {widget} 人机验证组件",
+            "url": u,
+            "title": t,
+        }
+    if u and _CHALLENGE_URL_RE.search(u):
+        prov = "Cloudflare" if ("cf_" in u.lower() or "cloudflare" in u.lower() or "cdn-cgi" in u.lower()) else "人机验证"
+        return {
+            "provider": prov,
+            "reason": f"当前页面已跳转至 {prov} 安全验证页",
+            "url": u,
+            "title": t,
+        }
+    if t and _CF_TITLE_RE.search(t):
+        prov = "Cloudflare" if ("cloudflare" in t.lower() or "just a moment" in t.lower() or "请稍候" in t) else "人机验证"
+        return {
+            "provider": prov,
+            "reason": f"页面标题显示正在进行安全检查（{t[:60]}）",
+            "url": u,
+            "title": t,
+        }
+    # For body/HTML text markers, require short interstitial or 403/503 status to avoid false positives on articles.
+    short_page = len(body) < 2500 or status_code in (403, 429, 503)
+    combined = f"{body[:2500]}\n{raw}"
+    if short_page and _CF_BODY_RE.search(combined):
+        return {
+            "provider": "Cloudflare",
+            "reason": "检测到 Cloudflare 真人验证提示",
+            "url": u,
+            "title": t,
+        }
+    if short_page and _GENERIC_CAPTCHA_BODY_RE.search(combined):
+        return {
+            "provider": "人机验证",
+            "reason": "检测到站点安全验证 / 验证码拦截页",
+            "url": u,
+            "title": t,
+        }
+    return None
 
 
 def _click_js(selector: str, text: str) -> str:
@@ -901,6 +1003,7 @@ def _win_pipe_action_sync(action: str, args: dict[str, Any], prefer_bin: str) ->
             "title": str(data.get("title") or tab["title"]),
             "text": text,
             "elements": data.get("elements") or [],
+            "challenge_widget": str(data.get("challenge_widget") or ""),
         }
     if action == "click":
         res = pipe.tab_call(
@@ -1123,6 +1226,7 @@ async def _firefox_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
                 "title": str(data.get("title") or ""),
                 "text": text,
                 "elements": data.get("elements") or [],
+                "challenge_widget": str(data.get("challenge_widget") or ""),
             }
         return {"browser_kind": "firefox", "tab_id": str(chosen_idx), **(data if isinstance(data, dict) else {"ok": False})}
 
@@ -1785,7 +1889,18 @@ async def browser_dispatch(args: dict[str, Any]) -> dict[str, Any]:
     target = await _pick_auto_browser(args)
     bring_front = action in _FOREGROUND_ACTIONS and not bool(args.get("background", False))
     res = await _browser_dispatch_inner(action, target, args)
-    if bring_front and isinstance(res, dict) and res.get("ok"):
+    if isinstance(res, dict):
+        challenge = detect_human_verification(
+            title=str(res.get("title") or ""),
+            url=str(res.get("url") or ""),
+            text=str(res.get("text") or ""),
+            challenge_widget=str(res.get("challenge_widget") or ""),
+        )
+        if challenge:
+            res["needs_human_action"] = True
+            res["human_verification"] = challenge
+            bring_front = True
+    if bring_front and isinstance(res, dict) and (res.get("ok") or res.get("needs_human_action")):
         await asyncio.to_thread(_activate_browser_window, target)
     return res
 
@@ -1923,6 +2038,7 @@ async def _browser_dispatch_inner(action: str, target: str, args: dict[str, Any]
             "title": str(data.get("title") or tab["title"]),
             "text": text,
             "elements": data.get("elements") or [],
+            "challenge_widget": str(data.get("challenge_widget") or ""),
         }
     if action == "click":
         res = await _cdp_call(

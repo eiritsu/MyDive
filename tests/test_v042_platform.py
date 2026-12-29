@@ -296,6 +296,41 @@ class TestV042PostRunOpener(unittest.TestCase):
                     self.assertIsNone(ar.open_in_ide(proj_dir, {"coding_ide": "auto", "coding_auto_open_ide": True}))
                     self.assertIsNone(ar.open_in_ide(proj_dir, {"coding_ide": "vscode", "coding_auto_open_ide": True}))
 
+    def test_human_verification_detection_and_auto_pause_wiring(self) -> None:
+        from mydive.browser_cdp import detect_human_verification
+
+        # Positive detections (Cloudflare, Turnstile widget, URL, response header, Chinese CAPTCHA)
+        cf_title = detect_human_verification(title="Just a moment...", url="https://example.com/")
+        self.assertIsNotNone(cf_title)
+        assert cf_title is not None
+        self.assertEqual(cf_title["provider"], "Cloudflare")
+
+        cf_hdr = detect_human_verification(url="https://example.com/", status_code=403, headers={"cf-mitigated": "challenge"})
+        self.assertIsNotNone(cf_hdr)
+        assert cf_hdr is not None
+        self.assertEqual(cf_hdr["provider"], "Cloudflare")
+
+        cf_widget = detect_human_verification(url="https://example.com/", challenge_widget="Cloudflare Turnstile")
+        self.assertIsNotNone(cf_widget)
+
+        cn_body = detect_human_verification(title="安全检查", url="https://example.com/login", text="请完成以下操作，验证您是真人")
+        self.assertIsNotNone(cn_body)
+
+        # Normal long article mentioning Cloudflare must NOT false-trigger
+        long_article = "这是一篇关于 Cloudflare 防护原理的技术博客。" + ("正常正文内容。" * 600) + "Verify you are human 示例。"
+        self.assertIsNone(detect_human_verification(title="Cloudflare 原理解析 - 技术博客", url="https://blog.example.com/cf", text=long_article))
+
+        # Verify loop, desktop_api, and popover UI wiring
+        loop_src = (ROOT / "src" / "mydive" / "brain" / "loop.py").read_text(encoding="utf-8")
+        api_src = (ROOT / "src" / "mydive" / "desktop_api.py").read_text(encoding="utf-8")
+        pop_js = (ROOT / "app" / "renderer" / "popover.js").read_text(encoding="utf-8")
+        qi_src = (ROOT / "src" / "mydive" / "quick_index.py").read_text(encoding="utf-8")
+        self.assertIn("HUMAN_VERIFY:", loop_src)
+        self.assertIn("needs_human_action", loop_src)
+        self.assertIn("human_verification", api_src)
+        self.assertIn("已完成验证，继续", pop_js)
+        self.assertIn("root.glob(\"*.lnk\")", qi_src)
+
 
 class TestV042Phase3ExtensionsAndPi(unittest.TestCase):
     def test_embedded_pi_sdk_detected_and_models_sync(self) -> None:

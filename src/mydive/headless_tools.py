@@ -41,10 +41,37 @@ def _fetch_sync(url: str, max_chars: int = 3500, timeout: float = 10.0) -> dict[
             "Accept": "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.8",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read(512 * 1024).decode("utf-8", errors="ignore")
-        final_url = resp.geturl()
-        ctype = resp.headers.get("Content-Type", "")
+    import urllib.error
+
+    status_code = 200
+    resp_headers: dict[str, str] = {}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status_code = int(getattr(resp, "status", 200) or 200)
+            resp_headers = dict(resp.headers.items())
+            raw = resp.read(512 * 1024).decode("utf-8", errors="ignore")
+            final_url = resp.geturl()
+            ctype = resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as exc:
+        status_code = int(exc.code or 0)
+        resp_headers = dict(exc.headers.items()) if exc.headers else {}
+        raw = exc.read(64 * 1024).decode("utf-8", errors="ignore") if exc.fp else ""
+        final_url = exc.geturl() or target
+        challenge = cdp.detect_human_verification(
+            url=final_url,
+            html_snippet=raw,
+            status_code=status_code,
+            headers=resp_headers,
+        )
+        if challenge:
+            return {
+                "ok": False,
+                "url": final_url,
+                "needs_human_action": True,
+                "human_verification": challenge,
+                "error": f"检测到 {challenge['provider']} 人机验证拦截（HTTP {status_code}），已停止自动请求，请在浏览器中手动完成验证。",
+            }
+        raise
     title = ""
     if "html" in ctype.lower() or "<html" in raw[:400].lower():
         m = _TITLE.search(raw)
@@ -57,6 +84,23 @@ def _fetch_sync(url: str, max_chars: int = 3500, timeout: float = 10.0) -> dict[
         text = raw
     text = _SPACES.sub(" ", text)
     text = _BLANKS.sub("\n\n", text).strip()
+    challenge = cdp.detect_human_verification(
+        title=title,
+        url=final_url,
+        text=text,
+        html_snippet=raw,
+        status_code=status_code,
+        headers=resp_headers,
+    )
+    if challenge:
+        return {
+            "ok": False,
+            "url": final_url,
+            "title": title,
+            "needs_human_action": True,
+            "human_verification": challenge,
+            "error": f"检测到 {challenge['provider']} 人机验证页，已停止自动抓取，请在可见浏览器中手动完成验证。",
+        }
     if len(text) > max_chars:
         text = text[:max_chars] + "…"
     return {"ok": True, "url": final_url, "title": title, "text": text}

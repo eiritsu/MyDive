@@ -2924,27 +2924,50 @@ class DesktopRuntime:
                 if captured_target:
                     last_confirm_target = captured_target
                 target_focus = captured_target or last_confirm_target
+                raw_reason = str(getattr(verdict, "reason", "") or "高风险操作")
+                is_human_verify = raw_reason.startswith("HUMAN_VERIFY:")
+                eff_timeout = 300.0 if is_human_verify else timeout_s
+                if is_human_verify:
+                    parts = raw_reason[len("HUMAN_VERIFY:") :].split("|", 2)
+                    hv_prov = parts[0] if len(parts) > 0 and parts[0] else "安全验证"
+                    hv_url = parts[1] if len(parts) > 1 and parts[1] else describe_command(cmd)
+                    hv_detail = parts[2] if len(parts) > 2 and parts[2] else "请在浏览器中手动完成验证后点击继续"
+                    confirm_cmd_label = hv_url
+                    confirm_reason = hv_detail
+                    confirm_kind = "human_verification"
+                    confirm_provider = hv_prov
+                else:
+                    confirm_cmd_label = describe_command(cmd)
+                    confirm_reason = raw_reason
+                    confirm_kind = "risky_action"
+                    confirm_provider = ""
                 with self.lock:
                     c = self._controls.get(tid)
                     if c is None or c["cancel"].is_set() or self.active_tasks.get(tid) is not task:
                         return False
-                    if c.get("skip_confirm"):
+                    if not is_human_verify and c.get("skip_confirm"):
                         return True
                     self._confirm_event = ev
                     self._confirm_allow = False
                     self.pending_confirm = {
                         "id": cid,
                         "task_id": tid,
-                        "command": describe_command(cmd),
-                        "reason": str(getattr(verdict, "reason", "") or "高风险操作"),
-                        "expires_at": time.time() + timeout_s,
-                        "timeout_s": timeout_s,
+                        "kind": confirm_kind,
+                        "provider": confirm_provider,
+                        "command": confirm_cmd_label,
+                        "reason": confirm_reason,
+                        "expires_at": time.time() + eff_timeout,
+                        "timeout_s": eff_timeout,
                     }
                     self.status = "confirm"
-                    self.status_note = f"等待确认：{describe_command(cmd)}"
+                    self.status_note = (
+                        f"等待手动完成 {confirm_provider} 人机验证"
+                        if is_human_verify
+                        else f"等待确认：{confirm_cmd_label}"
+                    )
                     registered = True
                 self.broadcast()
-                await asyncio.to_thread(ev.wait, timeout_s)
+                await asyncio.to_thread(ev.wait, eff_timeout)
                 with self.lock:
                     c = self._controls.get(tid)
                     allowed = bool(self._confirm_allow) and c is not None and not c["cancel"].is_set()
