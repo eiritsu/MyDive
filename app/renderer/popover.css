@@ -791,6 +791,7 @@ body.live-speaking .siri-rim {
   display: flex;
   align-items: center;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .quick-tab {
@@ -798,9 +799,16 @@ body.live-speaking .siri-rim {
   background: rgba(255, 255, 255, 0.05);
   color: rgba(235, 238, 246, 0.72);
   font-size: 10.5px;
-  padding: 2px 8px;
+  line-height: 1;
+  height: 22px;
+  padding: 0 9px;
   border-radius: 999px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .quick-tab.active {
@@ -813,6 +821,9 @@ body.live-speaking .siri-rim {
   font-size: 10px;
   color: rgba(203, 213, 225, 0.55);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .quick-list {

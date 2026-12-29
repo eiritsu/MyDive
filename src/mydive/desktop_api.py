@@ -2526,6 +2526,8 @@ class DesktopRuntime:
                     )
                     task["runner"] = res.get("runner") or "pi"
                     task["workspace"] = res.get("workspace") or ""
+                    if res.get("artifacts"):
+                        task["artifacts"] = list(res["artifacts"])
                     if res.get("model"):
                         task["planner_model"] = res["model"]
                     summary = str(res.get("summary") or "已完成编程任务。")

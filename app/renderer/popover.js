@@ -200,7 +200,7 @@ function renderQuickPanel() {
       <div class="quick-tabs">
         ${[["all", "全部"], ["app", "应用"], ["file", "文件"]].map(([k, lbl]) => `<button type="button" class="quick-tab${quickKind === k ? " active" : ""}" data-q-kind="${k}">${lbl}</button>`).join("")}
       </div>
-      <span class="quick-meta">${esc(quickEngine || "快速检索")} · Enter 打开 · Tab 引用</span>
+      <span class="quick-meta">Enter 打开 · Tab 引用</span>
     </div>
     <div class="quick-list">${listHtml}</div>
   `;
@@ -284,7 +284,7 @@ function openQuickSearch() {
   quickOpen = true;
   quickSelectedIdx = 0;
   clearTimeout(finishedHideTimer);
-  input.placeholder = "搜索本机应用、文件夹或文件…（Enter 打开 · Tab 引用）";
+  input.placeholder = "搜索应用或文件…";
   syncPinnedState();
   syncRun();
   renderQuickPanel();

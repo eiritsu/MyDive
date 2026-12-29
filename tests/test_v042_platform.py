@@ -154,7 +154,147 @@ class TestV042Phase2QuickIndex(unittest.TestCase):
         self.assertIn('id="attachBar"', html)
         self.assertIn("/api/quick/search", js)
         self.assertIn("/api/quick/launch", js)
+        self.assertIn("搜索应用或文件…", js)
         self.assertIn(".quick-list::-webkit-scrollbar", css)
+        self.assertIn("white-space: nowrap", css)
+
+
+class TestV042PostRunOpener(unittest.TestCase):
+    def test_workspace_resolution_and_post_run_routing(self) -> None:
+        from unittest.mock import patch
+        from mydive import agent_runners as ar
+
+        with tempfile.TemporaryDirectory(prefix="mydive_post_") as td:
+            fake_home = Path(td)
+            fake_desktop = fake_home / "Desktop"
+            fake_desktop.mkdir()
+
+            with patch.object(Path, "home", return_value=fake_home):
+                # 1. Word doc prompt must NOT create a folder named `report.docx` or `mydive-project-*`
+                ws_doc = ar.resolve_project_workspace("在桌面生成一个名为 report.docx 的 Word 文档", {})
+                self.assertEqual(ws_doc.resolve(), fake_desktop.resolve())
+                self.assertFalse((fake_desktop / "report.docx").exists())
+                self.assertEqual(list(fake_desktop.iterdir()), [])
+
+                # 2. Subfolder + doc filename must resolve to subfolder, not filename
+                ws_sub = ar.resolve_project_workspace("在桌面 win_test_demo 目录生成一个名为 report.docx 的 Word 文档", {})
+                self.assertEqual(ws_sub.resolve(), (fake_desktop / "win_test_demo").resolve())
+
+                # 3. Code task creating a subfolder on Desktop -> opens the actual result folder, NOT Desktop
+                before = ar._snapshot_workspace(fake_desktop)
+                started = time.time() - 1.0
+                proj_dir = fake_desktop / "测试目录"
+                proj_dir.mkdir()
+                py_file = proj_dir / "test.py"
+                py_file.write_text("print('hi')\n", encoding="utf-8")
+
+                with patch.object(ar, "open_in_ide", return_value="vscode") as m_ide, patch.object(
+                    ar, "open_with_default_app", return_value=True
+                ) as m_def:
+                    post = ar._open_post_run_result(
+                        "在桌面创建一个测试目录，创建一个测试py文件",
+                        fake_desktop,
+                        before,
+                        started,
+                        [py_file],
+                        f"已创建 {py_file}",
+                        {},
+                    )
+                    m_def.assert_not_called()
+                    m_ide.assert_called_once()
+                    opened_path = m_ide.call_args.args[0]
+                    self.assertEqual(opened_path.resolve(), proj_dir.resolve())
+                    self.assertEqual(Path(post["workspace"]).resolve(), proj_dir.resolve())
+                    self.assertEqual(post["opened_ide"], "vscode")
+
+                # 4. Word doc task producing helper .py + report.docx -> opens report.docx with OS default app, NEVER IDE
+                doc_before = ar._snapshot_workspace(ws_sub)
+                helper_py = ws_sub / "make_report.py"
+                docx_file = ws_sub / "report.docx"
+                helper_py.write_text("# gen\n", encoding="utf-8")
+                docx_file.write_bytes(b"PK\x03\x04fake")
+
+                with patch.object(ar, "open_in_ide", return_value="vscode") as m_ide, patch.object(
+                    ar, "open_with_default_app", return_value=True
+                ) as m_def:
+                    post_doc = ar._open_post_run_result(
+                        "在桌面 win_test_demo 目录生成一个名为 report.docx 的 Word 文档",
+                        ws_sub,
+                        doc_before,
+                        started,
+                        [helper_py, docx_file],
+                        f"已生成 {docx_file}",
+                        {},
+                    )
+                    m_ide.assert_not_called()
+                    m_def.assert_called_once()
+                    self.assertEqual(m_def.call_args.args[0].resolve(), docx_file.resolve())
+                    self.assertEqual(post_doc["opened_app"], "default")
+                    self.assertEqual(post_doc["opened_ide"], "")
+                    self.assertIn(str(docx_file), post_doc["artifacts"])
+
+                # 4b. Excel / PPT / PDF / Markdown / TXT / Standalone Image -> all open with OS default app, NEVER IDE
+                for fname, prompt_txt in (
+                    ("budget.xlsx", "在桌面 win_test_demo 目录生成一个名为 budget.xlsx 的 Excel 表格"),
+                    ("deck.pptx", "在桌面 win_test_demo 目录制作一份名为 deck.pptx 的 PPT 演示文稿"),
+                    ("spec.pdf", "在桌面 win_test_demo 目录生成一份名为 spec.pdf 的 PDF 报告"),
+                    ("weekly.md", "在桌面 win_test_demo 目录写一份名为 weekly.md 的项目周报文档"),
+                    ("notes.txt", "在桌面 win_test_demo 目录生成一个名为 notes.txt 的文本文件"),
+                    ("poster.png", "在桌面 win_test_demo 目录生成一张海报图 poster.png"),
+                ):
+                    self.assertEqual(ar.classify_work_intent(prompt_txt), "image" if fname.endswith(".png") else "coding")
+                    f_before = ar._snapshot_workspace(ws_sub)
+                    target_f = ws_sub / fname
+                    target_f.write_bytes(b"sample-data")
+                    with patch.object(ar, "open_in_ide", return_value="vscode") as m_ide, patch.object(
+                        ar, "open_with_default_app", return_value=True
+                    ) as m_def:
+                        post_other = ar._open_post_run_result(
+                            prompt_txt,
+                            ws_sub,
+                            f_before,
+                            started,
+                            [target_f],
+                            f"已生成 {target_f}",
+                            {},
+                        )
+                        m_ide.assert_not_called()
+                        m_def.assert_called_once()
+                        self.assertEqual(m_def.call_args.args[0].resolve(), target_f.resolve())
+                        self.assertEqual(post_other["opened_app"], "default")
+                        self.assertEqual(post_other["opened_ide"], "")
+
+                # 4c. Image router (`run_image_task`) opens edited image with OS default app (never IDE)
+                from PIL import Image
+
+                src_img = ws_sub / "origin.png"
+                Image.new("RGB", (120, 80), color=(20, 120, 220)).save(src_img)
+                with patch.object(ar, "open_in_ide", return_value="vscode") as m_ide, patch.object(
+                    ar, "open_with_default_app", return_value=True
+                ) as m_def:
+                    img_res = ar.run_image_task(
+                        f"把这张图片缩小一半并转为灰度转成 jpg\n[本地参考路径]\n- {src_img}",
+                        {},
+                        output_dir=str(ws_sub),
+                    )
+                    self.assertTrue(img_res["ok"])
+                    self.assertEqual(Path(img_res["output_path"]).suffix.lower(), ".jpg")
+                    self.assertEqual(img_res.get("opened_app"), "default")
+                    m_ide.assert_not_called()
+                    m_def.assert_called_once()
+                    self.assertEqual(m_def.call_args.args[0].resolve(), Path(img_res["output_path"]).resolve())
+
+                # 5. Missing VS Code / Cursor must silently skip without raising
+                with patch.object(
+                    ar,
+                    "detect_ides",
+                    return_value={
+                        "vscode": {"installed": False, "cli": "", "app": ""},
+                        "cursor": {"installed": False, "cli": "", "app": ""},
+                    },
+                ):
+                    self.assertIsNone(ar.open_in_ide(proj_dir, {"coding_ide": "auto", "coding_auto_open_ide": True}))
+                    self.assertIsNone(ar.open_in_ide(proj_dir, {"coding_ide": "vscode", "coding_auto_open_ide": True}))
 
 
 class TestV042Phase3ExtensionsAndPi(unittest.TestCase):
@@ -183,6 +323,9 @@ class TestV042Phase3ExtensionsAndPi(unittest.TestCase):
 
         self.assertEqual(classify_work_intent("帮我在桌面开发一个贪吃蛇网页小游戏"), "coding")
         self.assertEqual(classify_work_intent("在桌面创建一个测试目录，创建一个测试py文件"), "coding")
+        self.assertEqual(classify_work_intent("在桌面生成一个 report.docx Word 文档"), "coding")
+        self.assertEqual(classify_work_intent("在桌面 win_test_demo 目录生成一个名为 report.docx 的 Word 文档"), "coding")
+        self.assertEqual(classify_work_intent("用 pi 在桌面目录生成报告"), "coding")
         self.assertEqual(classify_work_intent("用 Pi 帮我写一个 Python 爬虫脚本"), "coding")
         self.assertEqual(classify_work_intent("生成一张赛博朋克猫咪壁纸"), "image")
         self.assertEqual(classify_work_intent("把这张图片缩小一半并转为灰度"), "image")
@@ -192,7 +335,7 @@ class TestV042Phase3ExtensionsAndPi(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="mydive_img_") as td:
             src = Path(td) / "sample.png"
             Image.new("RGB", (200, 100), color=(30, 144, 255)).save(src)
-            res = run_image_task("把这张图片缩小一半并转为灰度转成 jpg", {}, input_paths=[str(src)], output_dir=td)
+            res = run_image_task("把这张图片缩小一半并转为灰度转成 jpg", {"coding_auto_open_ide": False}, input_paths=[str(src)], output_dir=td)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["engine"], "pillow")
             out_p = Path(res["output_path"])
