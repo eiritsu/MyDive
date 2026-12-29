@@ -84,6 +84,12 @@ class UserYieldGate:
     def is_yielding(self, *, now: float | None = None) -> bool:
         return self.remaining_s(now=now) > 0.0
 
+    def reset(self) -> None:
+        with self._lock:
+            self._yielding = False
+            self._resume_at = 0.0
+            self._needs_fresh_frame = False
+
     @property
     def needs_fresh_frame(self) -> bool:
         with self._lock:

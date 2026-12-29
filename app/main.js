@@ -3,6 +3,7 @@ const { execFile, spawn } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
+const os = require("os");
 const path = require("path");
 
 const BRIDGE_PORT = Number(process.env.MYDIVE_BRIDGE_PORT || 8766);
@@ -264,13 +265,50 @@ async function startBridge() {
       env.MYDIVE_CAPTURE_URL = capUrl;
       env.MYDIVE_CAPTURE_TOKEN = captureToken;
     }
+    if (!env.HTTPS_PROXY && !env.https_proxy && !env.ALL_PROXY && !env.all_proxy) {
+      try {
+        const proxyStr = await session.defaultSession.resolveProxy("https://api.openai.com");
+        const first = String(proxyStr || "").split(";")[0].trim();
+        let proxyUrl = "";
+        if (/^HTTPS\s+/i.test(first)) proxyUrl = `https://${first.replace(/^HTTPS\s+/i, "").trim()}`;
+        else if (/^PROXY\s+/i.test(first)) proxyUrl = `http://${first.replace(/^PROXY\s+/i, "").trim()}`;
+        else if (/^SOCKS5?\s+/i.test(first)) proxyUrl = `socks5h://${first.replace(/^SOCKS5?\s+/i, "").trim()}`;
+        if (proxyUrl) {
+          env.HTTPS_PROXY = proxyUrl;
+          env.HTTP_PROXY = proxyUrl;
+        }
+      } catch {}
+    }
+    env.MYDIVE_AUDIO_PIPE = "1";
     const args = bundled ? ["-I", "-B", "-X", "utf8"] : [];
     args.push("-u", "-m", "mydive.cli", "desktop-bridge", "--port", String(BRIDGE_PORT));
     const child = spawn(exe, args, {
       cwd: bundled ? path.dirname(exe) : app.getPath("home"), env,
-      stdio: ["ignore", "ignore", "pipe"], windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
     });
     bridgeProc = child;
+    let liveOutBuf = "";
+    if (child.stdin) child.stdin.on("error", () => {});
+    if (child.stdout) {
+      child.stdout.on("data", (chunk) => {
+        liveOutBuf += chunk.toString("utf8");
+        let idx;
+        while ((idx = liveOutBuf.indexOf("\n")) !== -1) {
+          const line = liveOutBuf.slice(0, idx).replace(/\r$/, "");
+          liveOutBuf = liveOutBuf.slice(idx + 1);
+          if (line.startsWith("__MYDIVE_LIVE__")) {
+            try {
+              const msg = JSON.parse(line.slice(15));
+              if (popoverWin && !popoverWin.isDestroyed()) {
+                popoverWin.webContents.send("live-audio-out", msg);
+              }
+            } catch {}
+          } else if (!bundled && line) {
+            process.stdout.write(`${line}\n`);
+          }
+        }
+      });
+    }
     child.stderr.on("data", (chunk) => {
       if (/ModuleNotFoundError|ImportError|Failed to import|DLL load failed/.test(chunk)) reason = "missing";
       if (/Address already in use|WinError 10048/.test(chunk)) reason = "port";
@@ -819,17 +857,22 @@ function triggerVoiceFromShortcut() {
   if (setupWin) return openSetup();
   const created = !popoverWin;
   if (!popoverWin) createPopover();
-  if (!popoverWin.isVisible()) {
+  const wasVisible = popoverWin.isVisible();
+  if (!wasVisible) {
     if (IS_WIN || !popoverMovedByUser) positionPopover();
-    popoverWin.show();
+    // Use showInactive so toggling live voice never steals focus from the target app
+    popoverWin.showInactive();
     if (IS_WIN) {
       setImmediate(() => {
         if (popoverWin && !popoverWin.isDestroyed() && popoverWin.isVisible()) positionPopover();
       });
     }
-    popoverWin.focus();
   }
-  const send = () => popoverWin && !popoverWin.isDestroyed() && popoverWin.webContents.send("toggle-voice");
+  const send = () => {
+    if (!popoverWin || popoverWin.isDestroyed()) return;
+    popoverWin.webContents.send("popover-shown", { interactive: false, wasVisible });
+    popoverWin.webContents.send("toggle-voice");
+  };
   if (created) popoverWin.webContents.once("did-finish-load", send);
   else send();
 }
@@ -933,16 +976,46 @@ ipcMain.handle("finish-setup", (event, skipped, nextTab) => {
 });
 
 const privacyPages = {
-  screen: "Privacy_ScreenCapture", accessibility: "Privacy_Accessibility", microphone: "Privacy_Microphone",
+  screen: "Privacy_ScreenCapture",
+  accessibility: "Privacy_Accessibility",
+  full_disk: "Privacy_AllFiles",
+  microphone: "Privacy_Microphone",
 };
+function checkMacFullDiskAccess() {
+  if (!IS_MAC) return "unsupported";
+  const home = app.getPath("home");
+  const probes = [
+    "/Library/Application Support/com.apple.TCC/TCC.db",
+    path.join(home, "Library", "Mail"),
+    path.join(home, "Library", "Safari", "Bookmarks.plist"),
+    path.join(home, "Library", "Messages", "chat.db"),
+  ];
+  let sawDenied = false;
+  for (const p of probes) {
+    try {
+      const st = fs.statSync(p);
+      if (st.isDirectory()) {
+        fs.readdirSync(p);
+      } else {
+        const fd = fs.openSync(p, "r");
+        fs.closeSync(fd);
+      }
+      return "granted";
+    } catch (err) {
+      if (err && (err.code === "EPERM" || err.code === "EACCES")) sawDenied = true;
+    }
+  }
+  return sawDenied ? "denied" : "unknown";
+}
 ipcMain.handle("mac-permissions", async (event) => {
   if (!IS_MAC || ![setupWin?.webContents, settingsWin?.webContents].includes(event.sender)) return {};
-  const state = { screen: "unknown", accessibility: "unknown" };
+  const state = { screen: "unknown", accessibility: "unknown", full_disk: "unknown" };
   try { state.screen = systemPreferences.getMediaAccessStatus("screen"); } catch {}
   try {
     const trusted = systemPreferences.isTrustedAccessibilityClient(false);
     if (typeof trusted === "boolean") state.accessibility = trusted ? "granted" : "denied";
   } catch {}
+  try { state.full_disk = checkMacFullDiskAccess(); } catch {}
   try { state.env = await inspectMacInstallEnv(); } catch {}
   return state;
 });
@@ -953,6 +1026,16 @@ ipcMain.handle("ensure-mic", async () => {
   if (status === "granted") return true;
   if (status === "not-determined") return systemPreferences.askForMediaAccess("microphone");
   return false;
+});
+ipcMain.handle("has-live-pipe", () => Boolean(bridgeProc && bridgeProc.stdin && !bridgeProc.stdin.destroyed && bridgeProc.stdin.writable));
+ipcMain.on("live-audio-in", (_e, payload) => {
+  if (!bridgeProc || !bridgeProc.stdin || bridgeProc.stdin.destroyed || !bridgeProc.stdin.writable) return;
+  const b64 = payload && typeof payload.pcm_b64 === "string" ? payload.pcm_b64 : "";
+  if (!b64) return;
+  const rate = Number(payload.rate) || 16000;
+  try {
+    bridgeProc.stdin.write(`${JSON.stringify({ type: "audio", rate, pcm_b64: b64 })}\n`);
+  } catch {}
 });
 ipcMain.on("set-recording", (_e, active) => { recordingVoice = Boolean(active); });
 ipcMain.handle("permission-action", async (event, kind) => {

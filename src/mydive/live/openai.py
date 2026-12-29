@@ -47,6 +47,7 @@ def usage_from(u: dict[str, Any]) -> Usage:
 class OpenAIRealtimeBackend:
     max_fps = 0.5  # every image is a separate item billed on each reply
     audio_rate = 24_000
+    audio_out_rate = 24_000
     prefers_crops = False
     keep_images = 2
     vendor = "openai"
@@ -58,8 +59,9 @@ class OpenAIRealtimeBackend:
         *,
         api_key: str | None,
         base_url: str = "https://api.openai.com/v1",
-        silence_ms: int = 300,
+        silence_ms: int = 380,
         speak: bool = False,
+        voice: str = "marin",
         transcribe: str | None = "gpt-4o-mini-transcribe",
     ):
         if not api_key:
@@ -70,6 +72,7 @@ class OpenAIRealtimeBackend:
         self.base_url = base_url.rstrip("/")
         self.silence_ms = silence_ms
         self.speak = speak
+        self.voice = (voice or "marin").strip() or "marin"
         self.transcribe = transcribe
         self._ws = None
         self._cm = None
@@ -98,11 +101,17 @@ class OpenAIRealtimeBackend:
         }
         if self.transcribe:
             audio_in["transcription"] = {"model": self.transcribe}
+        audio_cfg: dict[str, Any] = {"input": audio_in}
+        if self.speak:
+            audio_cfg["output"] = {
+                "format": {"type": "audio/pcm", "rate": 24000},
+                "voice": self.voice,
+            }
         session: dict[str, Any] = {
             "type": "realtime",
             "instructions": system,
             "output_modalities": ["audio"] if self.speak else ["text"],
-            "audio": {"input": audio_in},
+            "audio": audio_cfg,
             "tools": [
                 {"type": "function", "name": t.name, "description": t.description, "parameters": t.parameters}
                 for t in tools
@@ -179,14 +188,19 @@ class OpenAIRealtimeBackend:
         self.frames_sent += 1
         return True
 
-    async def send_text(self, text: str) -> None:
+    async def send_text(self, text: str, *, trigger_response: bool = True) -> None:
         await self._send(
             {
                 "type": "conversation.item.create",
                 "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
             }
         )
-        await self._send({"type": "response.create"})
+        if trigger_response:
+            await self._send({"type": "response.create"})
+
+    async def cancel_response(self) -> None:
+        with suppress(Exception):
+            await self._send({"type": "response.cancel"})
 
     @property
     def tool_item_count(self) -> int:

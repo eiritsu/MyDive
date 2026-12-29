@@ -53,11 +53,11 @@ def validate(settings, *, require_key=True):
         raise ValueError(f"请先保存 {ENGINES[engine]['title']} 的 API Key。")
 
 
-def _backend(engine, model, key):
+def _backend(engine, model, key, *, speak=False):
     if engine == "openai":
         from .live.openai import OpenAIRealtimeBackend
 
-        return OpenAIRealtimeBackend(model, api_key=key)
+        return OpenAIRealtimeBackend(model, api_key=key, speak=speak)
     from .live.gemini import GeminiLiveBackend
 
     return GeminiLiveBackend(model, api_key=key)
@@ -68,8 +68,8 @@ def _transient(exc):
     if status is not None:
         return status in (502, 503, 504)
     if isinstance(exc, socket.gaierror):
-        return exc.errno == socket.EAI_AGAIN
-    return isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, EOFError))
+        return True
+    return isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, EOFError, TimeoutError))
 
 
 def _error(exc):
@@ -100,7 +100,7 @@ def _error(exc):
 class DesktopRealtime:
     """Only try other models of the same vendor before the first user frame."""
 
-    def __init__(self, settings, engine=None):
+    def __init__(self, settings, engine=None, *, speak: bool = False):
         self.vendor = settings["realtime_engine"] if engine is None else engine
         if not isinstance(self.vendor, str) or self.vendor not in ENGINES:
             raise ValueError("请选择支持的实时引擎。")
@@ -112,6 +112,7 @@ class DesktopRealtime:
         if model not in ["auto", *item["models"]]:
             raise ValueError("实时模型与引擎不匹配。")
         self.models = item["models"] if model == "auto" else [model]
+        self.speak = bool(speak)
         self.active = None
         self.closing = None
 
@@ -121,7 +122,7 @@ class DesktopRealtime:
         retried = False
         while candidates:
             model = candidates.pop(0)
-            client = _backend(self.vendor, model, self._key)
+            client = _backend(self.vendor, model, self._key, speak=self.speak)
             try:
                 async with asyncio.timeout(8):
                     await client.connect(system, tools)
@@ -165,6 +166,13 @@ class DesktopRealtime:
     def max_fps(self):
         return self.active.max_fps
 
+    @property
+    def audio_out_rate(self):
+        return int(getattr(self.active, "audio_out_rate", 24_000))
+
+    async def send_audio(self, pcm: bytes, rate: int):
+        return await self.active.send_audio(pcm, rate)
+
     async def send_frame(self, *args, **kwargs):
         return await self.active.send_frame(*args, **kwargs)
 
@@ -173,6 +181,16 @@ class DesktopRealtime:
 
     async def send_tool_result(self, *args, **kwargs):
         return await self.active.send_tool_result(*args, **kwargs)
+
+    async def cancel_response(self):
+        if self.active is not None and hasattr(self.active, "cancel_response"):
+            return await self.active.cancel_response()
+        return None
+
+    async def compact(self, *args, **kwargs):
+        if self.active is not None and hasattr(self.active, "compact"):
+            return await self.active.compact(*args, **kwargs)
+        return 0
 
     def events(self):
         return self.active.events()

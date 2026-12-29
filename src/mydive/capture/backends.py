@@ -297,8 +297,7 @@ class SCStreamBackend:
         from Foundation import NSObject
 
         owner = self
-        ci_ctx = Q.CIContext.contextWithOptions_(None)
-        owner._ci_ctx = ci_ctx
+        owner._ci_ctx = None
         cls_name = f"MyDiveSCStreamOutput_{id(owner):x}"
 
         def _did_output(self_obj, _stream, sample_buffer, output_type):
@@ -309,13 +308,30 @@ class SCStreamBackend:
                     pb = CM.CMSampleBufferGetImageBuffer(sample_buffer)
                     if pb is None:
                         return
-                    pw = Q.CVPixelBufferGetWidth(pb) or width
-                    ph = Q.CVPixelBufferGetHeight(pb) or height
-                    ci = Q.CIImage.imageWithCVImageBuffer_(pb)
-                    cg = ci_ctx.createCGImage_fromRect_(ci, Q.CGRectMake(0, 0, pw, ph))
-                    if cg is None:
-                        return
-                    img = _cgimage_to_pil(cg)
+                    pw = int(Q.CVPixelBufferGetWidth(pb) or width)
+                    ph = int(Q.CVPixelBufferGetHeight(pb) or height)
+                    img = None
+                    # Direct 32BGRA CVPixelBuffer read: zero CIContext/Metal texture leak (+0 MB/frame)
+                    if Q.CVPixelBufferLockBaseAddress(pb, Q.kCVPixelBufferLock_ReadOnly) == 0:
+                        try:
+                            bpr = int(Q.CVPixelBufferGetBytesPerRow(pb) or 0)
+                            base = Q.CVPixelBufferGetBaseAddress(pb)
+                            if base is not None and bpr >= pw * 4 and pw > 0 and ph > 0:
+                                raw = bytes(base.as_buffer(bpr * ph))
+                                img = Image.frombuffer("RGB", (pw, ph), raw, "raw", "BGRX", bpr, 1).copy()
+                        finally:
+                            Q.CVPixelBufferUnlockBaseAddress(pb, Q.kCVPixelBufferLock_ReadOnly)
+                    if img is None:
+                        if owner._ci_ctx is None:
+                            owner._ci_ctx = Q.CIContext.contextWithOptions_(
+                                {Q.kCIContextCacheIntermediates: False, Q.kCIContextUseSoftwareRenderer: True}
+                            )
+                        ci = Q.CIImage.imageWithCVImageBuffer_(pb)
+                        cg = owner._ci_ctx.createCGImage_fromRect_(ci, Q.CGRectMake(0, 0, pw, ph))
+                        if cg is None:
+                            return
+                        img = _cgimage_to_pil(cg)
+                        owner._ci_ctx.clearCaches()
                     with owner._lock:
                         owner._latest_img = img
                     owner._ready.set()

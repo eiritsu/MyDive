@@ -1043,8 +1043,12 @@ async def _firefox_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             return {"available": False, "browser_kind": "firefox", "port": None, "browser": "", "tabs": []}
     if action == "launch":
+        if sys.platform == "darwin" and not args.get("isolated"):
+            return await _mac_firefox_user_action("open", args)
         return await asyncio.to_thread(launch_firefox_bidi, port, url=str(args.get("url") or "about:blank"))
     if not await asyncio.to_thread(_tcp_open, port):
+        if sys.platform == "darwin" and not args.get("isolated"):
+            return await _mac_firefox_user_action(action, args)
         if action in ("open", "navigate"):
             res = await asyncio.to_thread(launch_firefox_bidi, port, url=str(args.get("url") or "about:blank"))
             if not res.get("ok"):
@@ -1123,6 +1127,250 @@ async def _firefox_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
         return {"browser_kind": "firefox", "tab_id": str(chosen_idx), **(data if isinstance(data, dict) else {"ok": False})}
 
     return await _bidi_session(port, _run)
+
+
+# ------------------------------------------------------------------ macOS Logged-In User Browsers (Firefox & Chromium AppleScript)
+
+_MAC_BUNDLE_TO_BROWSER: dict[str, str] = {
+    "org.mozilla.firefox": "firefox",
+    "com.google.chrome": "chrome",
+    "com.apple.safari": "safari",
+    "com.microsoft.edgemac": "edge",
+    "com.brave.browser": "brave",
+    "company.thebrowser.browser": "arc",
+}
+_MAC_CHROMIUM_APPS: dict[str, str] = {
+    "chrome": "Google Chrome",
+    "edge": "Microsoft Edge",
+    "brave": "Brave Browser",
+    "arc": "Arc",
+    "chromium": "Google Chrome",
+}
+
+
+def _mac_default_browser() -> str:
+    """Return user's macOS default HTTPS browser slug ('firefox', 'chrome', 'safari', ...) or ''."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        import plistlib
+
+        p = Path.home() / "Library" / "Preferences" / "com.apple.LaunchServices" / "com.apple.launchservices.secure.plist"
+        if not p.is_file():
+            return ""
+        with p.open("rb") as f:
+            data = plistlib.load(f)
+        for h in data.get("LSHandlers", []):
+            if str(h.get("LSHandlerURLScheme") or "").lower() in ("https", "http"):
+                bid = str(h.get("LSHandlerRoleAll") or "").lower()
+                if bid in _MAC_BUNDLE_TO_BROWSER:
+                    return _MAC_BUNDLE_TO_BROWSER[bid]
+    except Exception:
+        pass
+    return ""
+
+
+def _running_mac_browsers() -> list[str]:
+    """Return list of currently running user browsers on macOS (frontmost first if any)."""
+    if sys.platform != "darwin":
+        return []
+    order = [
+        ("com.google.Chrome", "chrome"),
+        ("org.mozilla.firefox", "firefox"),
+        ("com.apple.Safari", "safari"),
+        ("com.microsoft.edgemac", "edge"),
+        ("com.brave.Browser", "brave"),
+        ("company.thebrowser.Browser", "arc"),
+    ]
+    running: list[str] = []
+    for bid, slug in order:
+        try:
+            r = subprocess.run(
+                ["/usr/bin/lsappinfo", "find", f"bundleid={bid}"],
+                capture_output=True, text=True, timeout=1.2, check=False,
+            )
+            if r.returncode == 0 and "ASN:" in (r.stdout or ""):
+                running.append(slug)
+        except Exception:
+            continue
+    # Promote frontmost browser if a browser is currently active
+    try:
+        front = subprocess.run(
+            ["/usr/bin/lsappinfo", "info", "-only", "bundleid", "front"],
+            capture_output=True, text=True, timeout=1.2, check=False,
+        )
+        m = (front.stdout or "").lower()
+        for bid_low, slug in _MAC_BUNDLE_TO_BROWSER.items():
+            if bid_low in m and slug in running:
+                running.remove(slug)
+                running.insert(0, slug)
+                break
+    except Exception:
+        pass
+    return running
+
+
+async def _mac_firefox_user_action(action: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Operate inside the user's real logged-in Firefox on macOS without spawning a blank profile."""
+    if action in ("open", "navigate", "launch"):
+        target_url = _norm_url(str(args.get("url") or "about:blank"))
+        cmd = ["/usr/bin/open", "-a", "Firefox"]
+        if args.get("background"):
+            cmd.insert(1, "-g")
+        if target_url and target_url != "about:blank":
+            cmd.append(target_url)
+        r = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=6.0)
+        if r.returncode != 0:
+            return {"ok": False, "browser_kind": "firefox-user", "error": (r.stderr or "无法打开 Firefox").strip()[:180]}
+        await asyncio.sleep(0.55)
+        return {
+            "ok": True,
+            "browser_kind": "firefox-user",
+            "opened_in_user_browser": True,
+            "url": target_url,
+            "note": "已在用户已登录的 Firefox 主浏览器中打开新标签页（保留全部登录态与数据）。请直接结合屏幕画面读取或用 act/scan_scroll 操作，不要另开空白浏览器。",
+        }
+    return {
+        "ok": False,
+        "use_screen": True,
+        "browser_kind": "firefox-user",
+        "error": "当前使用用户已登录的 Firefox（未开启 BiDi 调试端口），已避免另开无登录数据的空白浏览器；请直接观察当前屏幕内容，并用 act / scan_scroll 交互。",
+    }
+
+
+def _mac_chromium_app_name(target: str) -> str:
+    t = (target or "").strip().lower()
+    if t in _MAC_CHROMIUM_APPS and t != "chromium":
+        return _MAC_CHROMIUM_APPS[t]
+    running = _running_mac_browsers()
+    for slug in running:
+        if slug in ("chrome", "edge", "brave", "arc"):
+            return _MAC_CHROMIUM_APPS[slug]
+    for slug, app_name in (("chrome", "Google Chrome"), ("edge", "Microsoft Edge"), ("brave", "Brave Browser"), ("arc", "Arc")):
+        if os.path.exists(f"/Applications/{app_name}.app"):
+            return app_name
+    return "Google Chrome"
+
+
+async def _mac_chromium_applescript_action(target: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Control the user's real logged-in Chrome/Edge/Brave/Arc on macOS via AppleScript (no blank profile)."""
+    app_name = _mac_chromium_app_name(target)
+    kind = f"{target or 'chrome'}-user"
+    if action in ("open", "launch"):
+        target_url = _norm_url(str(args.get("url") or "about:blank"))
+        script = f'''
+on run argv
+  set targetUrl to item 1 of argv
+  tell application "{app_name}"
+    if (count of windows) = 0 then
+      make new window
+      set URL of active tab of front window to targetUrl
+    else
+      make new tab at end of tabs of front window with properties {{URL:targetUrl}}
+    end if
+    set tUrl to URL of active tab of front window
+    set tTitle to title of active tab of front window
+    return tUrl & "||" & tTitle
+  end tell
+end run'''
+        out = await asyncio.to_thread(_osascript_sync, script, [target_url])
+        await asyncio.sleep(0.55)
+        u, _, title = out.partition("||")
+        return {
+            "ok": True,
+            "browser_kind": kind,
+            "opened_in_user_browser": True,
+            "url": u or target_url,
+            "title": title,
+        }
+    if action == "navigate":
+        target_url = _norm_url(str(args.get("url") or ""))
+        script = f'''
+on run argv
+  set targetUrl to item 1 of argv
+  tell application "{app_name}"
+    if (count of windows) = 0 then make new window
+    set URL of active tab of front window to targetUrl
+    return URL of active tab of front window
+  end tell
+end run'''
+        u = await asyncio.to_thread(_osascript_sync, script, [target_url])
+        await asyncio.sleep(0.55)
+        return {"ok": True, "browser_kind": kind, "opened_in_user_browser": True, "url": u or target_url}
+    if action == "tabs":
+        script = f'''
+tell application "{app_name}"
+  set out to ""
+  repeat with wIdx from 1 to count of windows
+    repeat with tIdx from 1 to count of tabs of window wIdx
+      try
+        set t to tab tIdx of window wIdx
+        set out to out & wIdx & ":" & tIdx & "||" & (URL of t) & "||" & (title of t) & linefeed
+      end try
+    end repeat
+  end repeat
+  return out
+end tell'''
+        raw = await asyncio.to_thread(_osascript_sync, script)
+        tabs = []
+        for ln in raw.splitlines():
+            parts = ln.split("||", 2)
+            if len(parts) == 3:
+                tabs.append({"id": parts[0], "url": parts[1][:300], "title": parts[2][:120]})
+        return {"ok": True, "browser_kind": kind, "tabs": tabs}
+    if action == "close":
+        script = f'tell application "{app_name}" to close active tab of front window'
+        await asyncio.to_thread(_osascript_sync, script)
+        return {"ok": True, "browser_kind": kind}
+
+    if action == "read":
+        js = _READ_JS
+    elif action == "click":
+        js = _click_js(str(args.get("selector") or ""), str(args.get("text") or ""))
+    elif action == "fill":
+        js = _fill_js(str(args.get("selector") or ""), str(args.get("text") or args.get("value") or ""), bool(args.get("submit", False)))
+    elif action == "eval":
+        js = str(args.get("js") or args.get("expression") or "")
+    else:
+        return {"ok": False, "browser_kind": kind, "error": f"unknown browser action: {action}"}
+
+    js_script = f'''
+on run argv
+  set jsCode to item 1 of argv
+  tell application "{app_name}"
+    if (count of windows) = 0 then error "没有打开的浏览器窗口"
+    return execute active tab of front window javascript jsCode
+  end tell
+end run'''
+    try:
+        res = await asyncio.to_thread(_osascript_sync, js_script, [js], 10.0)
+    except Exception as exc:
+        msg = str(exc)
+        if "Apple Events" in msg or "Apple 事件" in msg or "JavaScript" in msg:
+            return {
+                "ok": False,
+                "use_screen": True,
+                "browser_kind": kind,
+                "error": f"已在用户已登录的 {app_name} 中打开页面，但未开启「视图 → 开发者 → 允许 Apple 事件中的 JavaScript」；请直接从当前屏幕画面读取并用 act/scan_scroll 操作，无需另开空白浏览器。",
+            }
+        return {"ok": False, "use_screen": True, "browser_kind": kind, "error": msg[:220]}
+    if action == "eval":
+        return {"ok": True, "browser_kind": kind, "value": res}
+    data = json.loads(res) if isinstance(res, str) and res.startswith("{") else {}
+    if action == "read":
+        text = str(data.get("text") or "")
+        max_chars = int(args.get("max_chars") or 3200)
+        if len(text) > max_chars:
+            text = text[:max_chars] + "…"
+        return {
+            "ok": True,
+            "browser_kind": kind,
+            "url": str(data.get("url") or ""),
+            "title": str(data.get("title") or ""),
+            "text": text,
+            "elements": data.get("elements") or [],
+        }
+    return {"browser_kind": kind, **(data if isinstance(data, dict) else {"ok": False})}
 
 
 # ------------------------------------------------------------------ macOS Safari (AppleScript)
@@ -1380,9 +1628,9 @@ async def _pick_auto_browser(args: dict[str, Any]) -> str:
         return "firefox"
     if explicit == "safari":
         return "safari"
-    # Auto-select whichever browser engine is already live, else Chromium -> Firefox -> Safari.
+    # Auto-select whichever browser engine is already live, else user's logged-in browser.
     if sys.platform == "win32":
-        pipe, _ = await asyncio.to_thread(_get_win_pipe, prefer=b if b in ("chrome", "edge", "brave") else "")
+        pipe, _ = await asyncio.to_thread(_get_win_pipe, prefer="")
         if pipe is not None:
             return "chromium"
     port, _ = await asyncio.to_thread(discover_cdp_port, args.get("port"))
@@ -1391,6 +1639,24 @@ async def _pick_auto_browser(args: dict[str, Any]) -> str:
     if await asyncio.to_thread(_tcp_open, _firefox_port(None)):
         return "firefox"
     if sys.platform == "darwin":
+        # Prefer the user's real logged-in browser on macOS (frontmost -> default HTTPS -> running)
+        # instead of spawning a separate blank profile browser!
+        running = await asyncio.to_thread(_running_mac_browsers)
+        default_b = await asyncio.to_thread(_mac_default_browser)
+        if running:
+            # If default browser is running and no other browser is strictly frontmost, prefer default
+            if default_b and default_b in running:
+                front_check = await asyncio.to_thread(
+                    subprocess.run,
+                    ["/usr/bin/lsappinfo", "info", "-only", "bundleid", "front"],
+                    capture_output=True, text=True, timeout=1.0, check=False,
+                )
+                front_low = (front_check.stdout or "").lower()
+                if not any(bid in front_low for bid in _MAC_BUNDLE_TO_BROWSER):
+                    return default_b
+            return running[0]
+        if default_b:
+            return default_b
         st = await _safari_action("status", {})
         if st.get("running") and st.get("tabs"):
             return "safari"
@@ -1530,10 +1796,14 @@ async def _browser_dispatch_inner(action: str, target: str, args: dict[str, Any]
     if target == "firefox":
         return await _firefox_action(action, args)
 
-    # Chromium (Chrome / Edge / Brave / Arc) via CDP
+    # Chromium (Chrome / Edge / Brave / Arc) via CDP (or user's logged-in macOS browser via AppleScript)
     port = args.get("port")
     tab_id = args.get("tab_id") or None
     prefer_bin = target if target in ("chrome", "edge", "brave", "arc") else ""
+    if sys.platform == "darwin" and not args.get("isolated"):
+        existing_port, _ = await asyncio.to_thread(discover_cdp_port, port, browser=prefer_bin)
+        if not existing_port:
+            return await _mac_chromium_applescript_action(prefer_bin or "chrome", action, args)
     if sys.platform == "win32" and not port:
         # On Windows, ALWAYS prefer native anonymous-pipe CDP (`--remote-debugging-pipe`, fd 3/4)
         # with isolated per-browser profiles because corporate WFP/encryption drivers can stall

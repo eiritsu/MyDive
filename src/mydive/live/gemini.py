@@ -51,6 +51,7 @@ def usage_from(meta: dict[str, Any]) -> Usage:
 class GeminiLiveBackend:
     max_fps = 1.0
     audio_rate = 16_000  # native rate; the API also resamples other rates
+    audio_out_rate = 24_000  # Gemini Live outputs 24 kHz PCM16
     prefers_crops = False  # frames are a video stream: keep them whole
 
     def __init__(
@@ -113,8 +114,11 @@ class GeminiLiveBackend:
             self.frames_sent += 1
         return ok
 
-    async def send_text(self, text: str) -> None:
+    async def send_text(self, text: str, *, trigger_response: bool = True) -> None:
         await self.session.send_text(text)
+
+    async def cancel_response(self) -> None:
+        return None
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         await self.session.send_tool_response([{"id": call_id, "name": name, "response": result}])

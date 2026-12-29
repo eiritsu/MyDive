@@ -453,6 +453,7 @@ class Brain:
         self.clock = clock
         self.telemetry = telemetry
         self.tasks = tasks or TaskStore()
+        self.task: str = ""
         self.note_task_id: int | None = None  # the CLI shares its database with other processes
         self.killswitch = killswitch or executor.killswitch
         self.cfg = config or BrainConfig()
@@ -1336,7 +1337,7 @@ class Brain:
             return
         # Universal safety guard: block unauthorized process-quit shortcuts (Cmd+Q / Alt+F4)
         from ..desktop_engine import _norm_owner_key, is_quit_shortcut
-        if is_quit_shortcut(cmd, self.task):
+        if is_quit_shortcut(cmd, getattr(self, "task", "")):
             if assessment is not None:
                 assessment.cancel()
             timing.dispatched_t = self.clock.now()

@@ -38,6 +38,7 @@ function icon(name, size = 18) {
   const paths = {
     screen: "M4 4h16a2 2 0 012 2v10a2 2 0 01-2 2H4a2 2 0 01-2-2V6a2 2 0 012-2ZM12 18v3m-4 0h8",
     accessibility: "M5 3l14 9-6 1.5L10 20ZM14 15l5 6",
+    full_disk: "M4 6a2 2 0 012-2h12a2 2 0 012 2v12a2 2 0 01-2 2H6a2 2 0 01-2-2V6Zm0 8h16m-4 3h.01",
     microphone: "M9 5a3 3 0 016 0v6a3 3 0 01-6 0ZM5 11a7 7 0 0014 0m-7 7v4m-3 0h6",
     privacy: "M12 2l8 3v6c0 5-3 8-8 11-5-3-8-6-8-11V5ZM8 11l3 3 5-5",
     models: "M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5",
@@ -65,7 +66,7 @@ async function permissionStatus() {
     mac ? window.mydive.macPermissions().catch(() => ({})) : {},
     window.mydive.micStatus().catch(() => "unknown"),
   ]);
-  return { screen: desktop?.screen, accessibility: desktop?.accessibility, owner, microphone };
+  return { screen: desktop?.screen, accessibility: desktop?.accessibility, full_disk: desktop?.full_disk, owner, microphone };
 }
 
 function desktopPermissionLabel(owner, actual, labels) {
@@ -81,11 +82,12 @@ function mountPermissions(host, meta) {
   const rows = [
     ["screen", "屏幕录制", "运行任务时向所选模型提供屏幕截图。"],
     ["accessibility", "辅助功能", "接管模式需要，用于平滑指针点击、滚动与键盘输入。"],
+    ...(mac ? [["full_disk", "完全磁盘访问权限", "推荐开启，用于读取受保护应用的数据；macOS 27 若停在「隐私与安全」列表页，请再点「完全磁盘访问权限」进入并添加。"]] : []),
     ["microphone", "麦克风", "可选，仅供语音指令使用。文字指令无需开启。"],
   ];
   const appName = meta.packaged ? "MyDive" : "Electron";
   const note = mac
-    ? `在「隐私与安全性 → 屏幕与系统音频录制 / 辅助功能」中允许 ${appName}，完成后请点击右侧按钮彻底重启应用生效。若升级后仍提示未授权，请先移除旧条目再点「＋」添加「应用程序」中的当前版本。`
+    ? `在「隐私与安全性 → 屏幕与系统音频录制 / 辅助功能 / 完全磁盘访问权限」中允许 ${appName}，完成后请点击右侧按钮彻底重启应用生效。若升级后仍提示未授权，请先移除旧条目再点「＋」添加「应用程序」中的当前版本。`
     : "屏幕和键鼠访问由系统管理。真实键鼠操作还需在「常规」中单独允许。";
   host.classList.add("permissions");
   host.innerHTML = `<div class="perm-warn" hidden></div>
@@ -127,7 +129,7 @@ function mountPermissions(host, meta) {
       warn.innerHTML = "";
     }
     const unavailable = mac && !status.screen;
-    const mismatch = mac && ["screen", "accessibility"].some((key) =>
+    const mismatch = mac && ["screen", "accessibility", "full_disk"].some((key) =>
       status.owner[key] === "granted" && status[key] === "denied");
     error.textContent = unavailable ? "本地服务尚未就绪，暂时查不到执行权限。"
       : mismatch ? "主程序已获授权，但执行服务尚未生效，请点击「重启应用生效」完成刷新。" : "";

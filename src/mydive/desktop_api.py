@@ -17,7 +17,7 @@ from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
 from .channels import (
@@ -173,6 +173,8 @@ def _resolve_execution_route(
     prompt: str,
     run_mode: str,
     source: str,
+    *,
+    force_planner: bool = False,
 ) -> tuple[str, str]:
     """Resolve (route_kind, realtime_engine) according to v0.3.0 execution_strategy.
 
@@ -183,6 +185,8 @@ def _resolve_execution_route(
     - planner: Always use Main Planner Brain (highest vision/reasoning fidelity per step).
     - realtime: Always use Realtime direct execution when configured (falls back to Planner if no key).
     """
+    if force_planner:
+        return ("planner", "")
     from .desktop_engine import select_route
 
     base = select_route(prompt, spec, run_mode)
@@ -329,10 +333,39 @@ def _electron_permission_status() -> dict[str, str] | None:
     return None
 
 
+def _full_disk_access_status() -> str:
+    """Silent macOS Full Disk Access probe without triggering any user prompt."""
+    if sys.platform != "darwin":
+        return "unsupported"
+    probes = (
+        Path("/Library/Application Support/com.apple.TCC/TCC.db"),
+        Path.home() / "Library" / "Mail",
+        Path.home() / "Library" / "Safari" / "Bookmarks.plist",
+        Path.home() / "Library" / "Messages" / "chat.db",
+    )
+    saw_denied = False
+    for p in probes:
+        try:
+            if p.is_dir():
+                os.listdir(p)
+            else:
+                with p.open("rb") as f:
+                    f.read(1)
+            return "granted"
+        except PermissionError:
+            saw_denied = True
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno in (1, 13):  # EPERM / EACCES
+                saw_denied = True
+    return "denied" if saw_denied else "unknown"
+
+
 def desktop_permissions(*, check_accessibility: bool = True) -> dict[str, str]:
     """Silent probes in the process that actually captures and posts events."""
     if sys.platform != "darwin":
-        return {"screen": "unsupported", "accessibility": "unsupported"}
+        return {"screen": "unsupported", "accessibility": "unsupported", "full_disk": "unsupported"}
     host = _electron_permission_status()
     screen = (
         host["screen"]
@@ -345,6 +378,7 @@ def desktop_permissions(*, check_accessibility: bool = True) -> dict[str, str]:
             _permission_status("ApplicationServices", "AXIsProcessTrusted")
             if check_accessibility else "unknown"
         ),
+        "full_disk": _full_disk_access_status(),
     }
 
 
@@ -425,7 +459,9 @@ def _laya_installed() -> bool:
 
 
 class DesktopRuntime:
-    def __init__(self) -> None:
+    def __init__(self, *, emit_audio: Callable[[dict[str, Any]], None] | None = None) -> None:
+        from .live_voice import LiveVoiceController
+
         self.lock = threading.RLock()
         self.status = "idle"
         self.status_note = ""
@@ -453,6 +489,7 @@ class DesktopRuntime:
         self.last_interrupted: dict[str, Any] | None = None
         self._mcp_waiters: dict[str, tuple[queue.Queue, dict[str, Any] | None, str]] = {}
         self.agent_cursor: dict[str, Any] = {"visible": False, "x": 0.0, "y": 0.0, "action": "hide", "label": "", "seq": 0}
+        self.live_voice = LiveVoiceController(self, emit_audio=emit_audio)
 
     def stop_speak(self) -> None:
         with self.lock:
@@ -799,6 +836,7 @@ class DesktopRuntime:
                 "pending_confirm": deepcopy(self.pending_confirm),
                 "last_interrupted": deepcopy(self.last_interrupted),
                 "agent_cursor": deepcopy(self.agent_cursor),
+                "live_voice": self.live_voice.snapshot(),
                 "session_turns": len(self.session_context),
                 "session_context": deepcopy(self.session_context[-5:]),
                 "history_disk": self._history_disk_stats(),
@@ -2078,6 +2116,20 @@ class DesktopRuntime:
             self.laya_install = {"status": "idle", "note": "", "error": ""}
         return self.laya_status()
 
+    def _publish_agent_cursor(self, px: float, py: float, action: str, label: str = "") -> None:
+        with self.lock:
+            seq = int(self.agent_cursor.get("seq", 0)) + 1
+            self.agent_cursor = {
+                "visible": action != "hide",
+                "x": round(float(px), 1),
+                "y": round(float(py), 1),
+                "action": action,
+                "label": label,
+                "seq": seq,
+                "ts": time.time(),
+            }
+        self.broadcast()
+
     def _hide_agent_cursor(self, *, broadcast: bool = True) -> None:
         with self.lock:
             seq = int(self.agent_cursor.get("seq", 0)) + 1
@@ -2202,7 +2254,8 @@ class DesktopRuntime:
 
     def start_task(self, text: str, mode: str | None = None, display: int | None = None,
                    *, delegated: bool = False, source: str | None = None,
-                   reply: queue.Queue | None = None, timeout_s: float | None = None) -> dict[str, Any]:
+                   reply: queue.Queue | None = None, timeout_s: float | None = None,
+                   force_planner: bool = False) -> dict[str, Any]:
         prompt = text.strip()
         if not prompt:
             raise ValueError("请输入任务内容。")
@@ -2219,7 +2272,9 @@ class DesktopRuntime:
                 raise ValueError("Drive 和 Background 都会操作真实键鼠，请先在设置中授权。")
             spec = resolve_spec(settings["provider"], settings["model"])
             task_source = source if source in ("desktop", "voice", "mcp") else ("mcp" if delegated else "desktop")
-            route, engine = _resolve_execution_route(settings, spec, prompt, run_mode, task_source)
+            route, engine = _resolve_execution_route(
+                settings, spec, prompt, run_mode, task_source, force_planner=force_planner
+            )
             if route == "realtime" and engine:
                 rt.validate({**settings, "realtime_enabled": True}, require_key=True)
             _preflight(live)
@@ -3436,6 +3491,33 @@ def make_handler(runtime: DesktopRuntime):
                     runtime.stop_speak()
                     self._send_json(200, {"ok": True})
                     return
+                if path == "/api/live/start":
+                    eng = str(body.get("engine") or "auto")
+                    lv = runtime.live_voice.start(engine=eng)
+                    self._send_json(200, {"ok": True, "live_voice": lv})
+                    return
+                if path == "/api/live/stop":
+                    lv = runtime.live_voice.stop()
+                    self._send_json(200, {"ok": True, "live_voice": lv})
+                    return
+                if path == "/api/live/mute":
+                    lv = runtime.live_voice.set_muted(bool(body.get("muted", False)))
+                    self._send_json(200, {"ok": True, "live_voice": lv})
+                    return
+                if path == "/api/live/interrupt":
+                    lv = runtime.live_voice.interrupt()
+                    self._send_json(200, {"ok": True, "live_voice": lv})
+                    return
+                if path == "/api/live/audio":
+                    import base64
+
+                    pcm_b64 = str(body.get("pcm_b64") or "")
+                    rate = int(body.get("rate") or 16000)
+                    accepted = False
+                    if pcm_b64:
+                        accepted = runtime.live_voice.feed_audio(base64.b64decode(pcm_b64), rate)
+                    self._send_json(200, {"ok": accepted})
+                    return
                 if path == "/api/voice/transcribe":
                     import base64
                     from .audio import local_speech
@@ -3593,11 +3675,44 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
 
 def serve_desktop(host: str = "127.0.0.1", port: int = 8766) -> int:
     import atexit
+    import base64
     import signal
 
-    runtime = DesktopRuntime()
+    audio_pipe_enabled = os.environ.get("MYDIVE_AUDIO_PIPE") == "1"
+    stdout_lock = threading.Lock()
+
+    def _emit_audio(msg: dict[str, Any]) -> None:
+        if not audio_pipe_enabled:
+            return
+        line = "__MYDIVE_LIVE__" + json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with stdout_lock:
+            try:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+    runtime = DesktopRuntime(emit_audio=_emit_audio)
     server = _BridgeHTTPServer((host, port), make_handler(runtime))
     atexit.register(runtime.stop_mcp_http)
+    atexit.register(runtime.live_voice.stop)
+
+    if audio_pipe_enabled:
+        def _audio_pipe_reader() -> None:
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                    if msg.get("type") == "audio":
+                        b64 = msg.get("pcm_b64") or ""
+                        if b64:
+                            runtime.live_voice.feed_audio(base64.b64decode(b64), int(msg.get("rate") or 16000))
+                except Exception:
+                    continue
+
+        threading.Thread(target=_audio_pipe_reader, daemon=True, name="mydive-audio-pipe-in").start()
 
     # Auto-restore HTTP MCP server on startup if user had it running before restarting MyDive
     if bool(load_settings().get("mcp_http_autostart", False)):
@@ -3606,6 +3721,10 @@ def serve_desktop(host: str = "127.0.0.1", port: int = 8766) -> int:
     _shutting_down = threading.Event()
 
     def _shutdown_worker() -> None:
+        try:
+            runtime.live_voice.stop()
+        except Exception:
+            pass
         try:
             runtime.stop_mcp_http(persist=False)
         except Exception:
@@ -3632,12 +3751,14 @@ def serve_desktop(host: str = "127.0.0.1", port: int = 8766) -> int:
             except Exception:
                 pass
 
-    print(f"mydive desktop bridge listening on http://{host}:{port}", flush=True)
+    with stdout_lock:
+        print(f"mydive desktop bridge listening on http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        runtime.live_voice.stop()
         runtime.stop_mcp_http()
         server.server_close()
     return 0

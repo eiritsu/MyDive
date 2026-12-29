@@ -7,9 +7,10 @@ let lastStopAt = 0;
 let lastCursorSeq = -1;
 let lastCursorVisible = false;
 let recording = false, transcribing = false;
-let mediaStream = null, audioCtx = null, audioProc = null, pcmChunks = [], recTimer = null, recStart = 0;
-let specId = 0, specPromise = null, specResult = "", specValid = false, specChunkCount = 0;
-let speechSeen = false, speechMs = 0, silenceMs = 0;
+let liveCallActive = false, liveCallStarting = false, liveUsePipe = true;
+let mediaStream = null, audioCtx = null, audioProc = null, livePcmPending = [];
+let playCtx = null, playNextTime = 0, playSources = new Set();
+let lastAudioLevel = 0;
 
 function resizeInput() {
   input.style.height = "auto";
@@ -18,15 +19,22 @@ function resizeInput() {
   input.style.overflowY = input.scrollHeight > max ? "auto" : "hidden";
 }
 
+function isLiveVoiceOn() {
+  return Boolean(liveCallActive || liveCallStarting || state?.live_voice?.active);
+}
+
 function syncPinnedState() {
   const hasTasks = Boolean(
     (state?.active_tasks || []).length ||
     (state?.queued_tasks || []).length ||
     state?.current
   );
-  const pinned = Boolean(recording || transcribing || state?.pending_confirm || hasTasks);
+  const liveOn = isLiveVoiceOn();
+  const pinned = Boolean(liveOn || recording || transcribing || state?.pending_confirm || hasTasks);
   window.mydive.setPopoverPinned?.(pinned);
-  document.body.classList.toggle("voice-active", Boolean(recording || transcribing));
+  document.body.classList.toggle("voice-active", Boolean(liveOn || recording || transcribing));
+  const phase = state?.live_voice?.phase || "";
+  document.body.classList.toggle("live-speaking", Boolean(liveOn && phase === "speaking"));
 }
 
 function scheduleFinishedCollapse(delayMs = 3000) {
@@ -38,24 +46,11 @@ function scheduleFinishedCollapse(delayMs = 3000) {
       state?.current
     );
     const activelyTyping = Boolean(document.hasFocus() && document.activeElement === input);
-    if (!pending && !recording && !transcribing && !hoverRoot && !activelyTyping && !hasTasks && !state?.pending_confirm) {
+    if (!pending && !isLiveVoiceOn() && !recording && !transcribing && !hoverRoot && !activelyTyping && !hasTasks && !state?.pending_confirm) {
       staleAnswerDismissed = true;
       window.mydive.hidePopover();
     }
   }, delayMs);
-}
-
-function isLocalOfflineStt(spec) {
-  const s = String(spec || "");
-  return /^(?:whisper|sensevoice|paraformer|parakeet|canary|hf-stt):/i.test(s);
-}
-
-function resetSpeculative() {
-  specId += 1;
-  specPromise = null;
-  specResult = "";
-  specValid = false;
-  specChunkCount = 0;
 }
 
 function resolveDisplayProvider(st, full = false) {
@@ -93,6 +88,7 @@ function resolveDisplayProvider(st, full = false) {
 }
 
 function speakIfEnabled(text, taskId = "") {
+  if (isLiveVoiceOn()) return;
   const key = `${taskId}:${text}`;
   if (!text || key === lastSpoken || !state?.settings?.speak_replies) return;
   lastSpoken = key;
@@ -102,42 +98,221 @@ function speakIfEnabled(text, taskId = "") {
 function notice(text = "", tab) {
   $("notice").hidden = !text;
   $("noticeText").textContent = text;
-  $("resolve").hidden = true;
-  $("resolve").textContent = "";
-  $("resolve").onclick = null;
+  if (text && tab) {
+    $("resolve").hidden = false;
+    $("resolve").textContent = "去设置";
+    $("resolve").onclick = () => window.mydive.openSettings(tab);
+  } else {
+    $("resolve").hidden = true;
+    $("resolve").textContent = "";
+    $("resolve").onclick = null;
+  }
 }
 
 function syncRun() {
   const hasText = Boolean(input.value.trim());
+  const liveOn = isLiveVoiceOn();
   $("btnRun").hidden = !hasText;
   $("btnVoice").hidden = hasText;
   $("btnRun").disabled = pending || transcribing || !connected || !hasText;
-  $("btnVoice").disabled = pending || transcribing || !connected;
-  $("btnVoice").classList.toggle("recording", recording);
+  $("btnVoice").disabled = pending || liveCallStarting || !connected;
+  $("btnVoice").classList.toggle("recording", liveOn || recording);
   $("btnVoice").innerHTML = icon("microphone", 13);
-  $("btnVoice").title = recording ? "点击停止并转写" : "点击语音输入";
+  $("btnVoice").title = liveOn ? "点击挂断实时语音" : "点击开启实时语音操控";
 }
 
-function downsampleTo16kPCM(chunks, inRate) {
-  const total = chunks.reduce((n, c) => n + c.length, 0);
-  const merged = new Float32Array(total);
-  let offset = 0;
-  for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+function floatTo16kInt16(floatSamples, inRate) {
   const ratio = inRate / 16000;
-  const outLen = Math.max(1, Math.floor(merged.length / ratio));
+  const outLen = Math.max(1, Math.floor(floatSamples.length / ratio));
   const out = new Int16Array(outLen);
   for (let i = 0; i < outLen; i++) {
     const s0 = Math.floor(i * ratio);
-    const s1 = Math.min(merged.length, Math.floor((i + 1) * ratio));
+    const s1 = Math.min(floatSamples.length, Math.floor((i + 1) * ratio));
     let sum = 0;
-    for (let j = s0; j < s1; j++) sum += merged[j];
+    for (let j = s0; j < s1; j++) sum += floatSamples[j];
     const v = Math.max(-1, Math.min(1, sum / Math.max(1, s1 - s0)));
     out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
   }
-  const bytes = new Uint8Array(out.buffer);
+  return out;
+}
+
+function int16ToBase64(int16Arr) {
+  const bytes = new Uint8Array(int16Arr.buffer, int16Arr.byteOffset, int16Arr.byteLength);
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(bin);
+}
+
+function updateLiveBars(level) {
+  const smoothed = Math.max(0.08, Math.min(1, level * 5.2));
+  lastAudioLevel = lastAudioLevel * 0.55 + smoothed * 0.45;
+  const el = document.querySelector(".live-bars");
+  if (!el) return;
+  const weights = [0.58, 0.92, 1.0, 0.86, 0.54];
+  const bars = el.querySelectorAll("span");
+  const t = performance.now() / 160;
+  for (let i = 0; i < bars.length; i++) {
+    const wave = 0.78 + 0.22 * Math.sin(t + i * 1.15);
+    const h = Math.max(4, Math.min(20, Math.round(4 + 16 * lastAudioLevel * weights[i % weights.length] * wave)));
+    bars[i].style.height = `${h}px`;
+  }
+}
+
+function clearLivePlayback() {
+  for (const src of playSources) {
+    try { src.stop(); } catch {}
+    try { src.disconnect(); } catch {}
+  }
+  playSources.clear();
+  playNextTime = 0;
+}
+
+function playLivePcm(pcmB64, rate = 24000) {
+  if (!pcmB64) return;
+  try {
+    if (!playCtx || playCtx.state === "closed") {
+      playCtx = new AudioContext({ sampleRate: Number(rate) || 24000 });
+      playNextTime = 0;
+    }
+    if (playCtx.state === "suspended") playCtx.resume().catch(() => {});
+    const bin = atob(pcmB64);
+    const len = bin.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+    const view = new DataView(bytes.buffer);
+    const sampleCount = Math.floor(len / 2);
+    if (sampleCount <= 0) return;
+    const sampleRate = Number(rate) || 24000;
+    const buf = playCtx.createBuffer(1, sampleCount, sampleRate);
+    const ch = buf.getChannelData(0);
+    let sumSq = 0;
+    for (let i = 0; i < sampleCount; i++) {
+      const s = view.getInt16(i * 2, true) / 32768;
+      ch[i] = s;
+      sumSq += s * s;
+    }
+    updateLiveBars(Math.sqrt(sumSq / sampleCount));
+    const src = playCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(playCtx.destination);
+    const startAt = Math.max(playCtx.currentTime + 0.012, playNextTime);
+    src.start(startAt);
+    playNextTime = startAt + buf.duration;
+    playSources.add(src);
+    src.onended = () => {
+      playSources.delete(src);
+      try { src.disconnect(); } catch {}
+    };
+  } catch {}
+}
+
+function teardownLiveMic() {
+  liveCallActive = false;
+  recording = false;
+  livePcmPending = [];
+  clearLivePlayback();
+  window.mydive.setRecording(false);
+  try { audioProc?.disconnect(); } catch {}
+  try { audioCtx?.close().catch(() => {}); } catch {}
+  try { mediaStream?.getTracks().forEach((t) => t.stop()); } catch {}
+  audioProc = audioCtx = mediaStream = null;
+  window.mydive.sendBuddyVoice({ active: false });
+  syncPinnedState();
+  syncRun();
+}
+
+async function stopLiveVoice() {
+  teardownLiveMic();
+  try {
+    await post("/api/live/stop", {});
+  } catch {}
+  if (state) render(state);
+}
+
+async function startLiveVoice() {
+  if (liveCallStarting || liveCallActive || pending) return;
+  liveCallStarting = true;
+  notice();
+  clearTimeout(finishedHideTimer);
+  staleAnswerDismissed = false;
+  syncPinnedState();
+  syncRun();
+  try {
+    post("/api/voice/stop-speak", {}).catch(() => {});
+    const allowed = await window.mydive.ensureMic();
+    if (!allowed) {
+      liveCallStarting = false;
+      syncPinnedState();
+      syncRun();
+      return notice("请先在「权限与快捷键」中开启麦克风权限。", "privacy");
+    }
+    liveUsePipe = Boolean(await window.mydive.hasLivePipe?.());
+    const startRes = await post("/api/live/start", { engine: "auto" });
+    if (state && startRes?.live_voice) {
+      state.live_voice = startRes.live_voice;
+      render(state);
+    }
+
+    const devId = state?.settings?.mic_device_id;
+    const baseAudio = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+    };
+    const audioConstraint = devId ? { ...baseAudio, deviceId: { exact: devId } } : baseAudio;
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint }).catch(() =>
+      navigator.mediaDevices.getUserMedia({ audio: baseAudio })
+    );
+    audioCtx = new AudioContext();
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+    const src = audioCtx.createMediaStreamSource(mediaStream);
+    // 2048 @ 48kHz ~= 42ms; accumulate to 800 samples @ 16kHz (50ms chunks like mobile-dive)
+    audioProc = audioCtx.createScriptProcessor(2048, 1, 1);
+    const silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+    livePcmPending = [];
+    liveCallActive = true;
+    recording = true;
+    liveCallStarting = false;
+    window.mydive.setRecording(true);
+    syncPinnedState();
+    syncRun();
+
+    audioProc.onaudioprocess = (e) => {
+      if (!liveCallActive) return;
+      if (state?.live_voice?.muted) {
+        updateLiveBars(0.02);
+        return;
+      }
+      const chunk = e.inputBuffer.getChannelData(0);
+      let sumSq = 0;
+      for (let i = 0; i < chunk.length; i++) sumSq += chunk[i] * chunk[i];
+      if (!playSources.size) updateLiveBars(Math.sqrt(sumSq / Math.max(1, chunk.length)));
+      const inRate = audioCtx?.sampleRate || 48000;
+      const pcm16 = floatTo16kInt16(chunk, inRate);
+      for (let i = 0; i < pcm16.length; i++) livePcmPending.push(pcm16[i]);
+      // Flush 50ms (800 samples @ 16kHz) chunks with zero-TCP stdio pipe
+      while (livePcmPending.length >= 800) {
+        const frame = new Int16Array(livePcmPending.splice(0, 800));
+        const b64 = int16ToBase64(frame);
+        if (liveUsePipe && window.mydive.sendLiveAudio) {
+          window.mydive.sendLiveAudio(b64, 16000);
+        } else {
+          post("/api/live/audio", { pcm_b64: b64, rate: 16000 }).catch(() => {});
+        }
+      }
+    };
+    src.connect(audioProc);
+    audioProc.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+    window.mydive.sendBuddyVoice({ active: true, label: "实时语音", note: "直接说话，随时可打断" });
+  } catch (err) {
+    liveCallStarting = false;
+    teardownLiveMic();
+    post("/api/live/stop", {}).catch(() => {});
+    notice(`无法开启实时语音：${err.message}`, "privacy");
+  }
 }
 
 async function optimizeInputText(text, source = "desktop") {
@@ -152,154 +327,11 @@ async function optimizeInputText(text, source = "desktop") {
 }
 
 async function toggleVoice() {
-  if (transcribing || pending) return;
-  if (recording) {
-    recording = false;
-    syncPinnedState();
-    clearInterval(recTimer);
-    recTimer = null;
-    window.mydive.setRecording(false);
-    const inRate = audioCtx ? audioCtx.sampleRate : 16000;
-    const chunks = pcmChunks;
-    pcmChunks = [];
-    audioProc?.disconnect();
-    audioCtx?.close().catch(() => {});
-    mediaStream?.getTracks().forEach((t) => t.stop());
-    audioProc = audioCtx = mediaStream = null;
-
-    if (!chunks.length) {
-      window.mydive.sendBuddyVoice({ active: false });
-      notice("未采集到麦克风音频，请检查系统麦克风权限与输入设备。", "voice");
-      if (state) render(state);
-      return syncRun();
-    }
-
-    transcribing = true;
-    syncPinnedState();
-    window.mydive.sendBuddyVoice({ active: true, label: "转写中", note: "正在识别语音…" });
-    notice();
-    syncRun();
-    try {
-      let text = "";
-      const extraSamples = chunks.slice(specChunkCount).reduce((n, c) => n + c.length, 0);
-      const extraMs = (extraSamples / Math.max(1, inRate)) * 1000;
-      if (specValid && specChunkCount > 0 && extraMs <= 350) {
-        if (specResult) {
-          text = specResult;
-        } else if (specPromise) {
-          const r = await specPromise;
-          if (specValid && r?.text) text = r.text;
-        }
-      }
-      resetSpeculative();
-      if (!text) {
-        const pcm_b64 = downsampleTo16kPCM(chunks, inRate);
-        const res = await post("/api/voice/transcribe", { pcm_b64, rate: 16000 });
-        text = res.text || "";
-      }
-      if (text) {
-        text = await optimizeInputText(text, "voice");
-        input.value = text;
-        input.dataset.fromVoice = "1";
-        input.dataset.optimizedText = text;
-        resizeInput();
-        input.focus();
-      } else {
-        notice("未识别到清晰语音，请靠近麦克风重试。", "voice");
-      }
-    } catch (err) {
-      notice(`语音转写失败：${err.message}`, "voice");
-    } finally {
-      resetSpeculative();
-      transcribing = false;
-      syncPinnedState();
-      window.mydive.sendBuddyVoice({ active: false });
-      if (state) render(state);
-      syncRun();
-    }
-    return;
-  }
-
-  notice();
-  post("/api/voice/stop-speak", {}).catch(() => {});
-  try {
-    window.mydive.setRecording(true);
-    const allowed = await window.mydive.ensureMic();
-    if (!allowed) {
-      window.mydive.setRecording(false);
-      return notice("请先在「隐私与权限」中开启麦克风权限。", "privacy");
-    }
-    const devId = state?.settings?.mic_device_id;
-    const audioConstraint = devId ? { deviceId: { exact: devId } } : true;
-    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint }).catch(() =>
-      navigator.mediaDevices.getUserMedia({ audio: true })
-    );
-    audioCtx = new AudioContext();
-    if (audioCtx.state === "suspended") await audioCtx.resume();
-    const src = audioCtx.createMediaStreamSource(mediaStream);
-    audioProc = audioCtx.createScriptProcessor(4096, 1, 1);
-    pcmChunks = [];
-    resetSpeculative();
-    speechSeen = false;
-    speechMs = 0;
-    silenceMs = 0;
-    recording = true;
-    syncPinnedState();
-    recStart = Date.now();
-    const specEnabled = state?.settings?.speculative_stt !== false && isLocalOfflineStt(state?.settings?.stt);
-    audioProc.onaudioprocess = (e) => {
-      if (!recording) return;
-      const chunk = new Float32Array(e.inputBuffer.getChannelData(0));
-      pcmChunks.push(chunk);
-      if (!specEnabled) return;
-      let sumSq = 0;
-      for (let i = 0; i < chunk.length; i++) sumSq += chunk[i] * chunk[i];
-      const rms = Math.sqrt(sumSq / Math.max(1, chunk.length));
-      const dtMs = (chunk.length / (audioCtx?.sampleRate || 16000)) * 1000;
-      if (rms > 0.014) {
-        speechMs += dtMs;
-        silenceMs = 0;
-        if (speechMs >= 240) speechSeen = true;
-        if (specValid) resetSpeculative();
-      } else {
-        silenceMs += dtMs;
-        if (speechSeen && silenceMs >= 450 && !specValid && pcmChunks.length > 0) {
-          const myId = ++specId;
-          specValid = true;
-          specChunkCount = pcmChunks.length;
-          const snap = pcmChunks.slice();
-          const rate = audioCtx?.sampleRate || 16000;
-          specPromise = post("/api/voice/transcribe", {
-            pcm_b64: downsampleTo16kPCM(snap, rate),
-            rate: 16000,
-            speculative: true,
-          })
-            .then((r) => {
-              if (myId === specId && r?.text) specResult = r.text;
-              return r;
-            })
-            .catch(() => null);
-        }
-      }
-    };
-    src.connect(audioProc);
-    audioProc.connect(audioCtx.destination);
-    window.mydive.sendBuddyVoice({ active: true, label: "聆听中", note: "再次按快捷键结束" });
-    recTimer = setInterval(() => {
-      const sec = ((Date.now() - recStart) / 1000).toFixed(1);
-    }, 150);
-    syncRun();
-  } catch (err) {
-    recording = false;
-    syncPinnedState();
-    clearInterval(recTimer);
-    recTimer = null;
-    window.mydive.setRecording(false);
-    window.mydive.sendBuddyVoice({ active: false });
-    mediaStream?.getTracks().forEach((t) => t.stop());
-    mediaStream = audioCtx = audioProc = null;
-    notice(`无法打开麦克风：${err.message}`, "privacy");
-    syncRun();
+  if (liveCallStarting || pending) return;
+  if (isLiveVoiceOn()) {
+    await stopLiveVoice();
+  } else {
+    await startLiveVoice();
   }
 }
 
@@ -342,11 +374,16 @@ function render(st) {
   }
   wasRunning = nowRunning;
   const ac = st?.agent_cursor;
-  if (nowRunning && ac && Number.isFinite(Number(ac.seq)) && Number(ac.seq) !== lastCursorSeq) {
+  const lvActive = Boolean(st?.live_voice?.active);
+  if (liveCallActive && !liveCallStarting && !lvActive) {
+    teardownLiveMic();
+  }
+  const cursorBusy = nowRunning || lvActive;
+  if (cursorBusy && ac && Number.isFinite(Number(ac.seq)) && Number(ac.seq) !== lastCursorSeq) {
     lastCursorSeq = Number(ac.seq);
     lastCursorVisible = Boolean(ac.visible);
     window.mydive.updateAgentCursor?.(ac);
-  } else if (!nowRunning && lastCursorVisible) {
+  } else if (!cursorBusy && lastCursorVisible) {
     lastCursorVisible = false;
     window.mydive.updateAgentCursor?.({ visible: false, action: "hide", seq: ac?.seq });
   }
@@ -357,7 +394,7 @@ function render(st) {
   renderActivity(st);
 }
 
-function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is_error, recent, pending_confirm, last_interrupted, session_turns, session_context }) {
+function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is_error, recent, pending_confirm, last_interrupted, live_voice }) {
   clearInterval(confirmTick);
   confirmTick = null;
   if (!pending_confirm) confirmResolving = false;
@@ -365,6 +402,53 @@ function renderActivity({ current, active_tasks, queued_tasks, answer, answer_is
   const blocks = [];
   const actives = (active_tasks && active_tasks.length) ? active_tasks : (current ? [current] : []);
   const queued = queued_tasks || [];
+  if (live_voice && live_voice.active) {
+    const phaseLabels = {
+      connecting: "连接中",
+      listening: "聆听中",
+      thinking: "思考中",
+      speaking: "说话中",
+      acting: "执行中",
+      error: "异常",
+    };
+    const phase = live_voice.phase || "listening";
+    const phaseText = phaseLabels[phase] || "实时通话";
+    const muted = Boolean(live_voice.muted);
+    const canInterrupt = phase === "speaking" || phase === "acting" || Boolean(live_voice.delegated_task_id);
+    const captionRows = [];
+    if (live_voice.user_transcript) {
+      captionRows.push(`<div class="live-line live-user"><span class="live-tag">你</span><span class="live-text">${esc(live_voice.user_transcript)}</span></div>`);
+    }
+    if (live_voice.assistant_transcript) {
+      captionRows.push(`<div class="live-line live-ai"><span class="live-tag">AI</span><span class="live-text">${esc(live_voice.assistant_transcript)}</span></div>`);
+    } else if (live_voice.action_note) {
+      captionRows.push(`<div class="live-line live-note">${esc(live_voice.action_note)}</div>`);
+    }
+    if (live_voice.error) {
+      captionRows.push(`<div class="live-line live-err">${esc(live_voice.error)}</div>`);
+    }
+    blocks.push(`
+      <div class="live-call-card phase-${esc(phase)}">
+        <div class="toolbar">
+          <div class="live-bars${muted ? " muted" : ""}" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+          <span class="live-phase">${esc(muted ? "已静音" : phaseText)}</span>
+          <span class="live-engine-badge">${esc(live_voice.provider_label || "实时语音")}</span>
+          <span class="spacer"></span>
+          <div class="icon-pill-group">
+            <button class="icon-pill ${muted ? "icon-pill-mute-active" : "icon-pill-muted"}" type="button" data-live-mute="${muted ? "0" : "1"}" title="${muted ? "取消静音" : "静音"}" aria-label="${muted ? "取消静音" : "静音"}">
+              ${muted
+                ? `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23M12 19v4M8 23h8M2 2l20 20"/></svg>`
+                : `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/></svg>`}
+            </button>
+            ${canInterrupt ? `<button class="icon-pill icon-pill-muted" type="button" data-live-interrupt="1" title="打断当前播报/操作" aria-label="打断"><svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1.5"/><rect x="14" y="5" width="4" height="14" rx="1.5"/></svg></button>` : ""}
+            <button class="icon-pill icon-pill-danger" type="button" data-live-stop="1" title="挂断实时语音" aria-label="挂断实时语音">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+        </div>
+        ${captionRows.length ? `<div class="live-captions">${captionRows.join("")}</div>` : ""}
+      </div>`);
+  }
   if (pending_confirm) {
     const rem = Math.max(0, Math.ceil((pending_confirm.expires_at || 0) - Date.now() / 1000));
     blocks.push(`
@@ -545,6 +629,29 @@ metaReady.then(({ bridgeURL, platform }) => {
   });
   $("activityArea").addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
+    const liveStop = e.target.closest("[data-live-stop]");
+    if (liveStop) {
+      e.preventDefault();
+      e.stopPropagation();
+      stopLiveVoice();
+      return;
+    }
+    const liveMute = e.target.closest("[data-live-mute]");
+    if (liveMute) {
+      e.preventDefault();
+      e.stopPropagation();
+      const nextMute = liveMute.dataset.liveMute === "1";
+      post("/api/live/mute", { muted: nextMute }).catch(() => {});
+      return;
+    }
+    const liveInt = e.target.closest("[data-live-interrupt]");
+    if (liveInt) {
+      e.preventDefault();
+      e.stopPropagation();
+      clearLivePlayback();
+      post("/api/live/interrupt", {}).catch(() => {});
+      return;
+    }
     const stopBtn = e.target.closest("[data-stop-id], [data-stop-all]");
     if (!stopBtn) return;
     e.preventDefault();
@@ -579,7 +686,17 @@ metaReady.then(({ bridgeURL, platform }) => {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !e.isComposing) {
       window.speechSynthesis?.cancel();
-      state?.current ? stop() : window.mydive.hidePopover();
+      if (isLiveVoiceOn()) stopLiveVoice();
+      else if (state?.current) stop();
+      else window.mydive.hidePopover();
+    }
+  });
+  window.mydive.onLiveAudioOut?.((msg) => {
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "audio_clear") {
+      clearLivePlayback();
+    } else if (msg.type === "audio_out" && msg.pcm_b64) {
+      playLivePcm(msg.pcm_b64, msg.rate || 24000);
     }
   });
   window.mydive.onPopoverShown((opts = {}) => {
